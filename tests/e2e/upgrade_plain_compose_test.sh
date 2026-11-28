@@ -28,7 +28,7 @@ OLD=$(git -C "$REPO" rev-parse "${OLD_REF:-d667341}") || exit 2
 NEW=$(git -C "$REPO" rev-parse HEAD)
 git init -q --bare -b main "$WORK/origin.git"
 git -C "$REPO" push -q "$WORK/origin.git" "$OLD:refs/heads/main"
-git clone -q "$WORK/origin.git" "$WORK/deploy"
+git clone -q --no-local "$WORK/origin.git" "$WORK/deploy"
 cd "$WORK/deploy" || exit 2
 
 echo "== old plain compose install: no .env, ./data on the host"
