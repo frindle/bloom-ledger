@@ -135,7 +135,8 @@ def build_month(db, month, now, today=None):
 
     ids = _machine_ids(db, lo, hi, settings, [mkey(e) for e in entries])
     # Month totals exactly as the tax report computes them (all machines).
-    agg = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, None, settings), settings)[month]
+    cost = RP.minute_costs(settings)   # one price per minute for the all-machines pass and each machine's
+    agg = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, None, settings, cost), settings)[month]
     pre = TX.pre_tracking_micro(db, start, month + "-31", settings.get("m4_in_service_date"))
     agg["income_micro"] += pre
     fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today)[month]
@@ -150,7 +151,7 @@ def build_month(db, month, now, today=None):
         if mid == SHARED:
             earn_w[mid], power_w[mid] = pre, 0
         else:
-            s = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings), settings)[month]
+            s = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
             earn_w[mid], power_w[mid] = s["income_micro"], s["job_power_micro"]
         if records:
             one = TX.fixed_by_month({**settings, "machines": [records[mid]]}, everything, y, {month: agg}, today)[month] if mid in records else {}

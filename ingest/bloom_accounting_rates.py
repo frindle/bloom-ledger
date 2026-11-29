@@ -30,6 +30,34 @@ def _micro(x):
     return int((x * 1000000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
 
 
+def cost_function(settings, rate_tz=None):
+    """interval_cost(settings, ts, wh, rate_tz)["total_micro"] as a function of (ts, wh), or None when interval_cost returns
+    None for every interval under these settings. The same Decimal steps, with the settings read once and each local
+    (month, minute) rate looked up once: day_rows prices every metered minute of a month."""
+    schedule = settings.get("rate_schedule")
+    adder = settings.get("rate_adder_usd_per_kwh")
+    universal = settings.get("universal_charge_usd_per_kwh")
+    county = settings.get("county_fee_pct")
+    if any(v is None for v in [schedule, adder, universal, county]):
+        return None
+    tz = ZoneInfo(rate_tz or settings.get("local_timezone") or "UTC")
+    adder_d, universal_d, county_d = Decimal(str(adder)), Decimal(str(universal)), Decimal(str(county))
+    rates = {}
+
+    def total(ts, wh):
+        local = dt.datetime.fromtimestamp(ts, tz)
+        slot = (local.month, local.hour * 60 + local.minute)
+        if slot not in rates:
+            rates[slot] = rate_for(schedule, *slot)
+        rate = rates[slot]
+        if rate is None:
+            return None
+        kwh = Decimal(str(wh)) / 1000
+        base = kwh * (rate + adder_d)
+        return _micro(base) + _micro(base * county_d / 100) + _micro(kwh * universal_d)
+    return total
+
+
 def interval_cost(settings, ts, wh, rate_tz=None):
     """Turn a metered interval into a cost from the entered rate schedule.
 
