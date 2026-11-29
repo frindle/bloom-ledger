@@ -17,8 +17,10 @@ every 5 min evaluates alerts and, when the open set
 changes, POSTs it to ALERT_WEBHOOK_URL (optional). Env: BLOOM_DATA (/data), BLOOM_TOKENS
 (/run/secrets/bloom_tokens), BLOOM_PORT (8787), ALERT_WEBHOOK_URL.
 Logs carry machine ids, counts and statuses only; never a token or a request body."""
+import contextlib
 import datetime as dt
 import json
+import sqlite3
 import os
 import sys
 import threading
@@ -82,6 +84,33 @@ SETTINGS = Path(__file__).resolve().parent / "settings.html"
 API_KEYS_PAGE = Path(__file__).resolve().parent / "api-keys.html"
 EXPORT_PATHS = ("/v1/tally/monthly", "/v1/tally/months", "/v1/invoice/monthly", "/v1/invoice/months", "/v1/withdrawals")
 DB_LOCK = threading.Lock()
+
+
+class _SnapshotConn(sqlite3.Connection):
+    """A read connection whose commit() leaves its one read transaction open. The read code calls the CREATE TABLE IF NOT
+    EXISTS helpers, which commit, and that would end the snapshot halfway through a month."""
+    def commit(self):
+        pass
+
+
+@contextlib.contextmanager
+def books_reader(db):
+    """A connection of its own for the books exports (tally, invoice, withdrawals) that reads one snapshot without DB_LOCK.
+    They take seconds (every month, minute by minute), and on the shared connection they held the lock all that time, so a
+    resell-tracker sync made every page and the health check wait behind it. WAL lets this read while the indexer writes.
+    A database with no file (nothing to open twice) is read on `db` under the lock, as before."""
+    with DB_LOCK:
+        path = db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        with DB_LOCK:
+            yield db
+        return
+    conn = sqlite3.connect(path, timeout=30, factory=_SnapshotConn, isolation_level=None)
+    try:
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()   # never wrote: closing ends the read transaction
 
 
 def log(msg):
@@ -391,7 +420,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?", 1)[0] in ("/v1/tally/monthly", "/v1/tally/months"):
             with DB_LOCK:
                 AX.create_schema(self.server.db)
-                code, ctype, data = TL.tally_response(self.server.db, self.path, time.time())
+            with books_reader(self.server.db) as rdb:
+                code, ctype, data = TL.tally_response(rdb, self.path, time.time())
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -401,7 +431,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?", 1)[0] in ("/v1/invoice/monthly", "/v1/invoice/months"):
             with DB_LOCK:
                 AX.create_schema(self.server.db)
-                code, ctype, data = INV.invoice_response(self.server.db, self.path, time.time())
+            with books_reader(self.server.db) as rdb:
+                code, ctype, data = INV.invoice_response(rdb, self.path, time.time())
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -411,7 +442,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?", 1)[0] == "/v1/withdrawals":
             with DB_LOCK:
                 AX.create_schema(self.server.db)
-                code, ctype, data = WD.withdrawals_response(self.server.db, self.path, time.time())
+            with books_reader(self.server.db) as rdb:
+                code, ctype, data = WD.withdrawals_response(rdb, self.path, time.time())
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))

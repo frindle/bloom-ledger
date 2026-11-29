@@ -77,15 +77,35 @@ def _blank_row(d, settings):
             **{c: 0 for c in NET_COLUMNS}, "net_minutes": 0, "net_legacy_minutes": 0, "usage_minutes": 0, "dbk_mj": 0, "sbx_mj": 0, "own_mj": 0}
 
 
-def day_rows(db, day_tz, start, end, machine=None, settings=None):
+def minute_costs(settings):
+    """The price of one metered minute for day_rows: total micro-USD from (ts, wh), or None when it has no price. It
+    remembers each minute it priced, so a caller that runs day_rows over the same minutes more than once with the same
+    settings (all machines, then each machine) prices every minute once. None without settings (no power cost at all)."""
+    if not settings:
+        return None
+    price = RT.cost_function(settings, rate_zone(settings))
+    if price is None:
+        return lambda ts, wh: None
+    seen = {}
+
+    def cost(ts, wh):
+        k = (ts, wh)
+        if k not in seen:
+            seen[k] = price(ts, wh)
+        return seen[k]
+    return cost
+
+
+def day_rows(db, day_tz, start, end, machine=None, settings=None, cost=None):
     """Per day totals, split into the Darkbloom GPU and Sandbox streams, newest first.
 
     Days are cut in `day_tz` (normally UTC); each minute's price is read in rate_zone(settings), the local clock.
 
     `machine` (optional) limits to earnings whose source_machine matches. A stream's power cost is the cost of the
-    minutes that stream was working; idle and other-work minutes stay in the day's total cost only."""
+    minutes that stream was working; idle and other-work minutes stay in the day's total cost only.
+    `cost` (optional) is minute_costs(settings), shared by calls over the same minutes with the same settings."""
     lo, hi = ts_bounds(day_tz, start, end)
-    rate_tz = rate_zone(settings)
+    cost = cost or minute_costs(settings)
     sql = "SELECT ts, micro_usd, completion_tokens, kind FROM earnings WHERE ts >= ? AND ts < ?"
     args = [lo, hi]
     if machine:
@@ -96,7 +116,10 @@ def day_rows(db, day_tz, start, end, machine=None, settings=None):
     rules = WO.rules(settings)
 
     def row_for(d):
-        return days.setdefault(d, _blank_row(d, settings))
+        row = days.get(d)
+        if row is None:
+            row = days[d] = _blank_row(d, settings)
+        return row
     for ts, micro, tokens, kind in db.execute(sql, args):
         row = row_for(dt.datetime.fromtimestamp(ts, zone).date().isoformat())
         row["earned_micro"] += micro
@@ -117,9 +140,9 @@ def day_rows(db, day_tz, start, end, machine=None, settings=None):
         row["wh"] += wh or 0.0
         row["minutes"] += 1
         c = None
-        if settings and row["cost_micro"] is not None:
-            c = RT.interval_cost(settings, ts, wh or 0.0, rate_tz)
-            row["cost_micro"] = None if c is None else row["cost_micro"] + c["total_micro"]
+        if cost is not None and row["cost_micro"] is not None:
+            c = cost(ts, wh or 0.0)
+            row["cost_micro"] = None if c is None else row["cost_micro"] + c
         st = minute_stream(ok, tok, other, sbx)
         e = WO.usage_energy(usage)
         if e is not None:
@@ -129,14 +152,14 @@ def day_rows(db, day_tz, start, end, machine=None, settings=None):
         biz = WO.minute_business(rules, st, state, (tok or 0) > 0 or (sbx or 0) > 0, usage)
         row["business_minutes"] += biz
         if biz and c is not None:
-            row["business_cost_micro"] += int(round(c["total_micro"] * biz))
+            row["business_cost_micro"] += int(round(c * biz))
         if st == "other":
             row["other_minutes"] += 1
         elif st in ("gpu", "sandbox"):
             row["paid_minutes"] += 1
             row[st + "_minutes"] += 1
             if c is not None:
-                row[st + "_cost_micro"] += c["total_micro"]
+                row[st + "_cost_micro"] += c
     return [days[d] for d in sorted(days, reverse=True)]
 
 
