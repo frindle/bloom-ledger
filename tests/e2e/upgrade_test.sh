@@ -37,7 +37,7 @@ NEW=$(git -C "$REPO" rev-parse HEAD)
 echo "old=$OLD new=$NEW legacy=$LEGACY"
 git init -q --bare -b main "$WORK/origin.git"
 git -C "$REPO" push -q "$WORK/origin.git" "$OLD:refs/heads/main"
-git clone -q "$WORK/origin.git" "$WORK/deploy"
+git clone -q --no-local "$WORK/origin.git" "$WORK/deploy"
 cd "$WORK/deploy" || exit 2
 git config user.email t@example.com; git config user.name t
 

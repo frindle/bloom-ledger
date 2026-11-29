@@ -73,7 +73,7 @@ git -C "$DEV" add -A
 git -C "$DEV" commit -q -m seed
 git -C "$DEV" remote add origin "$ORIGIN"
 git -C "$DEV" push -q origin main
-git clone -q "$ORIGIN" "$DEPLOY" || exit 2
+git clone -q --no-local "$ORIGIN" "$DEPLOY" || exit 2
 
 PASS=0
 FAIL=0
