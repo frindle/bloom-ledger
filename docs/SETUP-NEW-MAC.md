@@ -76,7 +76,7 @@ command -v macmon
 ```
 
 Success: the last command prints a path.
-If it fails: close and reopen Terminal so the PATH change applies, then run the two lines again. You can skip this step; the ledger installer in step 18 installs macmon itself if Homebrew is present.
+If it fails: close and reopen Terminal so the PATH change applies, then run the two lines again. You can skip this step: the ledger installer in step 18 downloads macmon itself when it is missing (and a standalone Python when there is none), no Homebrew needed.
 
 ## Part 3. Darkbloom
 
@@ -200,7 +200,7 @@ If it has not: the daily seal runs at 01:05 Mac time. Check the Mac was awake th
 
 | Symptom | Fix |
 |---|---|
-| `bloom-doctor` says power is unavailable | `brew install macmon`, then wait a few minutes. |
+| `bloom-doctor` says power is unavailable | Rerun the ledger installer (step 18; it downloads macmon), then wait a few minutes. |
 | Ledger says a Mac is silent | Wake the Mac, check it is online, then run step 19 on it. |
 | After a power cut nothing runs until you log in | Automatic login is off (step 6) or FileVault is on. |
 | Darkbloom shows offline right after an update | Wait a minute. If it stays down: `darkbloom restart` from the desktop session, then `darkbloom doctor`. |

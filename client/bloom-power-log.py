@@ -53,7 +53,12 @@ def find_macmon():
     p = os.environ.get("BLOOM_MACMON")
     if p:
         return p if os.access(p, os.X_OK) else None
-    return shutil.which("macmon") or ("/opt/homebrew/bin/macmon" if os.access("/opt/homebrew/bin/macmon", os.X_OK) else None)
+    # PATH, Homebrew, then the installer's own copy (<app>/bin/macmon beside <app>/client/, on Macs without Homebrew)
+    for c in (shutil.which("macmon"), "/opt/homebrew/bin/macmon", "/usr/local/bin/macmon",
+              str(Path(__file__).resolve().parent.parent / "bin" / "macmon")):
+        if c and os.access(c, os.X_OK):
+            return c
+    return None
 
 
 class Window:
@@ -619,7 +624,7 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     binary = find_macmon()
     if not binary:
-        print("bloom-power-log: macmon not found (brew install macmon); logging 'power unavailable' rows",
+        print("bloom-power-log: macmon not found (rerun the ledger installer, it downloads macmon); logging 'power unavailable' rows",
               file=sys.stderr, flush=True)
     reader = MacmonReader(binary)
     reader.start()

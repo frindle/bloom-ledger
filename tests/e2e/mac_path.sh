@@ -74,8 +74,12 @@ must "server doctor passes" env BLOOM_DATA="$SDATA" BLOOM_PORT="$PORT" PYTHONPAT
 
 step "6 install the client again (safe to repeat)"
 NEWCODE=$(python3 "$HERE/sample.py" paircode "$BASE" mac-ci "$COOKIE") || NEWCODE=""
-must "install.sh a second time" sh "$WORK/install.sh" --pair "$NEWCODE"
-must "client doctor passes after reinstall" python3 "$APP/client/bloom-doctor.py"
+must "install.sh a second time, with the standalone Python" env BLOOM_PY=download sh "$WORK/install.sh" --pair "$NEWCODE"
+"$APP/python/bin/python3" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' && ok "standalone Python installed and runs" || bad "standalone Python installed and runs"
+grep -q "$APP/python/bin/python3" "$HOME/Library/LaunchAgents/dev.bloom-ledger.power.plist" && ok "jobs use the standalone Python" || bad "jobs use the standalone Python"
+[ -x /opt/homebrew/bin/macmon ] || [ -x /usr/local/bin/macmon ] || [ -x "$APP/bin/macmon" ] && ok "macmon available without Homebrew" || bad "macmon available without Homebrew"
+must "client doctor passes after reinstall" "$APP/python/bin/python3" "$APP/client/bloom-doctor.py"
+"$APP/python/bin/python3" "$APP/client/bloom-doctor.py" | grep 'macmon' | grep -q PASS && ok "doctor finds macmon" || bad "doctor finds macmon"
 
 step "7 uninstall the client"
 mkdir -p "$APP/old-launchagents" && echo keep > "$APP/old-launchagents/com.example.bloom-power-log.plist"
@@ -87,6 +91,7 @@ done
 left=$(find "$HOME/Library/LaunchAgents" -name 'dev.bloom-ledger.*.plist' ! -name 'dev.bloom-ledger.server.plist' 2>/dev/null)
 [ -z "$left" ] && ok "no client plists left" || { bad "no client plists left"; echo "$left"; }
 [ -e "$APP/client" ] || [ -e "$APP/logs" ] && bad "client folder removed" || ok "client folder removed"
+[ -e "$APP/bin" ] || [ -e "$APP/python" ] && bad "downloaded macmon and Python removed" || ok "downloaded macmon and Python removed"
 [ -f "$APP/old-launchagents/com.example.bloom-power-log.plist" ] && ok "old-launchagents kept by uninstall" || bad "old-launchagents kept by uninstall"
 rm -rf "$APP"
 security find-generic-password -s bloom-ledger-ingest -a mac-ci >/dev/null 2>&1 && bad "Keychain token removed" || ok "Keychain token removed"
