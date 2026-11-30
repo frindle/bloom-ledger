@@ -2,6 +2,7 @@
 
 ## Unreleased (share-ready)
 
+- Mac installer needs nothing else on the Mac: without Homebrew it downloads macmon (pinned release, SHA-256 checked) into the client folder, and without Python 3.9+ it downloads a standalone Python 3.12 the same way. `--uninstall` removes both. The BloomGauge question also finds `BloomGauge Beta.app`.
 - Mac sampler: network bytes now come from a one-shot nettop snapshot every 5 s instead of one long-running nettop, which on macOS 27 used about 1.4 CPU cores on every Mac. A connection that opens and closes between two snapshots is no longer counted (Darkbloom bytes were within 5% in a 3-minute comparison).
 - First-run `/setup`, `/login`, `/status`; login required for changes by default.
 - `doctor` for the server and each Mac, with a fix for every failure.

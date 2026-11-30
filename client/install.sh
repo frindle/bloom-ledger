@@ -14,6 +14,9 @@
 #                   ~/.darkbloom/ledger-spool is kept unless you add --delete-data
 # Installs to ~/Library/Application Support/bloom-ledger, stores the machine token in the login Keychain
 # (service bloom-ledger-ingest), and writes ~/.darkbloom/ledger.json. Nothing runs as root.
+# Needs nothing else on the Mac: when it has no Python 3.9+ (no Command Line Tools, no Homebrew) a standalone Python
+# goes into <that folder>/python, and when it has no macmon the release binary goes into <that folder>/bin. Both are
+# pinned downloads checked by SHA-256. BLOOM_PY=/path/to/python3 picks a Python; BLOOM_PY=download forces the standalone one.
 set -eu
 
 BASE="@@LEDGER_BASE@@"
@@ -71,7 +74,7 @@ if [ "$UNINSTALL" = 1 ]; then
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
-  rm -rf "$APP/client" "$APP/client.new" "$APP/logs"
+  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
   rm -f "$DBK/ledger.json"
   if [ "$DELETE_DATA" = 1 ]; then
@@ -107,21 +110,48 @@ case "$BASE" in
 esac
 printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9_-]{12,64}$' || die "pass --pair <code> from Settings > Add a machine"
 
-# Python 3.9 or newer, by absolute path (LaunchAgents get no shell PATH).
-PY=""
-for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-  [ -x "$c" ] || continue
-  if [ "$c" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
-  if "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then PY="$c"; break; fi
-done
-[ -n "$PY" ] || die "needs Python 3.9+: run 'xcode-select --install' or 'brew install python', then try again"
-
 curl -fsS -m 10 -o /dev/null "$BASE/v1/hello" || die "can't reach the ledger at $BASE: check the address, that the Mac is on the same network (or VPN), and that the server is running"
 URL=${BASE%/}
-
-say "downloading the client from $BASE"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$APP"
+
+# fetch URL SHA256 FILE: download and check the SHA-256; on any failure FILE is removed and it returns 1.
+fetch() {
+  curl -fsSL -m 300 --retry 2 "$1" -o "$3" || { rm -f "$3"; return 1; }
+  [ "$(/usr/bin/shasum -a 256 "$3" | awk '{print $1}')" = "$2" ] && return 0
+  say "$(basename "$3") did not match its pinned checksum: not used"; rm -f "$3"; return 1
+}
+
+# Python 3.9 or newer, by absolute path (LaunchAgents get no shell PATH). /usr/bin/python3 only with the Command Line
+# Tools (without them it opens an install dialog instead of running). None found: a standalone CPython 3.12 from
+# python-build-standalone (pinned, checked by SHA-256) into $APP/python.
+PY_URL="https://github.com/astral-sh/python-build-standalone/releases/download/20261110/cpython-3.12.16%2B20261110-aarch64-apple-darwin-install_only.tar.gz"
+PY_SHA=e956e60bc9465d577ef8062059aa05cd3a2665b4b8678a2ed24e432368330b8f
+py_ok() { [ -x "$1" ] && "$1" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; }
+PY=""
+case "${BLOOM_PY:-}" in
+  "")
+    for c in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3 "$APP/python/bin/python3"; do
+      if [ "$c" = /usr/bin/python3 ] && ! xcode-select -p >/dev/null 2>&1; then continue; fi
+      if py_ok "$c"; then PY="$c"; break; fi
+    done ;;
+  download) ;;
+  *) py_ok "$BLOOM_PY" || die "BLOOM_PY=$BLOOM_PY is not Python 3.9 or newer"; PY=$BLOOM_PY ;;
+esac
+if [ -z "$PY" ]; then
+  [ "$(uname -m)" = arm64 ] || die "needs Python 3.9+: run 'xcode-select --install' or 'brew install python', then try again"
+  say "no Python 3.9+ on this Mac: downloading a standalone Python 3.12 (about 25 MB) into $APP/python"
+  fetch "$PY_URL" "$PY_SHA" "$TMP/python.tar.gz" || die "the Python download failed: run 'xcode-select --install', then try again"
+  mkdir -p "$TMP/py"
+  tar -xzf "$TMP/python.tar.gz" -C "$TMP/py" || die "the Python download could not be unpacked"
+  py_ok "$TMP/py/python/bin/python3" || die "the downloaded Python does not run on this Mac"
+  rm -rf "$APP/python"
+  mv "$TMP/py/python" "$APP/python"
+  PY="$APP/python/bin/python3"
+fi
+
+say "downloading the client from $BASE"
 curl -fsSL "$BASE/client.tar.gz" -o "$TMP/client.tar.gz" || die "client download failed"
 tar -xzf "$TMP/client.tar.gz" -C "$TMP"
 [ -f "$TMP/bloom-ledger-client/bloom-ship.py" ] || die "the client bundle looks incomplete"
@@ -166,13 +196,23 @@ PYEOF
 ) || exit 1
 rm -f "$TMP/pair.json"
 
-if ! command -v macmon >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/macmon ] && [ ! -x /usr/local/bin/macmon ]; then
-  if command -v brew >/dev/null 2>&1; then
-    say "installing macmon (power sensor reader) with Homebrew"
-    brew install macmon || say "macmon install failed: power rows will say 'power unavailable' until it is installed"
-  else
-    say "macmon not found and Homebrew is missing: install macmon for power readings (brew install macmon)"
-  fi
+# macmon (power sensor reader, no root). One in Homebrew's folders is used as it is; otherwise the pinned release
+# binary (checked by SHA-256) goes into $APP/bin, where the sampler and the doctor also look. Homebrew is not needed.
+MACMON_VER=0.12.0
+MACMON_URL="https://github.com/vladkens/macmon/releases/download/v$MACMON_VER/macmon-v$MACMON_VER-aarch64-apple-darwin.tar.gz"
+MACMON_SHA=cd5a701f8537072aee93eba686bc582897bd00d826f62146b32c8a8d2654641a
+if [ -x /opt/homebrew/bin/macmon ] || [ -x /usr/local/bin/macmon ] || [ -x "$APP/bin/macmon" ]; then
+  :
+elif [ "$(uname -m)" != arm64 ]; then
+  say "macmon needs Apple silicon: power rows will say 'power unavailable'"
+elif fetch "$MACMON_URL" "$MACMON_SHA" "$TMP/macmon.tar.gz" && mkdir -p "$TMP/mm" "$APP/bin" \
+     && tar -xzf "$TMP/macmon.tar.gz" -C "$TMP/mm" && [ -f "$TMP/mm/macmon" ] \
+     && cp "$TMP/mm/macmon" "$APP/bin/macmon.new" && chmod 755 "$APP/bin/macmon.new" \
+     && "$APP/bin/macmon.new" --version >/dev/null 2>&1 && mv "$APP/bin/macmon.new" "$APP/bin/macmon"; then
+  say "installed macmon $MACMON_VER (power sensor reader) in $APP/bin"
+else
+  rm -f "$APP/bin/macmon.new"
+  say "macmon could not be installed: power rows will say 'power unavailable' until it is (rerun this installer)"
 fi
 
 if [ "$REPLACE_OLD" = 1 ]; then
@@ -236,7 +276,9 @@ fi
 
 # Optional BloomGauge: never needed. Offered only when the app is found, or asked once on a keyboard; the answer is stored beside the pairing.
 if [ -z "$BG" ]; then
-  if [ -d /Applications/BloomGauge.app ] || [ -d "$HOME/Applications/BloomGauge.app" ]; then
+  BG_APP=""
+  for _a in /Applications/BloomGauge*.app "$HOME/Applications"/BloomGauge*.app; do [ -d "$_a" ] && BG_APP=$_a && break; done
+  if [ -n "$BG_APP" ]; then
     ask BG "BloomGauge found. Use it with the ledger? Optional, press Enter to skip [y/N]:"
     case "$BG" in y|Y|yes) BG=yes ;; *) BG=no ;; esac
   else

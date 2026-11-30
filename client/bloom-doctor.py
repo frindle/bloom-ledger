@@ -74,8 +74,9 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
     dark = [p for p in home.glob("*") if p.name not in ("ledger.json",)] if home.is_dir() else []
     add("PASS" if dark else "WARN", "Darkbloom data present (read only)", "%d items in %s" % (len(dark), home) if dark else "none yet",
         "Run Darkbloom on this Mac for a while. The ledger only reads what Darkbloom writes and never changes it.")
-    add("PASS" if which("macmon") or Path("/opt/homebrew/bin/macmon").exists() or Path("/usr/local/bin/macmon").exists() else "WARN",
-        "macmon (power sensor)", "", "brew install macmon. Without it earnings still work but power shows as unavailable.")
+    macmon_paths = ("/opt/homebrew/bin/macmon", "/usr/local/bin/macmon", str(Path(__file__).resolve().parent.parent / "bin" / "macmon"))
+    add("PASS" if which("macmon") or any(Path(p).exists() for p in macmon_paths) else "WARN",
+        "macmon (power sensor)", "", "Rerun the installer; it downloads macmon. Without it earnings still work but power shows as unavailable.")
     if loaded is None:
         loaded = lambda label: subprocess.run(["launchctl", "print", "gui/%d/%s" % (os.getuid(), label)], capture_output=True).returncode == 0
     missing = [j for j in JOBS if not loaded("dev.bloom-ledger." + j)]
