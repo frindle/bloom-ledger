@@ -24,7 +24,7 @@ APP="$HOME/Library/Application Support/bloom-ledger"
 AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
-JOBS="power archive ship manifest earnings find"
+JOBS="power archive ship manifest earnings find now"
 CODE="" SERVER="" BG="" EARNINGS=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
@@ -268,6 +268,7 @@ plist archive 900 bloom-archive.py
 plist ship 60 bloom-ship.py
 plist manifest daily bloom-manifest.py daily
 plist find 600 bloom-find.py
+plist now 60 bloom-now.py
 if [ "$EARNINGS" = 1 ]; then
   plist earnings 300 bloom-earnings-archive.py
 else

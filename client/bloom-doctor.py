@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bloom_ship as S  # noqa: E402
 
-JOBS = ("power", "archive", "ship", "manifest", "find")
+JOBS = ("power", "archive", "ship", "manifest", "find", "now")
 
 
 def get(url, token=None, timeout=6):

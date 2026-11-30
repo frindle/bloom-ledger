@@ -1,0 +1,154 @@
+"""The "Now" status view: the Mac's snapshot builder, the POST/GET /v1/status/now routes, and the rack on the home page."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import bloom_accounting_page as PA
+import bloom_now_store as NOW
+import dom_support as D
+from server_fixture import web  # noqa: F401
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "client"))
+sys.path.insert(0, str(HERE.parent / "lib"))
+import bloom_now as CL  # noqa: E402
+import bloom_power_lib as P  # noqa: E402
+
+NOWTS = 1_800_000_000.0
+HEAD = "ts_utc,avg_w,gpu_pct,dbk_state,other_procs,inference_active_frac\n"
+
+
+def state_file(home, **over):
+    d = {"written_at": NOWTS - 5, "inference_active": True, "version": "1.2.3", "started_at": "2026-11-01T00:00:00Z",
+         "attestation_public_key": "SECRET-KEY", "app_attest": {"x": 1},
+         "capacity": {"total_memory_gb": 192, "gpu_memory_active_gb": 40.5, "free_for_load_gb": 120,
+                      "model_activity": [{"model": "qwen3.5-35b-a3b", "state": "ready", "running": 2, "waiting": 1}]},
+         "coordinator": {"connected": True, "since": "2026-11-29T01:00:00Z"}}
+    d.update(over)
+    (Path(home) / "daemon-state.json").write_text(json.dumps(d))
+
+
+def power_log(home, minutes=70):
+    base = Path(home) / "power"
+    base.mkdir()
+    rows = []
+    for i in range(minutes):
+        ts = P.utc_iso(NOWTS - 60 * (minutes - 1 - i))
+        rows.append(f"{ts},{100 + i},{i % 90},serving,,{0.5 if i % 2 else 0}\n")
+    (base / f"power-log-{P.utc_iso(NOWTS)[:7]}.csv").write_text(HEAD + "".join(rows))
+
+
+def fake_run(cmd):
+    return (0, "15.1") if "sw_vers" in cmd[0] else (0, "123")
+
+
+def test_snapshot_is_allowlisted_small_and_has_a_trace(tmp_path):
+    state_file(tmp_path)
+    power_log(tmp_path)
+    snap = CL.build(tmp_path, NOWTS, fake_run)
+    text = json.dumps(snap)
+    assert "SECRET-KEY" not in text and "attestation" not in text and "app_attest" not in text
+    assert snap["darkbloom"]["state"] == "serving" and snap["darkbloom"]["models"][0]["running"] == 2
+    assert snap["memory"]["total_gb"] == 192
+    assert len(snap["trace"]) == 60 and snap["trace"][-1][0] == 169 and snap["trace"][-1][1] == 0.5
+    assert len(text) < 6000, len(text)
+
+
+def test_missing_or_partial_state_file_still_builds(tmp_path):
+    snap = CL.build(tmp_path, NOWTS, fake_run)
+    assert snap["darkbloom"]["state"] == "unknown" and snap["sampler"] is None and snap["trace"] == []
+    (tmp_path / "daemon-state.json").write_text('{"written_at": ')
+    assert CL.build(tmp_path, NOWTS, fake_run)["darkbloom"]["state"] == "unknown"
+    (tmp_path / "daemon-state.json").write_text("{}")
+    assert CL.build(tmp_path, NOWTS, fake_run)["darkbloom"]["state"] in ("off", "unknown", "idle")
+
+
+def test_store_drops_unknown_fields_and_bounds_the_trace():
+    obj = {"darkbloom": {"state": "bogus", "attestation_public_key": "k", "version": "x" * 500},
+           "trace": [[1, 0.5, 0]] * 100 + ["junk"], "extra": 1}
+    snap = NOW.sanitize(obj)
+    assert snap["darkbloom"]["state"] == "unknown" and len(snap["darkbloom"]["version"]) == 120
+    assert "attestation_public_key" not in snap["darkbloom"] and "extra" not in snap and len(snap["trace"]) <= 60
+    assert NOW.sanitize([1]) is None
+
+
+def test_endpoint_needs_a_token_keeps_latest_and_marks_stale(web):  # noqa: F811
+    body = json.dumps({"darkbloom": {"state": "serving"}, "trace": [[100, 0.4, 0]]}).encode()
+    assert web("POST", "/v1/status/now", body)[0] == 401
+    assert web("POST", "/v1/status/now", body, "wrong")[0] == 401
+    assert web("POST", "/v1/status/now", b"nope", "mac1-token")[0] == 400
+    assert web("POST", "/v1/status/now", b"x" * (NOW.MAX_BODY + 1), "mac1-token")[0] == 413
+    assert web("POST", "/v1/status/now", body, "mac1-token")[0] == 200
+    newer = json.dumps({"darkbloom": {"state": "idle"}}).encode()
+    assert web("POST", "/v1/status/now", newer, "mac1-token")[0] == 200
+    out = json.loads(web("GET", "/v1/status/now")[2])
+    [m] = out["machines"]
+    assert m["machine_id"] == "mac1" and m["status"]["darkbloom"]["state"] == "idle" and m["stale"] is False
+    assert m["today"]["earned_micro"] == 0
+    web.db.execute("UPDATE machine_now SET received_at = received_at - 500")
+    assert json.loads(web("GET", "/v1/status/now")[2])["machines"][0]["stale"] is True
+
+
+def test_endpoint_reports_what_each_machine_earned_today_split_gpu_and_sandbox(web):  # noqa: F811
+    import bloom_accounting_index as AX
+    AX.create_schema(web.db)
+    ts = int(time.time())
+    for i, (kind, micro, mid) in enumerate([("inference", 3000000, "mac1"), ("sandbox", 500000, "mac1"), ("inference", 9, "other")]):
+        web.db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, source_machine) VALUES (?,?,?,?,?)",
+                       (f"L{i}", ts, micro, kind, mid))
+    web.db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, source_machine) VALUES ('old', ?, 777, 'inference', 'mac1')",
+                   (ts - 3 * 86400,))
+    web.db.commit()
+    [m] = json.loads(web("GET", "/v1/status/now")[2])["machines"]
+    t = m["today"]
+    assert t["earned_micro"] == 3500000 and t["gpu_micro"] == 3000000 and t["sandbox_micro"] == 500000, t
+
+
+def test_view_lists_machines_that_never_reported_with_their_name(tmp_path):
+    import bloom_ingest as I
+    db = I.open_db(tmp_path / "i.sqlite")
+    out = NOW.view(db, NOWTS, ["a", "b"], {"a": {"display_name": "Studio", "model": "M5 Ultra"}})
+    names = {m["machine_id"]: m for m in out["machines"]}
+    assert names["a"]["name"] == "Studio" and names["a"]["chip"] == "M5 Ultra" and names["a"]["stale"] is True
+    assert names["b"]["name"] == "b" and names["b"]["status"] is None
+
+
+def run_page(tmp_path, view):
+    page = tmp_path / "home.html"
+    page.write_text(PA.render_page())
+    sp = tmp_path / "s.json"
+    sp.write_text(json.dumps({"fetch": {"/v1/status/now": {"status": 200, "body": view}}, "steps": []}))
+    res = subprocess.run(["node", str(HERE / "dom_harness.js"), str(page), str(sp)], capture_output=True, text=True, timeout=60,
+                         env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
+    assert res.returncode == 0 and res.stdout, res.stderr[-600:]
+    out = json.loads(res.stdout)
+    assert out["errors"] == [], out["errors"]
+    return out["dom"]
+
+
+def mac(mid, state, age, earned, **kw):
+    snap = None if state is None else {"darkbloom": {"state": state, "warm_models": ["m"],
+                                                     "models": [{"model": "qwen3.5-35b-a3b", "running": 2, "waiting": 1}]},
+                                       "memory": {"total_gb": 192, "gpu_active_gb": 40, "free_for_load_gb": 100},
+                                       "sampler": {"watts": 150, "sandbox_jobs": 0}, "host": {"macos": "15.1"},
+                                       "trace": [[100, 0.5, 0], [120, 0, 1]]}
+    return {"machine_id": mid, "name": mid.title(), "chip": "M5 Ultra", "age_s": age, "stale": age is None or age > 180,
+            "status": snap, "today": {"earned_micro": earned, "net_micro": earned - 100000}}
+
+
+def test_rack_renders_one_row_per_mac_with_sentence_and_totals(tmp_path):
+    view = {"machines": [mac("studio", "serving", 20, 2500000), mac("desk", "idle", 30, 0), mac("old", "serving", 720, 0)]}
+    dom = run_page(tmp_path, view)
+    rack, total = D.find(dom, "now"), D.find(dom, "now-total")["text"]
+    assert rack["text"].count("Studio") == 1 and "Serving qwen3.5-35b-a3b, 2 running, 1 waiting" in rack["text"], rack["text"]
+    assert "Idle, model loaded" in rack["text"] and "Offline, last seen 12 minutes ago" in rack["text"]
+    assert "$2.50" in rack["text"] and "after power $2.40" in rack["text"]
+    assert total == "Today: $2.50 earned across 3 Macs, 1 serving.", total
+
+
+def test_rack_empty_state_says_what_to_do(tmp_path):
+    dom = run_page(tmp_path, {"machines": [mac("new", None, None, 0)]})
+    assert "Run the installer from Setup" in D.find(dom, "now-note")["text"]

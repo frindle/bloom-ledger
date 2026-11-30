@@ -1,0 +1,119 @@
+"""The "Now" status view: the latest snapshot each Mac sent to POST /v1/status/now, one row per machine (no history).
+
+The body is re-filtered against the same allowlist the Mac builds from, so an unknown or oversized field never reaches the
+table or the page, whatever a client sends. GET /v1/status/now lists every known machine with its age and whether it is stale."""
+import json
+
+import bloom_accounting_report as RP
+
+STALE_S = 180
+MAX_BODY = 16384
+SCHEMA = """CREATE TABLE IF NOT EXISTS machine_now (machine_id TEXT PRIMARY KEY, received_at REAL NOT NULL, snapshot TEXT NOT NULL)"""
+
+STR = "str"
+NUM = "num"
+BOOL = "bool"
+STRS = "strs"
+_STATES = ("serving", "idle", "loading", "off", "unknown")
+
+SPEC = {
+    "v": NUM, "sent_at": STR,
+    "darkbloom": {
+        "state": STR, "state_file": STR, "state_age_s": NUM, "inference_active": BOOL, "load_transition_active": BOOL,
+        "version": STR, "started_at": STR, "uptime_s": NUM,
+        "warm_models": STRS, "serving": STRS, "advertised": STRS, "enabled_at_start": STRS,
+        "models": [{"model": STR, "state": STR, "running": NUM, "waiting": NUM}],
+        "coordinator": {"connected": BOOL, "since": STR, "last_request_at": STR},
+        "lifecycle": STR, "model_switch": STR,
+        "slots": [{"model": STR, "state": STR}],
+    },
+    "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
+    "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
+    "trace": "trace",
+    "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL},
+}
+
+
+def _clean(v, spec):
+    if isinstance(spec, dict):
+        return {k: _clean(v.get(k), s) for k, s in spec.items()} if isinstance(v, dict) else None
+    if isinstance(spec, list):
+        return [r for r in (_clean(x, spec[0]) for x in v[:16]) if r] if isinstance(v, list) else []
+    if spec == STR:
+        return v[:120] if isinstance(v, str) else None
+    if spec == NUM:
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) < 1e15 else None
+    if spec == "trace":
+        rows = []
+        for r in v[-60:] if isinstance(v, list) else []:
+            if isinstance(r, list):
+                rows.append([_clean(x, NUM) for x in (r + [None, None, None])[:3]])
+        return rows
+    if spec == BOOL:
+        return v if isinstance(v, bool) else None
+    return [x[:120] for x in v[:16] if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def sanitize(obj):
+    """The allowlisted snapshot, or None when the body is not a snapshot object."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("darkbloom"), dict):
+        return None
+    snap = _clean(obj, SPEC)
+    if snap["darkbloom"].get("state") not in _STATES:
+        snap["darkbloom"]["state"] = "unknown"
+    return snap
+
+
+def post(db, machine_id, body, now):
+    """(status, reply) for one POST from an already-authenticated machine. Keeps only the latest snapshot."""
+    if len(body) > MAX_BODY:
+        return (413, {"error": "too large"})
+    try:
+        snap = sanitize(json.loads(body))
+    except ValueError:
+        snap = None
+    if snap is None:
+        return (400, {"error": "send a status snapshot object"})
+    db.execute(SCHEMA)
+    db.execute("INSERT INTO machine_now (machine_id, received_at, snapshot) VALUES (?,?,?) "
+               "ON CONFLICT(machine_id) DO UPDATE SET received_at = excluded.received_at, snapshot = excluded.snapshot",
+               (machine_id, now, json.dumps(snap, sort_keys=True)))
+    db.commit()
+    return (200, {"ok": True})
+
+
+def earned_today(db, ids, today, settings, day_tz="UTC"):
+    """{machine_id: {earned_micro, gpu_micro, sandbox_micro, cost_micro, net_micro}} for the accounting day `today`, from the
+    same day_rows the report uses (earnings split GPU / Sandbox by kind; power cost from the minutes x the rate settings).
+    cost_micro and net_micro are None when no price is set."""
+    cost = RP.minute_costs(settings)
+    out = {}
+    for mid in ids:
+        rows = RP.day_rows(db, day_tz, today, today, machine=mid, settings=settings, cost=cost)
+        r = rows[0] if rows else {}
+        earned, c = r.get("earned_micro", 0), r.get("cost_micro", 0 if settings and not rows else None)
+        out[mid] = {"earned_micro": earned, "gpu_micro": r.get("gpu_micro", 0), "sandbox_micro": r.get("sandbox_micro", 0),
+                    "cost_micro": c, "net_micro": None if c is None else earned - c}
+    return out
+
+
+def view(db, now, known=(), profiles=None, today=None, settings=None):
+    """Every machine in `known` (with none given, every machine that has reported), with its latest snapshot (None when
+    it never reported), its display name and, when `today` is given, what it earned that day."""
+    db.execute(SCHEMA)
+    got = {m: (at, snap) for m, at, snap in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now")}
+    ids = sorted(set(known) or set(got))
+    money = earned_today(db, ids, today, settings) if today else {}
+    out = []
+    for mid in ids:
+        at, snap = got.get(mid, (None, None))
+        try:
+            snap = json.loads(snap) if snap else None
+        except ValueError:
+            snap = None
+        age = None if at is None else max(0, int(now - at))
+        prof = (profiles or {}).get(mid) or {}
+        out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
+                    "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
+                    "today": money.get(mid)})
+    return {"at": now, "stale_after_s": STALE_S, "machines": out}
