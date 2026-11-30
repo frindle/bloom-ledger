@@ -591,7 +591,8 @@ class Handler(BaseHTTPRequestHandler):
                     code, obj = MP.profile_post(self.path, body, self.server.db, MACHINES_PATH, time.time())
                 else:
                     code, obj = BS.admin_post(self.path, self.headers, body, MACHINES_PATH, time.time(),
-                                              set(I.load_tokens(TOKENS_PATH).values()))
+                                              set(I.load_tokens(TOKENS_PATH).values()),
+                                              {m for m, p in MP.list_profiles(self.server.db).items() if p["active"]})
             self.reply(code, PA.after_machine_change(self.path, code, obj, body, dbkey, ROOT, time.time()))
         elif self.path.startswith("/v1/accounting/"):
             denied = self.write_denied()
