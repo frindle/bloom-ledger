@@ -78,24 +78,28 @@ VM_GPU_SERVICE = "com.apple.gpusw.ParavirtualizedGraphicsGPUTask"   # a VM's GPU
 DARKBLOOM_EXE = re.compile(r"^(?:\S*/)?darkbloom(?:\s|$)")   # the provider binary itself, not a command naming it
 BRIDGES = ((SANDBOX_BRIDGE, SANDBOX_BRIDGE_COLUMNS), (NET_BRIDGE, NET_BRIDGE_COLUMNS), (USAGE_BRIDGE, USAGE_BRIDGE_COLUMNS))
 
-# Network bytes (read-only: nettop, no root). ONE long-running nettop in per-flow delta mode (no -P; bloom-power-log.py
-# NettopReader): each block is a process row followed by that process's connection rows, bytes since the previous
-# block, with the flow's interface and its two addresses. Only flows with an INTERNET remote address count (see
-# is_internet_remote); the process row's own sum is ignored because it also holds loopback and LAN flows.
+# Network bytes (read-only: nettop, no root). A one-shot per-flow nettop snapshot every NETTOP_POLL_S seconds (no -P;
+# bloom-power-log.py NettopPoller): each snapshot is a process row followed by that process's connection rows with the
+# flow's interface, its two addresses and its byte totals so far; the growth of each flow between two snapshots
+# (nettop_snapshot_delta) is one block. Only flows with an INTERNET remote address count (see is_internet_remote); the
+# process row's own sum is ignored because it also holds loopback and LAN flows.
 # nettop types the Cloudflare WARP tunnel (utun*, where app traffic flows while WARP is on) as "undefined" and the
 # physical NICs as "external", so both types are requested. The "whole machine" figure counts a flow only when it
 # runs on a physical interface: with WARP on, an app's inner flow is on utun* and WARP's own outer flow to a public
 # Cloudflare address is on en*, so the outer flow is counted and the inner one is not (each byte once). The per-process
 # gpu/sandbox figures also take a process's utun* flows (the outer flow belongs to the WARP process, not to them) and
 # never its outer ones, so they too count each byte once.
-# The block interval is the one knob that changes nothing about the byte numbers (delta mode: each block holds every
-# flow's bytes since the previous block; the sampler weights by the block's own dt_s) and cuts how often nettop formats
-# and writes a block. Measured on an M4 Mac: the long-running per-process nettop used 20-55% of a core while the
-# python sampler used 1-2%, so the cost is nettop's own (60 s trials of other -s values and -t/-m filters showed no
-# difference on a fresh process). Per-flow output is longer (a row per connection): its cost is NOT measured yet.
-NETTOP_INTERVAL_S = 15
-NETTOP_CMD = ["/usr/bin/nettop", "-x", "-n", "-d", "-L", "0", "-s", str(NETTOP_INTERVAL_S), "-t", "external",
-              "-t", "undefined", "-J", "interface,state,bytes_in,bytes_out"]
+# Why snapshots (2026-11-30): on macOS 27 a long-running nettop (delta mode, -s 15) used ~1.4 cores on every Mac,
+# mostly kernel time while it waited between blocks, whatever the flags; one snapshot costs ~0.1 s of CPU, so a 5 s
+# poll is ~2% of one core. The price: a flow that opens and closes between two snapshots is never seen, and a closed
+# flow's bytes since the last snapshot are lost. Measured over 3 min on an M4 Mac against the long-running delta
+# reader: darkbloom bytes within 5%, sandbox bytes equal.
+NETTOP_POLL_S = 5
+NETTOP_CMD = ["/usr/bin/nettop", "-x", "-n", "-L", "1", "-t", "external", "-t", "undefined",
+              "-J", "interface,state,bytes_in,bytes_out"]
+NETTOP_TIMEOUT_S = 10.0        # a snapshot takes ~0.1 s; one still running after this is killed and the poll skipped
+NETTOP_FLOW_MEMORY_S = 120.0   # a flow missing from a snapshot keeps its last totals this long, so a flow that drops
+                               # out of one listing and comes back is not counted again from zero
 NET_NAME_MAX = 15              # nettop prints at most 15 characters of a process name ("sandbox-macos-w")
 NET_SANDBOX_NAMES = tuple(sorted({p[:NET_NAME_MAX] for p in SANDBOX_PROCS + (VM_SERVICE,)}))
 DARKBLOOM_SERVICE_CMDS = ("start", "watchdog")     # the `darkbloom <cmd>` processes that are the provider service
@@ -478,7 +482,7 @@ NET_PORT_TAIL_RE = re.compile(r"[:.](?:\d+|\*)$")
 
 
 def parse_nettop_line(line):
-    """One line of `nettop -x -J interface,state,bytes_in,bytes_out` CSV (per-flow mode) ->
+    """One line of `nettop -x -J interface,state,bytes_in,bytes_out` CSV (per-flow mode, a snapshot or a delta block) ->
     ("header", None) for a block header (it starts with ","),
     ("proc", (name, pid, bytes_in, bytes_out)) for a process row (name.pid,,,in,out,),
     ("flow", (remote, iface, bytes_in, bytes_out)) for a connection row ("tcp4 local<->remote,en0,Established,in,out,";
@@ -505,6 +509,55 @@ def parse_nettop_line(line):
     if not dot or not name or not pid.isdigit():
         return None, None
     return "proc", (name, int(pid), b_in, b_out)
+
+
+def parse_nettop_snapshot(lines):
+    """Lines of one `nettop -L 1` per-flow snapshot (L.NETTOP_CMD) -> {(name, pid, flow, iface): [bytes_in, bytes_out,
+    remote]}: each connection's byte totals so far, keyed by its process and its full flow text (both addresses and
+    ports). Connections with the same key (several wildcard sockets of one process) are summed. A flow row before any
+    process row, and rows without byte counts (listening sockets), are ignored. Never raises."""
+    snap, proc = {}, None
+    for line in lines:
+        kind, val = parse_nettop_line(line)
+        if kind == "header":
+            proc = None
+        elif kind == "proc":
+            proc = (val[0], val[1])
+        elif kind == "flow" and proc is not None:
+            f = str(line).rstrip("\r\n").split(",")
+            if f and f[-1] == "":
+                f = f[:-1]
+            key = (proc[0], proc[1], ",".join(f[:-4]), val[1])
+            cur = snap.get(key)
+            if cur is None:
+                snap[key] = [val[2], val[3], val[0]]
+            else:
+                cur[0] += val[2]
+                cur[1] += val[3]
+    return snap
+
+
+def nettop_snapshot_delta(known, snap, now, memory_s=None):
+    """Bytes each connection moved since it was last seen -> (rows, known'). known: {key: [bytes_in, bytes_out,
+    remote, last_seen]} from the previous calls ({} before the first); snap: parse_nettop_snapshot of the new snapshot.
+    rows are net_block_bytes rows, [(name, pid, [(remote, iface, bytes_in, bytes_out)])] with only flows that moved.
+    A connection not in known opened since the last snapshot and counts its whole total. A total that went down (a
+    socket closed and another opened under the same key) counts 0 for that direction. known' keeps the new totals and
+    the flows missing from snap for memory_s (L.NETTOP_FLOW_MEMORY_S) after they were last seen. Never raises."""
+    memory_s = NETTOP_FLOW_MEMORY_S if memory_s is None else memory_s
+    out, order = {}, []
+    nxt = {k: v for k, v in known.items() if k not in snap and now - v[3] <= memory_s}
+    for key, (b_in, b_out, remote) in snap.items():
+        prev = known.get(key)
+        d_in, d_out = (b_in, b_out) if prev is None else (max(b_in - prev[0], 0), max(b_out - prev[1], 0))
+        nxt[key] = [b_in, b_out, remote, now]
+        if d_in or d_out:
+            pk = (key[0], key[1])
+            if pk not in out:
+                out[pk] = []
+                order.append(pk)
+            out[pk].append((remote, key[3], d_in, d_out))
+    return [(pk[0], pk[1], out[pk]) for pk in order], nxt
 
 
 def flow_remote(flow_name):
@@ -562,7 +615,7 @@ def classify_net_proc(name, pid, cmd=None, provider_pid=None):
 
 
 def net_block_bytes(rows, dt_s, classify):
-    """Sum one nettop per-flow delta block -> ({"gpu": [in, out], "sandbox": [in, out], "total": [in, out]}, notes).
+    """Sum one per-flow block (nettop_snapshot_delta) -> ({"gpu": [in, out], "sandbox": [in, out], "total": [in, out]}, notes).
     rows are (name, pid, flows) with flows = [(remote, iface, bytes_in, bytes_out)]; classify(name, pid) -> 'gpu' |
     'sandbox' | None. Only flows whose remote is on the internet count. gpu/sandbox take the process's internet flows
     on any interface; total takes those not on a tunnel interface (WARP: the outer flow counts, inner utun flows do

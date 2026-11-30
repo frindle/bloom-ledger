@@ -15,7 +15,7 @@ Every minute appends ONE row to ~/.darkbloom/power/power-log-YYYY-MM.csv (new fi
                           processes, and one busy VM per running sandbox job, are not other work.
     sandbox_jobs, gpu/sandbox/total_bytes_in/out   NOT in the power-log header: written to the sidecars
                           power/sandbox-jobs-YYYY-MM.csv and power/net-bytes-YYYY-MM.csv (L.bridge_row).
-                          Bytes come from one long-running per-flow nettop (NettopReader, NetProbe) and count INTERNET
+                          Bytes come from per-flow nettop snapshots every 5 s (NettopPoller, NetProbe) and count INTERNET
                           traffic only (public remote addresses; LAN, loopback, CGNAT, link-local and multicast
                           flows are left out). Rows carry net_scope=internet; older sidecar rows lack it (= all traffic).
     L.USAGE_COLUMNS       NOT in the header either: power/usage-YYYY-MM.csv. Per-process CPU time and energy
@@ -31,9 +31,7 @@ Usage: bloom-power-log.py            run forever (launchd KeepAlive)
 import argparse
 import ctypes
 import os
-import pty
 import queue
-import select
 import shutil
 import signal
 import struct
@@ -121,7 +119,7 @@ class Window:
 
 
     def add_net_block(self, dt_s, by_class):
-        """One nettop delta block's internet bytes (L.net_block_bytes) covering dt_s seconds."""
+        """One block's internet bytes (L.net_block_bytes: the flows' growth between two nettop snapshots) covering dt_s seconds."""
         if self.net is None:
             self.net = [0, 0, 0, 0]
             self.net_total = [0, 0]
@@ -146,8 +144,8 @@ class Window:
         notes = set(self.notes)
         span = end_ts - self.start
         # Blocks don't line up with the minute, so a window holds one block fewer or more than span / interval;
-        # the slack is at least one block, or a 15 s interval reads every 3-block minute as partial.
-        slack = max(0.25 * span, L.NETTOP_INTERVAL_S + 2)
+        # the slack is at least one block.
+        slack = max(0.25 * span, L.NETTOP_POLL_S + 2)
         if self.net is not None and span >= 30 and self.net_covered_s < span - slack:
             notes.add(f"net bytes partial ({self.net_covered_s:.0f}s of {span:.0f}s)")
         net = self.net or [""] * 4
@@ -296,37 +294,27 @@ class MacmonReader:
             pass
 
 
-# Run in a fresh single-threaded interpreter (start_new_session made it a session leader): make the pty on stdout its
-# controlling terminal, then become nettop. A failed ioctl still runs nettop, only without the hangup safeguard.
-NETTOP_CTTY = ("import fcntl, os, sys, termios\n"
-               "try:\n"
-               "    fcntl.ioctl(1, getattr(termios, 'TIOCSCTTY', 0x20007461), 0)\n"
-               "except OSError:\n"
-               "    pass\n"
-               "os.execv(sys.argv[1], sys.argv[1:])\n")
+class NettopPoller:
+    """Every L.NETTOP_POLL_S seconds (background thread) runs one `nettop -L 1` snapshot (L.NETTOP_CMD) and queues the
+    growth of each connection since the previous snapshot as (ts, dt_s, rows), rows = [(process name, pid, [(remote,
+    iface, bytes_in, bytes_out), ...])] (L.parse_nettop_snapshot, L.nettop_snapshot_delta). Never raises.
 
+    - The first snapshot is only the baseline. dt_s is the time between the two snapshots of a block.
+    - A snapshot that fails (nettop missing, exit status not 0, no header, still running after L.NETTOP_TIMEOUT_S and
+      killed) is skipped: the next good one spans the gap, so no time is lost, only flows that ended in it.
+    - Why not one long-running nettop: on macOS 27 it used ~1.4 cores on every Mac (see L.NETTOP_POLL_S). A snapshot
+      exits by itself within ~0.1 s, so a killed sampler leaves nothing running for long."""
 
-class NettopReader:
-    """Keeps ONE `nettop` (L.NETTOP_CMD: delta mode, a block every L.NETTOP_INTERVAL_S = 15 s) running in a background thread and queues
-    its blocks as (ts, dt_s, rows), rows = [(process name, pid, [(remote, iface, bytes_in, bytes_out), ...])]. Never raises.
-
-    - nettop block-buffers into a pipe (nothing arrived for 20 s+), so its stdout is a pseudo-terminal.
-    - The first block after every (re)start holds each flow's total so far, not a delta: it is dropped.
-    - A block ends at the next header, or after quiet_s with no output (nettop writes a block at once), so a block
-      is queued about a second after nettop wrote it. dt_s is the time since the previous block's header.
-    - nettop is restarted with backoff when it exits, and after max_age_s as a precaution against slow growth;
-      the restart loses the block in progress (up to one block, 15-30 s of per-process bytes; the row notes "net bytes partial").
-    - The pty is nettop's controlling terminal (NETTOP_CTTY, in a session of its own), so if the sampler dies, even
-      by SIGKILL, the pty hangs up and nettop gets SIGHUP. Without that an orphaned nettop kept writing to the dead
-      pty at 146% CPU (2026-11-03 test)."""
-
-    def __init__(self, cmd=None, quiet_s=1.0, max_age_s=24 * 3600.0, backoff_s=5.0):
+    def __init__(self, cmd=None, interval_s=None, timeout_s=None, memory_s=None):
         self.cmd = list(cmd or L.NETTOP_CMD)
-        self.quiet_s, self.max_age_s, self.backoff_s = quiet_s, max_age_s, backoff_s
+        self.interval_s = L.NETTOP_POLL_S if interval_s is None else interval_s
+        self.timeout_s = L.NETTOP_TIMEOUT_S if timeout_s is None else timeout_s
+        self.memory_s = memory_s
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.proc = None
-        self.runs = 0
+        self.runs = self.failures = 0
+        self.known, self.last_ts = {}, None
         self.thread = threading.Thread(target=self._run, daemon=True, name="nettop")
 
     def start(self):
@@ -336,95 +324,49 @@ class NettopReader:
         return True
 
     def _run(self):
-        backoff = self.backoff_s
         while not self.stop.is_set():
-            aged, got = self._run_once()
-            if aged:
-                continue                 # retired on purpose: start the next one at once
-            if got:
-                backoff = self.backoff_s
-            if self.stop.wait(backoff):
+            t0 = time.monotonic()
+            self.poll_once()
+            if self.stop.wait(max(0.0, self.interval_s - (time.monotonic() - t0))):
                 break
-            backoff = min(backoff * 2, 300.0)
 
-    def _run_once(self):
-        """One nettop process until it exits or ages out -> (aged, got_a_delta_block)."""
+    def snapshot(self):
+        """One nettop run -> its output lines, or None when it failed."""
         try:
-            master, slave = pty.openpty()
-        except OSError:
-            return False, False
-        try:
-            self.proc = subprocess.Popen([sys.executable, "-I", "-c", NETTOP_CTTY] + self.cmd,
-                                         stdin=subprocess.DEVNULL, stdout=slave, stderr=subprocess.DEVNULL,
-                                         close_fds=True, start_new_session=True)
-        except OSError:
-            os.close(master)
-            os.close(slave)
-            return False, False
-        os.close(slave)
-        self.runs += 1
-        started = time.time()
-        buf = b""
-        st = {"n": 0, "rows": None, "ts": None, "prev_ts": None, "got": False, "proc": None}
-        aged = False
-        try:
-            while not self.stop.is_set():
-                if time.time() - started > self.max_age_s:
-                    aged = True
-                    break
-                try:
-                    ready, _, _ = select.select([master], [], [], self.quiet_s)
-                except (OSError, ValueError):
-                    break
-                if not ready:
-                    self._finish(st)     # quiet: the block being read is complete
-                    continue
-                try:
-                    chunk = os.read(master, 65536)
-                except OSError:          # EIO: nettop exited, the pty closed
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                *lines, buf = buf.split(b"\n")
-                for raw in lines:
-                    kind, val = L.parse_nettop_line(raw.decode("utf-8", "replace"))
-                    if kind == "header":
-                        self._finish(st)
-                        st["rows"], st["ts"], st["proc"] = [], time.time(), None
-                    elif kind == "proc" and st["rows"] is not None:
-                        st["proc"] = (val[0], val[1], [])      # the process row's own sum is ignored: it holds LAN too
-                        st["rows"].append(st["proc"])
-                    elif kind == "flow" and st["proc"] is not None and st["rows"] is not None:
-                        st["proc"][2].append(val)
-        finally:
+            self.proc = subprocess.Popen(self.cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL, close_fds=True)
+            out, _ = self.proc.communicate(timeout=self.timeout_s)
+        except subprocess.TimeoutExpired:
             self._kill()
-            try:
-                os.close(master)
-            except OSError:
-                pass
-        return aged, st["got"]
+            return None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+        finally:
+            self.runs += 1
+        if self.proc.returncode != 0:
+            return None
+        lines = out.decode("utf-8", "replace").splitlines()
+        return lines if any(ln.startswith(",") for ln in lines) else None
 
-    def _finish(self, st):
-        """Queue the block being read, unless it is the run's first (cumulative totals, not a delta)."""
-        if st["rows"] is None:
+    def poll_once(self):
+        lines = self.snapshot()
+        if self.stop.is_set():
             return
-        if st["n"] > 0 and st["prev_ts"] is not None:
-            self.q.put((st["ts"], st["ts"] - st["prev_ts"], st["rows"]))
-            st["got"] = True
-        st["n"] += 1
-        st["prev_ts"], st["rows"], st["proc"] = st["ts"], None, None
+        if lines is None:
+            self.failures += 1
+            return
+        now = time.time()
+        rows, self.known = L.nettop_snapshot_delta(self.known, L.parse_nettop_snapshot(lines), now, self.memory_s)
+        if self.last_ts is not None:
+            self.q.put((now, now - self.last_ts, rows))
+        self.last_ts = now
 
     def _kill(self):
         p = self.proc
         try:
             if p and p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait(3)
+                p.kill()
+                p.wait(3)
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -442,7 +384,7 @@ class NettopReader:
 
 
 class NetProbe:
-    """Per poll (main thread): nettop per-flow blocks -> internet bytes by class (gpu, sandbox, whole machine).
+    """Per poll (main thread): NettopPoller's per-flow blocks -> internet bytes by class (gpu, sandbox, whole machine).
 
     Processes are classified with L.classify_net_proc against the latest ps run (_PS) and the provider pid from
     daemon-state.json. A pid once seen as the provider service stays gpu for gpu_memory_s, so the bytes of a
@@ -681,7 +623,7 @@ def main(argv=None):
               file=sys.stderr, flush=True)
     reader = MacmonReader(binary)
     reader.start()
-    nettop = NettopReader()
+    nettop = NettopPoller()
     if not nettop.start():
         print("bloom-power-log: nettop not found; gpu/sandbox byte columns stay empty", file=sys.stderr, flush=True)
     net = NetProbe(nettop)
