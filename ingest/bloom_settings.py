@@ -70,9 +70,13 @@ def add_machine(path, machine_id, now):
     return token
 
 
-def rotate_machine(path, machine_id, now, legacy_ids=()):
+def rotate_machine(path, machine_id, now, legacy_ids=(), profile_ids=()):
     """New token for a machine. A machine known only from the read-only bloom_tokens file is adopted: it gets a
-    machines.json entry marked "adopted", and load_tokens then ignores its old hash."""
+    machines.json entry marked "adopted", and load_tokens then ignores its old hash.
+
+    profile_ids: machines with an active profile. Settings lists those even when they have no token yet (lease or
+    purchase details saved before the Mac is set up, or saved again after a removal), so this is where such a
+    machine gets its first token; that also lifts an earlier removal, as Add a machine does."""
     import hashlib
     import json
     import secrets
@@ -81,9 +85,15 @@ def rotate_machine(path, machine_id, now, legacy_ids=()):
         raise ValueError(f"invalid machine_id: {machine_id!r}")
     data = read_machines(path)
     if machine_id not in data["machines"]:
-        if machine_id not in legacy_ids or machine_id in data["revoked"]:
+        legacy = machine_id in legacy_ids
+        if machine_id in profile_ids:
+            if machine_id in data["revoked"]:
+                data["revoked"].remove(machine_id)
+        elif not legacy or machine_id in data["revoked"]:
             raise ValueError(f"unknown machine_id: {machine_id!r}")
-        data["machines"][machine_id] = {"created": now, "adopted": True}
+        data["machines"][machine_id] = {"created": now}
+        if legacy:  # its bloom_tokens hash must stay dead once the id is no longer revoked
+            data["machines"][machine_id]["adopted"] = True
     token = secrets.token_urlsafe(32)
     h = hashlib.sha256(token.encode()).hexdigest()
     data["machines"][machine_id]["hash"] = h
@@ -106,7 +116,7 @@ def revoke_machine(path, machine_id):
     write_machines(path, data)
     return None
 
-def admin_post(path, headers, body, machines_path, now, legacy_ids=()):
+def admin_post(path, headers, body, machines_path, now, legacy_ids=(), profile_ids=()):
     import json
     import bloom_ingest
     if path == "/v1/settings/machines":
@@ -135,7 +145,7 @@ def admin_post(path, headers, body, machines_path, now, legacy_ids=()):
         if not isinstance(mid, str) or not bloom_ingest.MID_RE.match(mid):
             return (400, {"error": "bad request"})
         try:
-            token = rotate_machine(machines_path, mid, now, legacy_ids)
+            token = rotate_machine(machines_path, mid, now, legacy_ids, profile_ids)
         except ValueError:
             return (404, {"error": "unknown machine"})
         return (200, {"id": mid, "token": token})
