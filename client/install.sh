@@ -74,7 +74,7 @@ if [ "$UNINSTALL" = 1 ]; then
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
-  rm -rf "$APP/client" "$APP/client.new" "$APP/logs" "$APP/bin" "$APP/python"
+  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
   rm -f "$DBK/ledger.json"
   if [ "$DELETE_DATA" = 1 ]; then
