@@ -2,7 +2,7 @@
 
 gpu_bytes_in/out, sandbox_bytes_in/out, total_bytes_in/out are NOT in the main power-log header here; they always go
 to power/net-bytes-YYYY-MM.csv (and sandbox_jobs to power/sandbox-jobs-YYYY-MM.csv). Since 2026-11-19 all of them count
-INTERNET traffic only and come from one long-running per-flow nettop in delta mode (a fake nettop script here, plus
+INTERNET traffic only; since 2026-11-30 they come from per-flow nettop snapshots every 5 s (a fake nettop script here, plus
 synthetic per-flow lines using documentation addresses as stand-in public ones); the net_scope column marks those rows.
 A restarted process or a glitch never yields a negative or a spike. Temp files and fake commands
 only: never runs the real nettop, never probes Darkbloom.
@@ -355,203 +355,169 @@ def test_sample_once_feeds_the_net_probe_after_the_ps_run(monkeypatch):
     assert w.net is None
 
 
-# ---------------------------------------------------------------- NettopReader against a fake nettop
-FAKE = r'''#!/usr/bin/env python3
+# ---------------------------------------------------------------- snapshots -> per-flow blocks
+def snap_lines(*procs):
+    """procs: (name.pid, [(flow text, iface, in, out)]) -> one snapshot's lines as nettop prints them."""
+    out = [HDR]
+    for proc, flows in procs:
+        out.append(f"{proc},,,0,0,")
+        out += [f"{f},{i},Established,{bi},{bo}," for f, i, bi, bo in flows]
+    return out
+
+
+F1 = "tcp4 192.168.1.5:50000<->203.0.113.9:443"
+F2 = "tcp4 192.168.1.5:50001<->203.0.113.9:443"
+FLAN = "tcp4 192.168.1.5:50002<->192.168.1.20:445"
+
+
+def test_a_snapshot_keys_each_connection_by_process_and_full_flow_text():
+    snap = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 100, 10), (F2, "en0", 5, 6)]),
+                                              ("Safari.12", [(F1, "en0", 7, 8)])))
+    assert snap == {("darkbloom", 10, F1, "en0"): [100, 10, PUB], ("darkbloom", 10, F2, "en0"): [5, 6, PUB],
+                    ("Safari", 12, F1, "en0"): [7, 8, PUB]}
+
+
+def test_a_snapshot_sums_same_key_sockets_and_ignores_orphans_listeners_and_cut_lines():
+    lines = [HDR, F1 + ",en0,Established,999,999,",                 # a flow before any process row
+             "airportd.502,,,0,0,", "udp4 *:*<->*:*,,,3,4,", "udp4 *:*<->*:*,,,10,20,",
+             "launchd.1,,,0,0,", "tcp4 *:5900<->*:*,,Listen,,,", F1 + ",en0,Established"]
+    assert L.parse_nettop_snapshot(lines) == {("airportd", 502, "udp4 *:*<->*:*", ""): [13, 24, ""]}
+
+
+def test_snapshot_deltas_count_growth_new_flows_whole_and_never_a_negative():
+    k0 = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 100, 10), (FLAN, "en0", 5, 5)])))
+    rows, known = L.nettop_snapshot_delta({}, k0, NOW)
+    assert len(known) == 2                    # the caller drops the first call's rows: it is only the baseline
+    k1 = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 150, 12), (F2, "en0", 40, 4),
+                                                              (FLAN, "en0", 5, 5)])))
+    rows, known = L.nettop_snapshot_delta(known, k1, NOW + 5)
+    assert rows == [("darkbloom", 10, [(PUB, "en0", 50, 2), (PUB, "en0", 40, 4)])], "an idle flow is not a row"
+    k2 = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 20, 30)])))   # same key, a new socket
+    rows, known = L.nettop_snapshot_delta(known, k2, NOW + 10)
+    assert rows == [("darkbloom", 10, [(PUB, "en0", 0, 18)])]
+    by, _ = L.net_block_bytes(rows, 5.0, lambda n, p: "gpu")
+    assert by == {"gpu": [0, 18], "sandbox": [0, 0], "total": [0, 18]}
+
+
+def test_a_flow_missing_from_one_snapshot_is_not_counted_again_until_it_is_forgotten():
+    s1 = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 1000, 100)])))
+    _, known = L.nettop_snapshot_delta({}, s1, NOW)
+    _, known = L.nettop_snapshot_delta(known, {}, NOW + 5)          # dropped out of one listing
+    s3 = L.parse_nettop_snapshot(snap_lines(("darkbloom.10", [(F1, "en0", 1010, 100)])))
+    rows, known = L.nettop_snapshot_delta(known, s3, NOW + 10)
+    assert rows == [("darkbloom", 10, [(PUB, "en0", 10, 0)])]
+    _, known = L.nettop_snapshot_delta(known, {}, NOW + 20)
+    _, known = L.nettop_snapshot_delta(known, {}, NOW + 10 + L.NETTOP_FLOW_MEMORY_S + 1)
+    assert known == {}, "a closed flow is forgotten after NETTOP_FLOW_MEMORY_S"
+
+
+def test_nettop_command_is_a_one_shot_per_flow_snapshot():
+    c = L.NETTOP_CMD
+    assert c[c.index("-L") + 1] == "1", "one sample, then nettop exits (a long-running nettop costs ~1.4 cores)"
+    assert "-d" not in c and "-s" not in c, "totals so far, not delta mode"
+    assert L.NETTOP_POLL_S <= 10 and L.NETTOP_TIMEOUT_S >= 2 * 0.1
+
+
+# ---------------------------------------------------------------- NettopPoller against a fake nettop
+FAKE = r"""#!/usr/bin/env python3
 import os, sys, time
-mode = os.environ.get("FAKE_MODE", "steady")
-blocks = int(os.environ.get("FAKE_BLOCKS", "4"))
-for i in range(blocks):
-    sys.stdout.write(",interface,state,bytes_in,bytes_out,\n")
-    base = 10**9 if i == 0 else 0          # block 0: cumulative totals, never a delta
-    sys.stdout.write("darkbloom.98299,,,%d,%d,\n" % (base + 100 + i + 9, base + 10 + i))
-    sys.stdout.write("tcp4 192.168.1.5:50000<->203.0.113.9:443,en0,Established,%d,%d,\n" % (base + 100 + i, base + 10 + i))
-    sys.stdout.write("tcp4 192.168.1.5:50001<->192.168.1.20:445,en0,Established,9,0,\n")
-    sys.stdout.write("sandbox-macos-w.27308,,,%d,7,\n" % (base + 5))
-    sys.stdout.write("udp6 fd00::5.5000<->2001:db8:1::9.443,en0,,%d,7,\n" % (base + 5))
-    sys.stdout.flush()
-    time.sleep(0.4)
-if mode == "hang":
+d = os.environ["FAKE_DIR"]
+n = len(os.listdir(d))
+open(os.path.join(d, str(n)), "w").close()
+mode = os.environ.get("FAKE_MODE", "ok")
+if mode == "hang" or (mode == "hang-second" and n == 1):
     time.sleep(60)
-'''
-
-
-def fake_nettop(tmp_path):
-    p = tmp_path / "nettop"
-    p.write_text(FAKE.replace("#!/usr/bin/env python3", "#!" + sys.executable))
-    p.chmod(0o755)
-    return str(p)
-
-
-def wait_blocks(rd, n, timeout=15.0):
-    got, end = [], time.time() + timeout
-    while time.time() < end and len(got) < n:
-        got += rd.drain()
-        time.sleep(0.05)
-    return got
-
-
-def test_reader_drops_each_runs_first_block_and_restarts(tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_BLOCKS", "3")
-    rd = S.NettopReader(cmd=[fake_nettop(tmp_path)], quiet_s=0.15, backoff_s=0.2)
-    assert rd.start()
-    try:
-        got = wait_blocks(rd, 4)        # two delta blocks per run (3 blocks, the first dropped), two runs
-    finally:
-        rd.close()
-    assert len(got) >= 4 and rd.runs >= 2
-    for ts, dt_s, rows in got:
-        assert 0.2 < dt_s < 2.0
-        assert all(f[2] < 10**9 for _, _, flows in rows for f in flows), "a run's first (cumulative) block leaked"
-        assert [(n, p) for n, p, _ in rows] == [("darkbloom", 98299), ("sandbox-macos-w", 27308)]
-        assert [f[0] for f in rows[0][2]] == ["203.0.113.9", "192.168.1.20"] and rows[1][2][0][:2] == ("2001:db8:1::9", "en0")
-    assert [r[0][2][0][2] for _, _, r in got[:4]] == [101, 102, 101, 102]
-    by, _ = L.net_block_bytes(got[0][2], got[0][1], lambda n, p: {98299: "gpu", 27308: "sandbox"}.get(p))
-    assert by == {"gpu": [101, 11], "sandbox": [5, 7], "total": [106, 18]}, "the LAN flow in the fake output is left out"
-
-
-def test_reader_retires_an_old_nettop_and_starts_a_new_one(tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_BLOCKS", "50")
-    rd = S.NettopReader(cmd=[fake_nettop(tmp_path)], quiet_s=0.15, max_age_s=1.5, backoff_s=30)
-    assert rd.start()
-    try:
-        end = time.time() + 12
-        while time.time() < end and rd.runs < 2:
-            time.sleep(0.1)
-        runs = rd.runs
-    finally:
-        rd.close()
-    assert runs >= 2, "an aged-out nettop is replaced at once, without the error backoff"
-
-
-def test_reader_close_stops_a_hung_nettop(tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_BLOCKS", "2")
-    monkeypatch.setenv("FAKE_MODE", "hang")
-    rd = S.NettopReader(cmd=[fake_nettop(tmp_path)], quiet_s=0.15)
-    assert rd.start()
-    got = wait_blocks(rd, 1)
-    proc = rd.proc
-    rd.close()
-    rd.thread.join(10)
-    assert len(got) == 1 and not rd.thread.is_alive() and proc.poll() is not None
-
-
-HOST = r"""
-import importlib.util, sys, time
-sp = importlib.util.spec_from_file_location("bpl_host", sys.argv[1])
-m = importlib.util.module_from_spec(sp)
-sp.loader.exec_module(m)
-r = m.NettopReader(cmd=[sys.argv[2]], quiet_s=0.15)
-assert r.start()
-while r.proc is None:
-    time.sleep(0.05)
-print(r.proc.pid, flush=True)
-time.sleep(60)
+if mode == "fail-second" and n == 1:
+    sys.exit(1)
+w = sys.stdout.write
+w(",interface,state,bytes_in,bytes_out,\n")
+w("darkbloom.98299,,,0,0,\n")
+w("tcp4 192.168.1.5:50000<->203.0.113.9:443,en0,Established,%d,%d,\n" % (10**9 + 100 * n, 10**9 + 10 * n))
+w("tcp4 192.168.1.5:50001<->192.168.1.20:445,en0,Established,%d,0,\n" % (9 * n))
+w("sandbox-macos-w.27308,,,0,0,\n")
+w("udp6 fd00::5.5000<->2001:db8:1::9.443,en0,,%d,7,\n" % (5 * n))
 """
 
 
-def test_a_killed_sampler_does_not_leave_nettop_running(tmp_path, monkeypatch):
-    """2026-11-03: after a SIGKILLed sampler, the orphaned nettop wrote to the dead pty at 146% CPU. The pty is now
-    its controlling terminal, so the hangup ends it (the fake here sleeps, so only SIGHUP can)."""
-    monkeypatch.setenv("FAKE_BLOCKS", "2")
-    monkeypatch.setenv("FAKE_MODE", "hang")
-    host = tmp_path / "host.py"
-    host.write_text(HOST)
-    p = subprocess.Popen([sys.executable, str(host), str(CLIENT / "bloom-power-log.py"), fake_nettop(tmp_path)],
-                         stdout=subprocess.PIPE, text=True,
-                         env={**os.environ, "PYTHONPATH": str(HERE)})
-    child = None
-    try:
-        child = int(p.stdout.readline())
-        time.sleep(1.5)                  # the wrapper has become the fake nettop, which wrote its blocks
-        os.kill(child, 0)
-        p.kill()
-        p.wait(5)
-        end = time.time() + 10
-        while time.time() < end:
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
-                child = None
-                break
-            time.sleep(0.1)
-        assert child is None, "nettop outlived a SIGKILLed sampler"
-    finally:
-        if p.poll() is None:
-            p.kill()
-        if child is not None:
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+def fake_nettop(tmp_path, monkeypatch, mode="ok"):
+    p = tmp_path / "nettop"
+    p.write_text(FAKE.replace("#!/usr/bin/env python3", "#!" + sys.executable))
+    p.chmod(0o755)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setenv("FAKE_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("FAKE_MODE", mode)
+    return str(p)
 
 
-def test_reader_without_nettop_does_not_start(tmp_path):
-    assert S.NettopReader(cmd=[str(tmp_path / "no-such-nettop")]).start() is False
+def test_poller_queues_each_snapshots_growth_after_a_baseline(tmp_path, monkeypatch):
+    pl = S.NettopPoller(cmd=[fake_nettop(tmp_path, monkeypatch)], interval_s=0)
+    for _ in range(3):
+        pl.poll_once()
+    got = pl.drain()
+    assert len(got) == 2 and pl.runs == 3 and pl.failures == 0
+    for ts, dt_s, rows in got:
+        assert 0 < dt_s < 5
+        assert rows == [("darkbloom", 98299, [(PUB, "en0", 100, 10), (LAN, "en0", 9, 0)]),
+                        ("sandbox-macos-w", 27308, [(PUB6, "en0", 5, 0)])], "the baseline's billions never leak"
+    by, _ = L.net_block_bytes(got[0][2], got[0][1], lambda n, p: {98299: "gpu", 27308: "sandbox"}.get(p))
+    assert by == {"gpu": [100, 10], "sandbox": [5, 0], "total": [105, 10]}, "the LAN flow is left out"
 
 
-def test_nettop_interval_is_one_constant_and_the_byte_totals_do_not_depend_on_it():
-    i = L.NETTOP_CMD.index("-s")
-    assert L.NETTOP_CMD[i + 1] == str(L.NETTOP_INTERVAL_S) and L.NETTOP_INTERVAL_S >= 15
-    assert "-d" in L.NETTOP_CMD and L.NETTOP_CMD[L.NETTOP_CMD.index("-L") + 1] == "0"   # delta mode, no line limit
+def test_a_failed_snapshot_is_skipped_and_the_next_block_spans_the_gap(tmp_path, monkeypatch):
+    pl = S.NettopPoller(cmd=[fake_nettop(tmp_path, monkeypatch, "fail-second")], interval_s=0)
+    pl.poll_once()
+    t_base = pl.last_ts
+    pl.poll_once()
+    assert pl.failures == 1 and pl.drain() == []
+    pl.poll_once()
+    (ts, dt_s, rows), = pl.drain()
+    assert abs(dt_s - (ts - t_base)) < 1e-6 and rows[0][2][0] == (PUB, "en0", 200, 20), "two polls' growth, once"
+
+
+def test_a_hung_nettop_is_killed_at_the_timeout(tmp_path, monkeypatch):
+    pl = S.NettopPoller(cmd=[fake_nettop(tmp_path, monkeypatch, "hang")], interval_s=0, timeout_s=0.5)
+    t0 = time.time()
+    pl.poll_once()
+    assert time.time() - t0 < 5 and pl.failures == 1 and pl.proc.poll() is not None
+
+
+def test_poller_thread_runs_and_close_stops_it(tmp_path, monkeypatch):
+    pl = S.NettopPoller(cmd=[fake_nettop(tmp_path, monkeypatch, "hang-second")], interval_s=0.05, timeout_s=30)
+    assert pl.start()
+    end = time.time() + 10
+    while time.time() < end and pl.runs < 1:
+        time.sleep(0.05)
+    time.sleep(0.3)                           # the second snapshot hangs
+    proc = pl.proc
+    pl.close()
+    pl.thread.join(10)
+    assert not pl.thread.is_alive() and proc.poll() is not None, "close kills a running snapshot"
+
+
+def test_poller_without_nettop_does_not_start(tmp_path):
+    assert S.NettopPoller(cmd=[str(tmp_path / "no-such-nettop")]).start() is False
+
+
+def test_the_byte_totals_do_not_depend_on_the_block_length():
     rows = [("darkbloom", 10, [flow(PUB, "en0", 1000, 2000)]), ("sandbox-macos-w", 11, [flow(PUB, "en0", 30, 40)]),
             ("Safari", 12, [flow(PUB, "en0", 5, 5)])]
     classify = lambda name, pid: {"darkbloom": "gpu", "sandbox-macos-w": "sandbox"}.get(name)   # noqa: E731
-    # the same bytes, whatever the block length: a 15 s block is not read as a glitch below the 40 Gbit/s cap
     a, na = L.net_block_bytes(rows, 5.0, classify)
-    b, nb = L.net_block_bytes(rows, float(L.NETTOP_INTERVAL_S), classify)
+    b, nb = L.net_block_bytes(rows, 15.0, classify)
     assert a == b == {"gpu": [1000, 2000], "sandbox": [30, 40], "total": [1035, 2045]} and na == nb == []
 
 
-def test_a_minute_holding_one_block_fewer_is_not_partial_but_two_fewer_is():
-    blk = float(L.NETTOP_INTERVAL_S)
+def test_a_minute_holding_one_block_fewer_is_not_partial_but_a_real_gap_is():
+    blk = float(L.NETTOP_POLL_S)
     per_min = int(60 // blk)
     w = S.Window(NOW - 60)
     for _ in range(per_min - 1):            # block edges don't line up with the minute: one block fewer is normal
         w.add_net_block(blk - 0.2, {"gpu": [0, 0], "sandbox": [0, 0], "total": [0, 0]})
     assert "net bytes partial" not in w.row(NOW, None)["note"]
     w = S.Window(NOW - 60)
-    for _ in range(per_min - 2):            # two missing blocks is a real gap (a nettop restart)
+    for _ in range(per_min // 2):           # half the minute missing is a real gap
         w.add_net_block(blk, {"gpu": [0, 0], "sandbox": [0, 0], "total": [0, 0]})
     assert "net bytes partial" in w.row(NOW, None)["note"]
-
-
-# ---------------------------------------------------------------- partial blocks
-PARTIAL = r'''#!/usr/bin/env python3
-import sys, time
-w = sys.stdout.write
-for i in range(3):
-    w(",interface,state,bytes_in,bytes_out,\n")
-    if i == 0:
-        w("darkbloom.1,,,5,5,\n")
-    elif i == 1:
-        # a flow row that appears before any process row (a block cut at the top) is ignored, and a half-written
-        # short line is not a row
-        w("tcp4 192.168.1.5:5<->203.0.113.9:443,en0,Established,999,999,\n")
-        w("darkbloom.1,,,1,1,\n")
-        w("tcp4 192.168.1.5:6<->203.0.113.9:443,en0,Established,11,12,\n")
-        w("tcp4 192.168.1.5:7<->203.0.113.9:443,en0,Established\n")
-    else:
-        w("darkbloom.1,,,1,1,\n")
-        w("tcp4 192.168.1.5:6<->203.0.113.9:443,en0,Established,21,22,\n")
-    sys.stdout.flush()
-    time.sleep(0.4)
-time.sleep(1.0)
-'''
-
-
-def test_a_block_cut_short_keeps_its_complete_flows_and_ignores_orphans(tmp_path):
-    p = tmp_path / "nettop"
-    p.write_text(PARTIAL.replace("#!/usr/bin/env python3", "#!" + sys.executable))
-    p.chmod(0o755)
-    rd = S.NettopReader(cmd=[str(p)], quiet_s=0.15, backoff_s=30)
-    assert rd.start()
-    try:
-        got = wait_blocks(rd, 2)
-    finally:
-        rd.close()
-    assert len(got) >= 2
-    assert got[0][2] == [("darkbloom", 1, [("203.0.113.9", "en0", 11, 12)])]
-    assert got[1][2] == [("darkbloom", 1, [("203.0.113.9", "en0", 21, 22)])]
 
 
 # ---------------------------------------------------------------- history marker
