@@ -17,6 +17,8 @@ def body_html():
         '  <p id="banner" class="banner" role="alert" hidden>Can\'t reach the ledger. Showing nothing until it answers.</p>\n'
         '  <section class="now" aria-labelledby="now-h"><h2 id="now-h">Your Macs</h2>\n'
         '    <p id="now-total" class="ntotal"></p>\n'
+        '    <p class="nkey meta" aria-hidden="true">Last hour: <span class="k k-w"></span> power, <span class="k k-inf"></span> serving, '
+        '<span class="k k-sbx"></span> Sandbox job.</p>\n'
         '    <ul id="now" class="rack"></ul>\n'
         '    <p id="now-note" class="meta" role="status"></p>\n'
         '  </section>\n'
@@ -245,7 +247,9 @@ def now_js():
     const dl = el("dl", "nrows"), sa = st.sampler, co = dbk.coordinator || {}, ho = st.host || {};
     line(dl, "Power", sa && sa.watts != null ? sa.watts + " W" : "not measured");
     line(dl, "GPU", sa && sa.gpu_pct != null ? sa.gpu_pct + " %" : "not measured");
-    line(dl, "Coordinator", co.connected === true ? "connected" + (co.since ? " since " + co.since.replace("T", " ").replace("Z", " UTC") : "")
+    const since = co.since ? new Date(co.since) : null;
+    const sinceText = since && !isNaN(since) ? since.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : co.since;
+    line(dl, "Coordinator", co.connected === true ? "connected" + (sinceText ? " since " + sinceText : "")
       : co.connected === false ? "not connected" : "unknown", co.connected === false);
     line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
     line(dl, "BloomGauge", ho.bloomgauge ? "running" : "not running");
@@ -291,7 +295,10 @@ def now_js():
     if (focused) { const b = rack.querySelector('[data-id="' + focused + '"]'); if (b) b.focus(); }
     const seen = ms.filter(m => m.status).length, serving = made.filter(x => x[1].serving).length;
     const earned = ms.reduce((a, m) => a + (m.today ? m.today.earned_micro : 0), 0);
-    total.textContent = ms.length ? "Today: " + money(earned) + " earned across " + plural(ms.length, "Mac", "Macs") + ", " + serving + " serving." : "";
+    // the ledger's day is the UTC day (same as the books), so name when it started here
+    const t0 = new Date(); t0.setUTCHours(0, 0, 0, 0);
+    const lead = t0.getTimezoneOffset() ? "Since " + t0.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + " (the ledger's UTC day)" : "Today";
+    total.textContent = ms.length ? lead + ": " + money(earned) + " earned across " + plural(ms.length, "Mac", "Macs") + ", " + serving + " serving." : "";
     note.textContent = seen ? "" : "No Mac has checked in yet. Run the installer from Setup on each Mac.";
   }
   tick();
@@ -944,6 +951,8 @@ def style_block():
         '  .udo { overflow-wrap: anywhere; }\n'
         '  .utrace { display: block; min-width: 0; } .utrace svg { display: block; width: 100%; height: 2.25rem; overflow: visible; }\n'
         '  .tr-w { stroke: var(--gpu); stroke-width: 1.5; stroke-linejoin: round; } .tr-inf { fill: var(--sealed); opacity: .22; } .tr-sbx { fill: var(--sandbox); opacity: .8; }\n'
+        '  .nkey { margin: 0 0 .6rem; } .k { display: inline-block; width: .9rem; height: .7rem; vertical-align: middle; margin-left: .25rem; }\n'
+        '  .k-w { height: 0; border-top: 2px solid var(--gpu); } .k-inf { background: var(--sealed); opacity: .3; } .k-sbx { height: .3rem; background: var(--sandbox); }\n'
         '  .uearn { display: block; text-align: right; } .uearn-n { display: block; font: 650 1.5rem/1.15 ui-rounded, system-ui, sans-serif; font-variant-numeric: tabular-nums; }\n'
         '  .uafter { display: block; color: var(--muted); font-size: var(--fs-small, .875rem); font-variant-numeric: tabular-nums; }\n'
         '  .udetail { padding: .25rem 1rem 1rem 2.6rem; max-width: 40rem; } .udetail p { margin: .35rem 0; }\n'

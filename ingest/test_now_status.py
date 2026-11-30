@@ -1,6 +1,7 @@
 """The "Now" status view: the Mac's snapshot builder, the POST/GET /v1/status/now routes, and the rack on the home page."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -116,13 +117,13 @@ def test_view_lists_machines_that_never_reported_with_their_name(tmp_path):
     assert names["b"]["name"] == "b" and names["b"]["status"] is None
 
 
-def run_page(tmp_path, view):
+def run_page(tmp_path, view, tz="UTC"):
     page = tmp_path / "home.html"
     page.write_text(PA.render_page())
     sp = tmp_path / "s.json"
     sp.write_text(json.dumps({"fetch": {"/v1/status/now": {"status": 200, "body": view}}, "steps": []}))
     res = subprocess.run(["node", str(HERE / "dom_harness.js"), str(page), str(sp)], capture_output=True, text=True, timeout=60,
-                         env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
+                         env={**{k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"}, "TZ": tz})
     assert res.returncode == 0 and res.stdout, res.stderr[-600:]
     out = json.loads(res.stdout)
     assert out["errors"] == [], out["errors"]
@@ -147,6 +148,12 @@ def test_rack_renders_one_row_per_mac_with_sentence_and_totals(tmp_path):
     assert "Idle, model loaded" in rack["text"] and "Offline, last seen 12 minutes ago" in rack["text"]
     assert "$2.50" in rack["text"] and "after power $2.40" in rack["text"]
     assert total == "Today: $2.50 earned across 3 Macs, 1 serving.", total
+
+
+def test_rack_total_names_when_the_utc_day_started_here(tmp_path):
+    view = {"machines": [mac("studio", "serving", 20, 2500000)]}
+    total = D.find(run_page(tmp_path, view, tz="America/Los_Angeles"), "now-total")["text"]
+    assert re.match(r"^Since [45]:00\sPM \(the ledger's UTC day\): \$2\.50 earned across 1 Mac, 1 serving\.$", total), total
 
 
 def test_rack_empty_state_says_what_to_do(tmp_path):
