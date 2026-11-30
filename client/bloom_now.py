@@ -1,0 +1,255 @@
+"""Build and send the small "Now" status snapshot (stdlib only).
+
+The snapshot is built from an explicit allowlist of fields read from Darkbloom's daemon-state.json, the sampler's newest
+power-log row and sandbox-jobs sidecar, and a few host facts. Nothing else is copied: no whole files, no keys, no
+attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files. Every read tolerates a
+missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
+latest one per machine."""
+import csv
+import json
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import bloom_power_lib as P
+
+VERSION = 1
+STATE_STALE_S = 120.0          # daemon-state.json older than this: the provider is not writing it (off)
+SAMPLER_MAX_AGE_S = 600.0      # a power row older than this is not "now"
+TAIL_BYTES = 49152          # 60 power-log rows of ~300 bytes fit with room
+TRACE_MINUTES = 60
+MAX_MODELS = 16
+MAX_NAME = 120
+MAX_PROCS = 6
+MAX_SLOTS = 8
+TIMEOUT_S = 15
+UNSAFE = re.compile(r"[^\x20-\x7e]")
+
+
+def _s(v, n=MAX_NAME):
+    """A short printable string, or None."""
+    if not isinstance(v, str):
+        return None
+    v = UNSAFE.sub("", v).strip()[:n]
+    return v or None
+
+
+def _num(v, lo=0.0, hi=1e12):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or not lo <= v <= hi:
+        return None
+    return round(float(v), 2)
+
+
+def _int(v, hi=10 ** 9):
+    n = _num(v, 0, hi)
+    return None if n is None else int(n)
+
+
+def _epoch(v):
+    """Seconds since the epoch from a number in seconds or milliseconds, or None."""
+    n = _num(v, 1, 1e14)
+    if n is None:
+        return None
+    return n / 1000.0 if n > 1e11 else n
+
+
+def _iso(v):
+    e = _epoch(v)
+    return None if e is None else P.utc_iso(e)
+
+
+def _names(v):
+    """Model names from a list of names, a list of {model|name|id}, or {"models": [...]} / {"model": name}."""
+    if isinstance(v, dict):
+        v = v.get("models") if isinstance(v.get("models"), list) else ([v["model"]] if "model" in v else [])
+    out = []
+    for x in v if isinstance(v, list) else []:
+        if isinstance(x, dict):
+            x = x.get("model") or x.get("name") or x.get("id")
+        x = _s(x)
+        if x and x not in out:
+            out.append(x)
+    return out[:MAX_MODELS]
+
+
+def _dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def darkbloom_part(home, now):
+    """(darkbloom fields, memory fields) from <home>/daemon-state.json; state "unknown" when it is missing or unreadable."""
+    try:
+        d = json.loads((Path(home) / "daemon-state.json").read_text())
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
+    except (OSError, ValueError):
+        return {"state": "unknown", "state_file": "missing"}, {}
+    written = _num(d.get("written_at"), 1, 1e11)
+    age = None if written is None else max(0.0, now - written)
+    fresh = age is not None and age <= STATE_STALE_S
+    cap = _dict(d.get("capacity"))
+    models = []
+    for m in cap.get("model_activity") if isinstance(cap.get("model_activity"), list) else []:
+        if isinstance(m, dict) and _s(m.get("model")):
+            models.append({"model": _s(m["model"]), "state": _s(m.get("state"), 40),
+                           "running": _int(m.get("running"), 10 ** 6), "waiting": _int(m.get("waiting"), 10 ** 6)})
+    models = models[:MAX_MODELS]
+    busy = bool(d.get("inference_active")) or sum(m["running"] or 0 for m in models) > 0
+    if not fresh:
+        state = "off"
+    elif d.get("load_transition_active") is True:
+        state = "loading"
+    else:
+        state = "serving" if busy else "idle"
+    cc = _dict(d.get("coordinator_connection"))
+    started = _epoch(d.get("started_at"))
+    slots = [{"model": _s(s.get("model")), "state": _s(s.get("state"), 40)}
+             for s in (d.get("slots") if isinstance(d.get("slots"), list) else []) if isinstance(s, dict)]
+    dbk = {
+        "state": state, "state_file": "ok" if fresh else "stale",
+        "state_age_s": None if age is None else round(age),
+        "inference_active": bool(d.get("inference_active")),
+        "load_transition_active": bool(d.get("load_transition_active")),
+        "version": _s(d.get("version"), 40),
+        "started_at": None if started is None else P.utc_iso(started),
+        "uptime_s": None if started is None else max(0, int(now - started)),
+        "warm_models": _names(d.get("warm_models")),
+        "serving": _names(d.get("serving_selection")),
+        "advertised": _names(d.get("advertised_models")),
+        "enabled_at_start": _names(d.get("enabled_models_at_start")),
+        "models": models,
+        "coordinator": {"connected": cc.get("connected") if isinstance(cc.get("connected"), bool) else None,
+                        "since": _iso(cc.get("since")), "last_request_at": _iso(cc.get("last_request_at"))},
+        "lifecycle": _s(_dict(d.get("lifecycle")).get("outcome"), 60),
+        "model_switch": _s(_dict(d.get("model_switch")).get("outcome"), 60),
+        "slots": slots[:MAX_SLOTS],
+    }
+    mem = {"total_gb": _num(cap.get("total_memory_gb")), "gpu_active_gb": _num(cap.get("gpu_memory_active_gb")),
+           "free_for_load_gb": _num(cap.get("free_for_load_gb"))}
+    return dbk, mem
+
+
+def _tail_rows(path, n, columns=None):
+    """The last n data rows of a CSV as dicts (header from its first line, or `columns`); [] when unreadable."""
+    try:
+        with open(path, "rb") as f:
+            head = f.readline().decode("utf-8", "replace").strip()
+            size = f.seek(0, 2)
+            f.seek(max(0, size - TAIL_BYTES))
+            tail = f.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    lines = [ln for ln in tail.splitlines() if ln.strip() and ln.strip() != head][-n:]
+    try:
+        cols = next(csv.reader([head])) if columns is None else columns
+        return [dict(zip(cols, next(csv.reader([ln])))) for ln in lines]
+    except (csv.Error, StopIteration):
+        return []
+
+
+def _tail_row(path, columns=None):
+    rows = _tail_rows(path, 1, columns)
+    return rows[-1] if rows else {}
+
+
+def _fnum(row, k):
+    try:
+        return _num(float(row.get(k)), -1e6, 1e6)
+    except (TypeError, ValueError):
+        return None
+
+
+def trace_part(home, now):
+    """The last TRACE_MINUTES sampler minutes, oldest first, as [watts, inference_active_frac, sandbox_jobs] (None = unknown)."""
+    month = P.utc_iso(now)[:7]
+    base = Path(home) / P.POWER_DIRNAME
+    rows = _tail_rows(base / f"power-log-{month}.csv", TRACE_MINUTES)
+    side = {r.get("ts_utc"): r.get("sandbox_jobs") for r in
+            _tail_rows(base / P.SANDBOX_BRIDGE.format(month=month), TRACE_MINUTES, P.SANDBOX_BRIDGE_COLUMNS)}
+    out = []
+    for r in rows:
+        try:
+            if now - P.parse_iso(r["ts_utc"]).timestamp() > TRACE_MINUTES * 60 + 120:
+                continue
+        except (KeyError, ValueError):
+            continue
+        jobs = r.get("sandbox_jobs", side.get(r.get("ts_utc")))
+        try:
+            jobs = int(jobs)
+        except (TypeError, ValueError):
+            jobs = None
+        out.append([_fnum(r, "avg_w"), _fnum(r, "inference_active_frac"), jobs])
+    return out
+
+
+def sampler_part(home, now):
+    """The newest per-minute row the sampler wrote (watts, GPU %, state, other processes, Sandbox jobs), or None."""
+    month = P.utc_iso(now)[:7]
+    base = Path(home) / P.POWER_DIRNAME
+    row = _tail_row(base / f"power-log-{month}.csv")
+    try:
+        ts = P.parse_iso(row["ts_utc"]).timestamp()
+    except (KeyError, ValueError):
+        return None
+    if now - ts > SAMPLER_MAX_AGE_S:
+        return None
+    jobs = row.get("sandbox_jobs")
+    if jobs is None:
+        side = _tail_row(base / P.SANDBOX_BRIDGE.format(month=month), P.SANDBOX_BRIDGE_COLUMNS)
+        jobs = side.get("sandbox_jobs") if side.get("ts_utc") == row.get("ts_utc") else None
+    try:
+        jobs = int(jobs)
+    except (TypeError, ValueError):
+        jobs = None
+
+    procs = [p for p in (_s(x, 60) for x in (row.get("other_procs") or "").split(";")) if p][:MAX_PROCS]
+    return {"ts": P.utc_iso(ts), "watts": _fnum(row, "avg_w"), "gpu_pct": _fnum(row, "gpu_pct"), "state": _s(row.get("dbk_state"), 20),
+            "other_procs": procs, "sandbox_jobs": jobs}
+
+
+def _run(cmd, timeout=3):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+
+
+def host_part(now, run=_run):
+    rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
+    m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
+    boot = int(m.group(1)) if m else None
+    rc, ver = run(["/usr/bin/sw_vers", "-productVersion"])
+    rc2, _ = run(["/usr/bin/pgrep", "-x", "BloomGauge"])
+    return {"uptime_s": None if boot is None else max(0, int(now - boot)),
+            "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": rc2 == 0}
+
+
+def build(home, now=None, run=_run):
+    """The whole snapshot (a few KB at most)."""
+    now = time.time() if now is None else now
+    dbk, mem = darkbloom_part(home, now)
+    return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
+            "sampler": sampler_part(home, now), "trace": trace_part(home, now), "host": host_part(now, run)}
+
+
+def post(url, token, snap, opener):
+    """POST the snapshot. Returns "ok" | "auth" | "retry" | "reject"."""
+    data = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/v1/status/now", data=data, method="POST",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with opener(req, timeout=TIMEOUT_S) as resp:
+            code = resp.status
+    except urllib.error.HTTPError as e:
+        code = e.code
+    except Exception:  # noqa: BLE001 - a network blip is simply "try next minute"
+        return "retry"
+    if code in (200, 201, 204):
+        return "ok"
+    if code in (401, 403):
+        return "auth"
+    return "reject" if code in (400, 404, 413, 422) else "retry"

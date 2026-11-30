@@ -15,6 +15,13 @@ def body_html():
         '    <nav aria-label="Pages"><a href="/log">Log</a> <a href="/tax">Tax year</a> <a href="/settings">Settings</a></nav>\n'
         '  </div>\n'
         '  <p id="banner" class="banner" role="alert" hidden>Can\'t reach the ledger. Showing nothing until it answers.</p>\n'
+        '  <section class="now" aria-labelledby="now-h"><h2 id="now-h">Your Macs</h2>\n'
+        '    <p id="now-total" class="ntotal"></p>\n'
+        '    <p class="nkey meta" aria-hidden="true">Last hour: <span class="k k-w"></span> power, <span class="k k-inf"></span> serving, '
+        '<span class="k k-sbx"></span> Sandbox job.</p>\n'
+        '    <ul id="now" class="rack"></ul>\n'
+        '    <p id="now-note" class="meta" role="status"></p>\n'
+        '  </section>\n'
         '  <section class="live" aria-labelledby="live-h"><h2 id="live-h">Right now</h2>\n'
         '    <dl id="live" class="live-grid"></dl>\n'
         '    <p id="live-note" class="meta" role="status"></p>\n'
@@ -144,6 +151,158 @@ def live_js():
   }
   tick();
   setInterval(tick, 30000);
+})();
+""".strip() + '\n'
+
+
+def now_js():
+    """The rack: one row per Mac from GET /v1/status/now (what each Mac sends every minute, plus what it earned today),
+    refreshed every 15 s. A row is a button that opens that Mac's details."""
+    return r"""
+(function () {
+  "use strict";
+  const rack = document.getElementById("now"), note = document.getElementById("now-note"), total = document.getElementById("now-total");
+  if (!rack) return;
+  const SVGNS = "http" + ":" + "//www.w3.org/2000/svg";   // an XML namespace id, not a link
+  const open = new Set();
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = text;
+    return e;
+  }
+  function sv(tag, attrs) {
+    const n = document.createElementNS(SVGNS, tag);
+    for (const k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+  function money(m) {
+    if (m == null) return "n/a";
+    return (m < 0 ? "-" : "") + "$" + (Math.abs(m) / 1e6).toFixed(2);
+  }
+  function ago(s) {
+    if (s == null) return "never";
+    if (s < 90) return Math.round(s) + " seconds ago";
+    if (s < 5400) return Math.round(s / 60) + " minutes ago";
+    if (s < 172800) return Math.round(s / 3600) + " hours ago";
+    return Math.round(s / 86400) + " days ago";
+  }
+  function span(s) {
+    if (s == null) return "unknown";
+    if (s < 5400) return Math.round(s / 60) + " minutes";
+    if (s < 172800) return (s / 3600).toFixed(1) + " hours";
+    return (s / 86400).toFixed(1) + " days";
+  }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
+  function info(m) {
+    const st = m.status, dbk = (st && st.darkbloom) || {}, sa = (st && st.sampler) || {};
+    const jobs = sa.sandbox_jobs || 0, models = dbk.models || [];
+    const running = models.reduce((a, x) => a + (x.running || 0), 0), waiting = models.reduce((a, x) => a + (x.waiting || 0), 0);
+    if (!st) return { kind: "missing", text: "No report yet", serving: false };
+    if (m.stale) return { kind: "missing", text: "Offline, last seen " + ago(m.age_s), serving: false };
+    if (dbk.state === "off") return { kind: "missing", text: "Darkbloom is not running", serving: false };
+    if (dbk.state === "unknown") return { kind: "missing", text: "Darkbloom has not written its state yet", serving: false };
+    if (dbk.state === "loading") return { kind: "waiting", text: "Loading a model", serving: false };
+    const extra = jobs > 0 ? ", plus " + plural(jobs, "Sandbox job", "Sandbox jobs") : "";
+    if (dbk.state === "serving") {
+      const top = models.find(x => x.running > 0) || models[0];
+      return { kind: "sealed", serving: true,
+        text: "Serving" + (top ? " " + top.model + ", " + running + " running, " + waiting + " waiting" : "") + extra };
+    }
+    if (jobs > 0) return { kind: "sealed", serving: true, text: plural(jobs, "Sandbox job", "Sandbox jobs") + " running" };
+    return { kind: "idle", serving: false, text: (dbk.warm_models || []).length ? "Idle, model loaded" : "Idle, no model loaded" };
+  }
+  function trace(st, stale) {
+    const rows = ((st && st.trace) || []).filter(r => r[0] != null);
+    const box = el("span", "utrace");
+    if (!rows.length || !document.createElementNS) { box.appendChild(el("span", "meta", "No power readings yet")); return box; }
+    const W = 120, H = 36, n = rows.length, step = W / Math.max(59, n - 1), peak = Math.max(40, ...rows.map(r => r[0]));
+    const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", focusable: "false",
+      "aria-label": "Power over the last hour, peak " + Math.round(peak) + " watts" });
+    const x0 = W - (n - 1) * step;
+    rows.forEach((r, i) => {
+      const x = x0 + i * step - step / 2;
+      if (r[1] > 0) svg.appendChild(sv("rect", { x: x, y: 0, width: step, height: H, class: "tr-inf" }));
+      if (r[2] > 0) svg.appendChild(sv("rect", { x: x, y: H - 5, width: step, height: 5, class: "tr-sbx" }));
+    });
+    svg.appendChild(sv("polyline", { class: "tr-w", fill: "none", "vector-effect": "non-scaling-stroke",
+      points: rows.map((r, i) => (x0 + i * step).toFixed(2) + "," + (H - 3 - (H - 8) * r[0] / peak).toFixed(2)).join(" ") }));
+    box.appendChild(svg);
+    return box;
+  }
+  function line(dl, term, value, bad) {
+    const d = el("div", bad ? "bad" : ""); d.append(el("dt", "", term), el("dd", "", value)); dl.appendChild(d);
+  }
+  function details(m) {
+    const st = m.status, box = el("div", "udetail"), dbk = (st && st.darkbloom) || {}, mem = (st && st.memory) || {};
+    if (!st) { box.appendChild(el("p", "meta", "Run the installer from Setup on this Mac again, then it will report here.")); return box; }
+    if (mem.total_gb) {
+      const used = mem.gpu_active_gb || 0, pct = Math.max(0, Math.min(100, 100 * used / mem.total_gb));
+      const bar = el("div", "nbar"); bar.setAttribute("role", "img");
+      bar.setAttribute("aria-label", "Memory " + used + " of " + mem.total_gb + " GB in use");
+      const fill = el("div", "nfill"); fill.style.width = pct.toFixed(1) + "%"; bar.appendChild(fill);
+      box.append(bar, el("p", "meta", used + " of " + mem.total_gb + " GB in use" +
+        (mem.free_for_load_gb != null ? ", " + mem.free_for_load_gb + " GB free for loading a model" : "")));
+    }
+    const dl = el("dl", "nrows"), sa = st.sampler, co = dbk.coordinator || {}, ho = st.host || {};
+    line(dl, "Power", sa && sa.watts != null ? sa.watts + " W" : "not measured");
+    line(dl, "GPU", sa && sa.gpu_pct != null ? sa.gpu_pct + " %" : "not measured");
+    const since = co.since ? new Date(co.since) : null;
+    const sinceText = since && !isNaN(since) ? since.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : co.since;
+    line(dl, "Coordinator", co.connected === true ? "connected" + (sinceText ? " since " + sinceText : "")
+      : co.connected === false ? "not connected" : "unknown", co.connected === false);
+    line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
+    line(dl, "BloomGauge", ho.bloomgauge ? "running" : "not running");
+    line(dl, "macOS", (ho.macos || "unknown") + ", up " + span(ho.uptime_s));
+    line(dl, "Last seen", ago(m.age_s), m.stale);
+    if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
+    box.appendChild(dl);
+    return box;
+  }
+  function unit(m) {
+    const inf = info(m), li = el("li", inf.kind === "missing" ? "unit off" : "unit"), id = "unit-" + m.machine_id, isOpen = open.has(m.machine_id);
+    const btn = el("button", "uhead"); btn.type = "button"; btn.dataset.id = m.machine_id;
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false"); btn.setAttribute("aria-controls", id);
+    const who = el("span", "uwho"), name = el("span", "uname"), sub = [];
+    name.append(el("span", "light l-" + inf.kind), el("span", "uname-t", m.name));
+    const mem = m.status && m.status.memory;
+    if (m.chip) sub.push(m.chip);
+    if (mem && mem.total_gb) sub.push(Math.round(mem.total_gb) + " GB memory");
+    who.append(name, el("span", "usub", sub.join(", ")));
+    const earn = el("span", "uearn"), t = m.today;
+    earn.append(el("span", "uearn-n", t ? money(t.earned_micro) : "n/a"),
+      el("span", "uafter", t ? (t.net_micro == null ? "no power price set" : "after power " + money(t.net_micro)) : ""));
+    btn.append(who, el("span", "udo", inf.text), trace(m.status, m.stale), earn);
+    const d = details(m); d.id = id; d.hidden = !isOpen;
+    btn.addEventListener("click", () => {
+      const now = btn.getAttribute("aria-expanded") !== "true";
+      btn.setAttribute("aria-expanded", now ? "true" : "false"); d.hidden = !now;
+      if (now) open.add(m.machine_id); else open.delete(m.machine_id);
+    });
+    li.append(btn, d);
+    return [li, inf];
+  }
+  async function tick() {
+    let d;
+    try {
+      const r = await fetch("/v1/status/now", { cache: "no-store" });
+      if (!r.ok) throw new Error("http");
+      d = await r.json();
+    } catch (e) { note.textContent = "Can't reach the ledger for Mac status."; return; }
+    const ms = d.machines || [], focused = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.id;
+    const made = ms.map(unit);
+    rack.replaceChildren(...made.map(x => x[0]));
+    if (focused) { const b = rack.querySelector('[data-id="' + focused + '"]'); if (b) b.focus(); }
+    const seen = ms.filter(m => m.status).length, serving = made.filter(x => x[1].serving).length;
+    const earned = ms.reduce((a, m) => a + (m.today ? m.today.earned_micro : 0), 0);
+    // the ledger's day is the UTC day (same as the books), so name when it started here
+    const t0 = new Date(); t0.setUTCHours(0, 0, 0, 0);
+    const lead = t0.getTimezoneOffset() ? "Since " + t0.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + " (the ledger's UTC day)" : "Today";
+    total.textContent = ms.length ? lead + ": " + money(earned) + " earned across " + plural(ms.length, "Mac", "Macs") + ", " + serving + " serving." : "";
+    note.textContent = seen ? "" : "No Mac has checked in yet. Run the installer from Setup on each Mac.";
+  }
+  tick();
+  setInterval(tick, 15000);
 })();
 """.strip() + '\n'
 
@@ -700,7 +859,7 @@ def script_js():
     await loadAlerts();
   }, 60000);
 })();
-""".strip() + '\n' + live_js()
+""".strip() + '\n' + live_js() + now_js()
 
 
 def style_block():
@@ -708,7 +867,7 @@ def style_block():
     return (
         '<style>\n'
         '  :root { --paper: #e9efec; --card: #f6f9f7; --ink: #12211d; --muted: #4d625b; --rule: #a9bbb4; --bad: #9b2c2c; --warn: #b7791f;\n'
-        '          --gpu: #2b5f86; --sandbox: #6d4a8f; --other: #c08a2e; --idle: #cbd8d2;\n'
+        '          --gpu: #2b5f86; --sandbox: #6d4a8f; --other: #c08a2e; --idle: #cbd8d2; --sealed: #0b6b57; --waiting: #8a5a00; --missing: #a32727;\n'
         '          --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif; }\n'
         '  * { box-sizing: border-box; }\n'
         '  body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.55 var(--serif); font-variant-numeric: lining-nums; }\n'
@@ -778,6 +937,32 @@ def style_block():
         '  .live { margin-top: 1.5rem; } .live-grid { margin: 0; background: var(--card); border-left: 6px solid var(--ink); padding: .6rem 1.25rem; max-width: 52rem; }\n'
         '  .live-grid div { display: grid; grid-template-columns: 7rem 1fr; gap: 1rem; padding: .2rem 0; }\n'
         '  .live-grid dt { color: var(--muted); } .live-grid dd { margin: 0; } .live-grid .bad dd { color: var(--bad); }\n'
+        '  .now { margin-top: 1.5rem; } .ntotal { margin: 0 0 .6rem; font-size: 1.05rem; } .ntotal:empty { display: none; }\n'
+        '  .rack { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }\n'
+        '  .rack, .rack button { font-family: system-ui, -apple-system, sans-serif; color: var(--ink); } .rack .uhead { font-size: 1rem; line-height: 1.4; cursor: pointer; }\n'
+        '  .unit + .unit { border-top: 1px solid var(--rule); } .unit.off .utrace { opacity: .4; }\n'
+        '  .rack .uhead { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(0, 1.7fr) minmax(7rem, 11rem) minmax(7.5rem, 9rem); gap: 1rem; align-items: center;\n'
+        '                 width: 100%; min-height: 4.25rem; padding: .75rem 1rem; text-align: left; font-weight: 400; background: none; border: 0; border-radius: 0; }\n'
+        '  .rack .uhead:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); } .rack .uhead:focus-visible { outline-offset: -3px; }\n'
+        '  .uwho, .udo { display: block; min-width: 0; } .uname { display: flex; align-items: center; gap: .6rem; font-weight: 650; font-size: 1.05rem; }\n'
+        '  .uname-t { overflow-wrap: anywhere; } .usub { display: block; margin-left: 1.3rem; color: var(--muted); font-size: var(--fs-small, .875rem); }\n'
+        '  .light { flex: none; width: .75rem; height: .75rem; border-radius: 50%; background: var(--muted); }\n'
+        '  .light.l-sealed { background: var(--sealed); } .light.l-waiting { background: var(--waiting); } .light.l-missing { background: var(--missing); }\n'
+        '  .udo { overflow-wrap: anywhere; }\n'
+        '  .utrace { display: block; min-width: 0; } .utrace svg { display: block; width: 100%; height: 2.25rem; overflow: visible; }\n'
+        '  .tr-w { stroke: var(--gpu); stroke-width: 1.5; stroke-linejoin: round; } .tr-inf { fill: var(--sealed); opacity: .22; } .tr-sbx { fill: var(--sandbox); opacity: .8; }\n'
+        '  .nkey { margin: 0 0 .6rem; } .k { display: inline-block; width: .9rem; height: .7rem; vertical-align: middle; margin-left: .25rem; }\n'
+        '  .k-w { height: 0; border-top: 2px solid var(--gpu); } .k-inf { background: var(--sealed); opacity: .3; } .k-sbx { height: .3rem; background: var(--sandbox); }\n'
+        '  .uearn { display: block; text-align: right; } .uearn-n { display: block; font: 650 1.5rem/1.15 ui-rounded, system-ui, sans-serif; font-variant-numeric: tabular-nums; }\n'
+        '  .uafter { display: block; color: var(--muted); font-size: var(--fs-small, .875rem); font-variant-numeric: tabular-nums; }\n'
+        '  .udetail { padding: .25rem 1rem 1rem 2.6rem; max-width: 40rem; } .udetail p { margin: .35rem 0; }\n'
+        '  .nbar { height: .6rem; border: 1px solid var(--muted); border-radius: 3px; background: var(--idle); overflow: hidden; } .nfill { height: 100%; background: var(--gpu); }\n'
+        '  .nrows { margin: .5rem 0 0; } .nrows div { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .75rem; padding: .15rem 0; }\n'
+        '  .nrows dt { color: var(--muted); } .nrows dd { margin: 0; overflow-wrap: anywhere; } .nrows .bad dd { color: var(--missing); }\n'
+        '  @media (max-width: 44rem) { .rack .uhead { grid-template-columns: minmax(0, 1fr) auto; row-gap: .45rem; padding: .7rem .8rem; }\n'
+        '    .uwho { grid-column: 1; grid-row: 1; } .uearn { grid-column: 2; grid-row: 1; } .udo { grid-column: 1 / -1; grid-row: 2; } .utrace { grid-column: 1 / -1; grid-row: 3; }\n'
+        '    .udetail { padding: .25rem .8rem 1rem; } .nrows div { grid-template-columns: 6rem minmax(0, 1fr); } }\n'
+        '  @media (prefers-reduced-motion: no-preference) { .udetail:not([hidden]) { animation: ureveal .18s ease-out; } @keyframes ureveal { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } } }\n'
         '  .notset { color: var(--bad); }\n'
         '  .entry-form { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem 1rem; padding: 1rem 1.25rem; background: var(--card); border-left: 6px solid var(--ink); max-width: 34rem; margin-bottom: .75rem; }\n'
         '  .entry-form label { font-size: .85rem; color: var(--muted); grid-column: 1; }\n'

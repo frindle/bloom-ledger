@@ -10,6 +10,7 @@
   GET  /v1/invoice/monthly?month=YYYY-MM, /v1/invoice/months   read-only monthly invoice for the resell-tracker
   GET  /v1/withdrawals   read-only list of Darkbloom withdrawal requests found in the balance snapshots
   GET  /v1/earnings/series   daily earnings with a running total and a month roll-up (the home page graph)
+  POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
   GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
@@ -33,6 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bloom_accounting_index as AX  # noqa: E402
 import bloom_accounting_live as LV
 import bloom_api_spend as SPD
+import bloom_now_store as NOW
+import bloom_machine_profiles as MPR
 import bloom_accounting_writeoff as WO
 import bloom_pairing as PA  # noqa: E402
 import bloom_accounting_admin as AA  # noqa: E402
@@ -471,6 +474,14 @@ class Handler(BaseHTTPRequestHandler):
                 AX.create_schema(self.server.db)
                 mac = LV.mac_view(self.server.db, now)
             self.reply(200, LV.live(ROOT, mac, now))
+        elif self.path == "/v1/status/now":
+            with DB_LOCK:
+                ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+                now = time.time()
+                AX.create_schema(self.server.db)
+                today = ACF.utc_today()
+                self.reply(200, NOW.view(self.server.db, now, ids, MPR.list_profiles(self.server.db), today,
+                                         ACF.effective_settings(self.server.db, today)["values"]))
         elif self.path == "/v1/settings/darkbloom-key":
             self.reply(200, LV.key_status(ROOT))
         elif self.path == "/settings/accounting":
@@ -557,6 +568,26 @@ class Handler(BaseHTTPRequestHandler):
             tokens = I.load_tokens(TOKENS_PATH, MACHINES_PATH)
             with DB_LOCK:
                 code, obj = I.handle_post(self.headers, body, tokens, ROOT, self.server.db, time.time())
+            self.reply(code, obj)
+        elif self.path == "/v1/status/now":
+            try:
+                n = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                n = -1
+            if n < 0:
+                self.reply(411, {"error": "length required"})
+                return
+            if n > NOW.MAX_BODY:
+                self.reply(413, {"error": "too large"})
+                self.close_connection = True
+                return
+            body = self.rfile.read(n)
+            mid = I.token_machine(self.headers, I.load_tokens(TOKENS_PATH, MACHINES_PATH))
+            if mid is None:
+                self.reply(401, {"error": "unknown token"})
+                return
+            with DB_LOCK:
+                code, obj = NOW.post(self.server.db, mid, body, time.time())
             self.reply(code, obj)
         elif self.path.startswith("/v1/settings/"):
             denied = self.write_denied()
