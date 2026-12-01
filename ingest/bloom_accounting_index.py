@@ -9,8 +9,9 @@ import re
 import time
 
 import bloom_accounting_owner as OWN
+import bloom_accounting_localwork as LW
 
-TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors")
+TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors", "local_work")
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS power_minutes (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, wh REAL, interval_s REAL,"
@@ -61,7 +62,7 @@ def create_schema(db):
         for t in TABLES:
             db.execute("DROP TABLE IF EXISTS " + t)
         db.execute("INSERT OR REPLACE INTO acct_meta (k, v) VALUES ('index_version', ?)", (INDEX_VERSION,))
-    for ddl in _DDL:
+    for ddl in tuple(_DDL) + LW.DDL:
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
         db.execute("ALTER TABLE power_minutes ADD COLUMN sandbox_jobs INTEGER NOT NULL DEFAULT 0")
@@ -85,6 +86,7 @@ _ROUTES = (
     (re.compile(r"^sandbox-attempts/receipts\.csv\Z"), "attempts"),
     (re.compile(r"^power/net-bytes-\d{4}-\d{2}\.csv\Z"), "net"),
     (re.compile(r"^power/usage-\d{4}-\d{2}\.csv\Z"), "usage"),
+    (re.compile(r"^local-work/log\.jsonl\Z"), "localwork"),
     (re.compile(r"^earnings-archive/totals\.jsonl\Z"), "totals"),
     (re.compile(r"^earnings-archive/[^/]+\.jsonl\Z"), "earnings"),
 )
@@ -574,6 +576,8 @@ def _index_new(db, root, turns, on_change):
                 apply_net_bridge(db, scope)
                 apply_usage_bridge(db, scope)
                 on_change("power", machine_id, got[0], got[1])
+        elif kind == "localwork":
+            LW.store(db, machine_id, text)
         elif kind == "attempts":
             got = store_attempts(db, machine_id, text)
             if got[0] is not None:   # the payments these runs earned are placed (exactly) below, whatever placed them before

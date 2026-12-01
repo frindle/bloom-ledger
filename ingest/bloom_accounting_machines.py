@@ -129,6 +129,11 @@ def validate_machine(m):
         if bad_key or bad_val:
             errors["business_use_bp"] = "business_use_bp must be a dict of 4-digit years to integers 0-10000"
 
+    # untagged_local_work: how local work outside every log interval counts (default unclassified)
+    ulw = m.get("untagged_local_work")
+    if ulw is not None and ulw not in ("unclassified", "business", "personal"):
+        errors["untagged_local_work"] = "untagged_local_work must be unclassified, business or personal"
+
     # lease_months: when not None, must be int (bool excluded) > 0
     lm = m.get("lease_months")
     if lm is not None:

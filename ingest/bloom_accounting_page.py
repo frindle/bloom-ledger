@@ -228,6 +228,19 @@ def now_js():
     for (const k of kids) if (k) c.appendChild(k);
     return c;
   }
+  // Local work: the owner's own work on a Mac (their own model runs, a local-endpoint client). It is not paid work and does not
+  // count toward the business share, so say so plainly while it runs, and how long it ran today (UTC).
+  function localBadge(m) {
+    const lw = m.local_work;
+    if (!lw || !lw.running) return null;
+    const b = el("span", "usub ulocal"), kinds = (lw.kinds || []).join(", ");
+    b.append(el("span", "ulocal-t", "Local work running"), kinds ? " (" + kinds + ")" : "");
+    return b;
+  }
+  function localToday(m) {
+    const lw = m.local_work;
+    return lw && lw.minutes_today ? el("span", "usub", "Local work today: " + lw.hours_today.toFixed(1) + " h") : null;
+  }
   function sub(text) { return text ? el("span", "usub", text) : null; }
   function trace(st) {
     const rows = ((st && st.trace) || []).filter(r => r[0] != null);
@@ -313,6 +326,7 @@ def now_js():
       line(dl, "macOS", (ho.macos || "unknown") + ", up " + span(ho.uptime_s));
       line(dl, "Last seen", ago(m.age_s), m.stale);
       if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
+      if (m.local_work) line(dl, "Local work today", m.local_work.minutes_today ? m.local_work.hours_today.toFixed(1) + " h (" + m.local_work.minutes_today + " minutes)" : "none");
       line(dl, "Machine id", m.machine_id);
       two.appendChild(dl);
     }
@@ -367,7 +381,7 @@ def now_js():
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
     const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
     btn.append(who,
-      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing]),
+      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m)]),
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
@@ -1137,6 +1151,7 @@ def style_block():
         '  .usub { display: block; color: var(--muted); font-size: var(--small); line-height: 1.4; text-wrap: pretty; }\n'
         '  .umodel { display: block; font-weight: 650; } .umodel.quiet { font-weight: 400; color: var(--muted); }\n'
         '  .uact { display: flex; align-items: baseline; gap: .4rem; } .uact.bad { color: var(--missing); font-weight: 600; }\n'
+        '  .ulocal { color: var(--ink); } .ulocal-t { font-weight: 600; color: var(--waiting); }\n'
         '  .light { flex: none; width: .55rem; height: .55rem; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--muted); }\n'
         '  .light.l-sealed { background: var(--sealed); box-shadow: none; } .light.l-waiting { background: var(--waiting); box-shadow: none; } .light.l-missing { background: var(--missing); box-shadow: none; }\n'
         '  .umeter { display: flex; align-items: center; gap: .5rem; min-height: 1.4rem; } .mnum { min-width: 2.4rem; text-align: right; font-weight: 650; }\n'

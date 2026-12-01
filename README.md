@@ -88,6 +88,19 @@ Run `doctor` on the server (above) and `python3 "$HOME/Library/Application Suppo
 
 See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZONE` (electricity time-of-use prices only; days and months are always UTC), `BLOOM_AUTH` (`off` only on a trusted network), `BLOOM_ENABLE_EXPORT_API`, `ALERT_WEBHOOK_URL`, Pushover keys, `DAILY_PUSH_HOUR` (an hour of the UTC day, default 9). Older variable names still work.
 
+## Optional: tag your own work on a Mac (local work)
+
+When something other than Darkbloom keeps a Mac busy (your own model runs, a local-endpoint client), the sampler flags those minutes as local work. The home page shows "Local work running" with the kinds of process while it happens, and how many hours of it ran today (UTC). The Tax page's "Machine time" section splits each Mac's measured minutes, per month and for the year, into paid Darkbloom, Sandbox, local work (business, personal, unclassified) and idle, and suggests a business-use percent: (paid Darkbloom + Sandbox + business local work) / measured minutes, shown as the Darkbloom part plus the other-business part. The Depreciation page has a button per year that fills the suggestion into the Business use by year box; nothing is saved until you save. The other-business share of depreciation belongs on that business's return, not the Darkbloom return; confirm with your CPA.
+
+To say what local work was for, set `BLOOM_LOCAL_WORK_LOG` in the client's environment to a JSONL file you append to, one interval per line (epoch seconds, UTC):
+
+```json
+{"start": 1790000000, "end": 1790003600, "purpose": "business", "label": "batch job"}
+{"start": 1790010000, "end": 1790012000, "purpose": "personal"}
+```
+
+`purpose` is `business` or `personal`; `label` is optional (80 characters kept). Lines that do not fit are skipped. The client ships new lines like its other logs, and the server keeps the intervals per Mac. A local-work minute inside a business interval counts as business, inside a personal one as personal (personal wins if both cover it), and with no interval as unclassified. On the Depreciation page, each Mac's "Untagged local work counts as" setting (unclassified by default, or business, or personal) says how unclassified minutes count. With no log and the default setting every existing figure is unchanged, and the stored business use is never changed for you.
+
 ## Optional: copy to InfluxDB (Grafana)
 
 Set `BLOOM_INFLUX_URL`, `BLOOM_INFLUX_ORG` and `BLOOM_INFLUX_BUCKET` in `.env`, put a token that can write that bucket in the secrets folder as `influx_token`, and restart. The first start copies all history, then every change follows within a minute or so. Measurements (tag `machine`): `bloom_power` (one point per Mac-minute: watts, energy split, tokens, Sandbox jobs, state), `bloom_earned` (per Mac, kind and model per UTC hour: `micro_usd`, `usd`, `count`, `tokens`) and `bloom_status` (each Mac's status snapshot, about once a minute: state, serving model, memory). The ledger's database stays the record; Influx gets a copy that is rewritten when the ledger's figures change, so a payment the ledger moves to another Mac is never counted twice. Status points wait in the ledger while Influx is down. `doctor` shows whether the copy is working.
