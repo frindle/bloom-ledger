@@ -41,7 +41,9 @@ def usage_script():
         t.appendChild(head);
         Object.keys(m.months).forEach(function (k) { t.appendChild(row("td", k, m.months[k])); });
         t.appendChild(row("td", "Year", m.year));
-        box.appendChild(h); box.appendChild(t); box.appendChild(suggestion(m));
+        box.appendChild(h); box.appendChild(t);
+        if (m.year.unverified) { var w = document.createElement("p"); w.textContent = "Local work may be overstated: " + m.year.unverified + " of its minutes came from a client that did not record which process was busy, so macOS background work may be counted."; box.appendChild(w); }
+        box.appendChild(suggestion(m));
       });
       if (!d.machines.length) { box.textContent = "No machine minutes this year."; }
       document.getElementById("usage-note").textContent = d.note;

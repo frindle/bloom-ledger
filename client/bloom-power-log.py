@@ -10,7 +10,7 @@ Every minute appends ONE row to ~/.darkbloom/power/power-log-YYYY-MM.csv (new fi
     requests_delta/tokens_delta   change of stats.requests_served / tokens_generated
     warm_models, load_transition_active, gpu_pct (macmon gpu_active_ratio)
     other_work/other_procs  the operator's own LLM work (ollama-worker, ollama runner, mlx, local-endpoint
-                          clients of 127.0.0.1:8000, any non-Darkbloom process >150% CPU). Those
+                          clients of 127.0.0.1:8000, any non-Darkbloom, non-macOS process >150% CPU; a macOS process over 50% CPU is logged as sys=<cpu%>:name in other_procs and never sets other_work). Those
                           intervals are excluded from the incremental method. Darkbloom Sandbox
                           processes, and one busy VM per running sandbox job, are not other work.
     sandbox_jobs, gpu/sandbox/total_bytes_in/out   NOT in the power-log header: written to the sidecars
@@ -166,7 +166,13 @@ class Window:
             r_avg = r_max = wh = gpu = ""
             power_ok = 0
             notes.add("power unavailable")
-        other = sorted(self.other)
+        busy = {}                        # macOS process -> its busiest poll this minute (never other_work)
+        for n in self.other:
+            if n.startswith(L.SYSTEM_HEAVY_TAG):
+                pct, _, name = n[len(L.SYSTEM_HEAVY_TAG):].partition(":")
+                busy[name] = max(busy.get(name, 0), int(pct))
+        real = sorted(n for n in self.other if not n.startswith(L.SYSTEM_HEAVY_TAG))
+        other = real + [f"{L.SYSTEM_HEAVY_TAG}{p}:{n}" for n, p in sorted(busy.items())]
         extra = {c: (self.extra or {}).get(c, "") for c in L.DAEMON_COLUMNS}
         return {
             **extra,
@@ -185,7 +191,7 @@ class Window:
             "warm_models": ";".join(self.warm or []),
             "load_transition_active": int(self.load_transition),
             "gpu_pct": gpu,
-            "other_work": int(bool(other)),
+            "other_work": int(bool(real)),
             "other_procs": ";".join(other),
             "note": "; ".join(sorted(notes)),
             "sandbox_jobs": self.sandbox_jobs,
@@ -235,11 +241,11 @@ _PS = {"cmds": {}}     # pid -> command line from the latest probe_other_work ps
 
 def probe_other_work(sandbox_vms=0):
     rows = []
-    for ln in _run(["ps", "-axo", "pid=,pcpu=,command="]).splitlines():
-        parts = ln.strip().split(None, 2)
-        if len(parts) == 3:
+    for ln in _run(["ps", "-axo", "pid=,pcpu=,uid=,command="]).splitlines():
+        parts = ln.strip().split(None, 3)
+        if len(parts) == 4:
             try:
-                rows.append((int(parts[0]), float(parts[1]), parts[2]))
+                rows.append((int(parts[0]), float(parts[1]), parts[3], int(parts[2])))
             except ValueError:
                 pass
     mine = os.getpid()

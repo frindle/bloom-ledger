@@ -38,7 +38,7 @@ def test_parse_line_and_store():
 def test_default_is_unchanged_and_suggestion_equals_paid_share(tmp_path):
     db = db_with(tmp_path, MIN)
     c = LW.period_counts(db, T0, T0 + 86400)["m1"]["2026-10"]
-    assert c == {"measured": 6, "darkbloom": 1, "sandbox": 1, "local_business": 0, "local_personal": 0, "local_unclassified": 3, "idle": 1}
+    assert c == {"measured": 6, "darkbloom": 1, "sandbox": 1, "local_business": 0, "local_personal": 0, "local_unclassified": 3, "idle": 1, "unverified": 3}
     assert LW.suggest(c) == {"darkbloom_bp": 3333, "other_business_bp": 0, "total_bp": 3333}
 
 

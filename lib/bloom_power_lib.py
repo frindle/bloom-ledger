@@ -123,6 +123,25 @@ OTHER_WORK_PATTERNS = [
 HEAVY_CPU_PCT = 150.0          # a non-Darkbloom process this busy also counts as "other work"
 IGNORE_HEAVY = ("darkbloom", "macmon", "kernel_task", "WindowServer", "bloom-power")
 DBK_LOCAL_PORT = 8000
+# macOS's own processes never count as the owner's work, however busy they get (indexing, iCloud sync, photo analysis).
+SYSTEM_PATH_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/usr/bin/", "/Library/Apple/")
+SYSTEM_MAX_UID = 500           # macOS system accounts (root 0, _spotlight 89, ...) sit below the first human user (501)
+SYSTEM_LOG_PCT = 50.0          # a macOS process at least this busy is recorded (other_procs sys=<cpu%>:<name>) but is never other_work
+SYSTEM_HEAVY_TAG = "sys="
+# Tools that live in /usr/bin but run the owner's own scripts: not system work.
+USER_RUNNERS = ("python", "python3", "ruby", "perl", "node", "bash", "zsh", "sh", "osascript", "swift", "java", "php")
+
+
+def is_system_process(cmd, uid=None):
+    """True for a macOS system process: an executable under a system path, or one owned by a system account (uid < 500)."""
+    cmd = cmd or ""
+    if cmd.startswith(SYSTEM_PATH_PREFIXES):
+        base = os.path.basename(cmd.split(" ")[0])
+        return not (cmd.startswith("/usr/bin/") and base.rstrip("0123456789.") in USER_RUNNERS)
+    try:
+        return uid is not None and 0 <= int(uid) < SYSTEM_MAX_UID
+    except (TypeError, ValueError):
+        return False
 
 
 # ---------------------------------------------------------------- time helpers
@@ -649,14 +668,17 @@ def detect_other_work(ps_rows, local_clients, patterns=None, sandbox_vms=0):
     """ps_rows: [(pid, pcpu, command)]; local_clients: [(procname, pid)] of non-darkbloom processes
     holding an ESTABLISHED connection to Darkbloom's local endpoint (127.0.0.1:8000: the operator's own
     requests, never network jobs). sandbox_vms: Darkbloom Sandbox jobs running now: that many busy VM_SERVICE
-    processes are the sandbox's VMs, not other work; the sandbox's own processes (SANDBOX_PROCS) never are. Returns sorted unique short names."""
+    processes are the sandbox's VMs, not other work; the sandbox's own processes (SANDBOX_PROCS) never are. A macOS process at
+    SYSTEM_LOG_PCT or more is returned as sys=<cpu%>:name (recorded so the ledger can see it, but never other work). Returns sorted unique short names."""
     pats = [re.compile(p) for p in (patterns or OTHER_WORK_PATTERNS)]
     names = set()
     try:
         vms_left = max(int(sandbox_vms or 0), 0)
     except (TypeError, ValueError):
         vms_left = 0
-    for pid, pcpu, cmd in ps_rows:
+    for row in ps_rows:
+        pid, pcpu, cmd = row[:3]
+        uid = row[3] if len(row) > 3 else None
         base = os.path.basename(cmd.split(" ")[0]) if cmd else "?"
         hit = None
         for p in pats:
@@ -666,11 +688,14 @@ def detect_other_work(ps_rows, local_clients, patterns=None, sandbox_vms=0):
                 break
         if hit:
             names.add(hit.replace("\\", ""))
-        elif pcpu >= HEAVY_CPU_PCT and not any(x in cmd for x in IGNORE_HEAVY + SANDBOX_PROCS):
-            if vms_left and VM_SERVICE in cmd:
-                vms_left -= 1
-                continue
-            names.add(f"cpu>{int(HEAVY_CPU_PCT)}%:{base}")
+        elif pcpu >= SYSTEM_LOG_PCT and not any(x in cmd for x in IGNORE_HEAVY + SANDBOX_PROCS):
+            if is_system_process(cmd, uid):
+                names.add(f"{SYSTEM_HEAVY_TAG}{int(pcpu)}:{base}")
+            elif pcpu >= HEAVY_CPU_PCT:
+                if vms_left and VM_SERVICE in cmd:
+                    vms_left -= 1
+                    continue
+                names.add(f"cpu>{int(HEAVY_CPU_PCT)}%:{base}")
     for name, _pid in local_clients:
         names.add(f"local-endpoint-client:{name}")
     return sorted(names)

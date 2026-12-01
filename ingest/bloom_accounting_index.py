@@ -20,7 +20,7 @@ _DDL = (
     " total_bytes_in INTEGER, total_bytes_out INTEGER, net_scope TEXT, active_frac REAL,"
     " usage_s REAL, dbk_cpu_ms INTEGER, dbk_cpu_mj INTEGER, dbk_gpu_ms INTEGER, sbx_cpu_ms INTEGER, sbx_cpu_mj INTEGER,"
     " sbx_gpu_ms INTEGER, own_cpu_ms INTEGER, own_cpu_mj INTEGER, own_gpu_ms INTEGER, sys_gpu_ms INTEGER, cpu_mj INTEGER,"
-    " gpu_mj INTEGER, dbk_local INTEGER, PRIMARY KEY (machine_id, ts))",
+    " gpu_mj INTEGER, dbk_local INTEGER, heavy_procs TEXT, PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS sandbox_bridge (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, jobs INTEGER NOT NULL,"
     " PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS net_bridge (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, gpu_bytes_in INTEGER,"
@@ -49,7 +49,7 @@ _DDL = (
 )
 
 
-INDEX_VERSION = "7"  # bump to rebuild every derived table from the stored raw objects on next start
+INDEX_VERSION = "8"  # bump to rebuild every derived table from the stored raw objects on next start
 
 # The machine an earnings row belongs to: who earned it (bloom_accounting_owner) when known, else who uploaded it.
 EARN_MACHINE_SQL = "COALESCE(earnings.owner_machine, earnings.source_machine)"
@@ -66,6 +66,8 @@ def create_schema(db):
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
         db.execute("ALTER TABLE power_minutes ADD COLUMN sandbox_jobs INTEGER NOT NULL DEFAULT 0")
+    if "heavy_procs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
+        db.execute("ALTER TABLE power_minutes ADD COLUMN heavy_procs TEXT")
     if "owner_method" not in [r[1] for r in db.execute("PRAGMA table_info(earnings)")]:   # how a Sandbox payment was placed
         db.execute("ALTER TABLE earnings ADD COLUMN owner_method TEXT")
     for t in ("power_minutes", "net_bridge"):      # net_scope (2026-11-19): NULL on rows stored before = all traffic incl. LAN
@@ -233,8 +235,7 @@ WRAPPER_FALSE_POSITIVES = {"pipeline-canary.py"}
 
 # macOS housekeeping daemons that spike CPU on their own schedule. They are not the owner's work, so a minute they
 # alone flagged is not other work (the sampler ignores them from 2026-11-03; older rows are recomputed here).
-SYSTEM_DAEMONS = ("corespotlightd", "backupd", "XProtect", "mds", "mdworker", "softwareupdated",
-                  "photoanalysisd", "mediaanalysisd", "spotlightknowledged")
+SYSTEM_DAEMONS = LW.SYSTEM_DAEMON_SUBSTRINGS
 VM_ENTRY = "cpu>150%:com.apple.Virtualization.VirtualMachine"
 VM_ONLY = 2  # other_work value: only a busy VM flagged it; cleared once the minute is known to run a Sandbox job
 
@@ -242,7 +243,27 @@ VM_ONLY = 2  # other_work value: only a busy VM flagged it; cleared once the min
 def _benign(ts, proc):
     if ts < WRAPPER_FIX_TS and proc in WRAPPER_FALSE_POSITIVES:
         return True
-    return proc.startswith("cpu>") and any(d in proc.split(":", 1)[-1] for d in SYSTEM_DAEMONS)
+    if proc.startswith("sys="):     # the sampler saw a macOS process (by path or owner): never the owner's work
+        return True
+    return proc.startswith("cpu>") and LW.is_system_daemon(proc.split(":", 1)[-1])
+
+
+def heavy_procs(r):
+    """The busy-process entries of a row as "sys:name=pct" / "cpu:name" (what the problem, runaway and not-wanted rules read), or None when the
+    row has no other_procs column (an old sampler: which process caused a flagged minute is unknown)."""
+    if "other_procs" not in r:
+        return None
+    out = []
+    for p in (r.get("other_procs") or "").split(";"):
+        p = p.strip()
+        if p.startswith("sys="):
+            pct, _, name = p[4:].partition(":")
+            if pct.isdigit() and name:
+                out.append(f"sys:{name[:60]}={int(pct)}")
+        elif p.startswith("cpu>"):
+            name = p.split(":", 1)[-1][:60]
+            out.append(("sys:" if LW.is_system_daemon(name) else "cpu:") + name + ("=150" if LW.is_system_daemon(name) else ""))
+    return ";".join(sorted(set(out)))
 
 
 def other_work_flag(ts, r):
@@ -321,7 +342,7 @@ def parse_power_line(line, columns):
         ok = 1 if r["power_ok"].strip().lower() in ("1", "true") else 0
         wh = float(r["wh"] or 0) if ok else 0.0
         return {"ts": ts, "wh": wh, "interval_s": float(r["interval_s"] or 0), "power_ok": ok,
-                "dbk_state": r.get("dbk_state", ""), "other_work": other_work_flag(ts, r),
+                "dbk_state": r.get("dbk_state", ""), "other_work": other_work_flag(ts, r), "heavy_procs": heavy_procs(r),
                 "tokens_delta": int(float(r.get("tokens_delta") or 0)),
                 "sandbox_jobs": max(0, int(float(r.get("sandbox_jobs") or 0))), "active_frac": active_frac(r),
                 "dbk_id": (r.get("machine_id") or "").strip()[:64] or None,
@@ -357,10 +378,10 @@ def store_power(db, machine_id, sha, path, offset, payload, since_ts=None, span=
             bad += 1
         elif r["ts"] >= since_ts:
             cur = db.execute("INSERT OR IGNORE INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, dbk_state,"
-                             " other_work, tokens_delta, sandbox_jobs, active_frac, " + ", ".join(NET_COLUMNS) + ") VALUES ("
-                             + ", ".join("?" * (10 + len(NET_COLUMNS))) + ")",
+                             " other_work, tokens_delta, sandbox_jobs, active_frac, heavy_procs, " + ", ".join(NET_COLUMNS) + ") VALUES ("
+                             + ", ".join("?" * (11 + len(NET_COLUMNS))) + ")",
                              (machine_id, r["ts"], r["wh"], r["interval_s"], r["power_ok"], r["dbk_state"],
-                              r["other_work"], r["tokens_delta"], r["sandbox_jobs"], r["active_frac"], *[r[c] for c in NET_COLUMNS]))
+                              r["other_work"], r["tokens_delta"], r["sandbox_jobs"], r["active_frac"], r["heavy_procs"], *[r[c] for c in NET_COLUMNS]))
             stored += cur.rowcount
             _widen(span, r["ts"])
             if r["dbk_id"] and r["dbk_id"] not in dbk_ids:

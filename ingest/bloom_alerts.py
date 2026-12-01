@@ -1,6 +1,8 @@
 """Alerts for the bloom-ledger ingest (stdlib only): a Mac went silent, or a Mac stopped snapshotting the usage ring
 (it rolls off after ~40 h)."""
 
+import bloom_accounting_localwork as LW
+
 SILENT_S = 30 * 60
 RING_S = 12 * 3600
 
@@ -27,8 +29,15 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
             alerts.append({"alert": "ring-snapshot-stale", "machine_id": mid, "name": names.get(mid, mid), "age_s": None})
         elif (now - ring_val) > ring_s:
             alerts.append({"alert": "ring-snapshot-stale", "machine_id": mid, "name": names.get(mid, mid), "age_s": int(now - ring_val)})
+    try:   # a macOS process that looks runaway: a note, an alert once it has lasted RUNAWAY_ALERT_MINUTES
+        for (mid,) in db.execute("SELECT DISTINCT machine_id FROM power_minutes WHERE ts > ? ORDER BY machine_id", (now - 600,)).fetchall():
+            for r in LW.runaways(db, now, mid):
+                alerts.append({"alert": "runaway-process", "machine_id": mid, "name": names.get(mid, mid), "level": r["level"],
+                               "process": r["name"], "minutes": r["minutes"], "text": LW.runaway_text(r)})
+    except Exception:   # noqa: BLE001 - no minutes table yet
+        pass
     return alerts
 
 
 def alert_key(a):
-    return f"{a['alert']}:{a['machine_id']}:{a.get('manifest', '')}"
+    return f"{a['alert']}:{a['machine_id']}:{a.get('manifest', '')}{a.get('process', '')}:{a.get('level', '')}"

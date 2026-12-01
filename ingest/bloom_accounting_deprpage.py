@@ -136,6 +136,7 @@ var METHODS = [["macrs5","MACRS 200% declining balance"],["macrs_150db","MACRS 1
   ["manual","Manual schedule"]];
 var CLASSES = ["3-year","5-year","7-year"], DATA = null, USAGE = {};
 var UNTAGGED = [["unclassified","Unclassified (not business use)"],["business","Business"],["personal","Personal"]];
+var NOTWANTED_HINT = "Comma-separated process names. When one is running while this Mac is serving, its row on the home page says so. Only processes the sampler reports (busy ones, local model tools, local-endpoint clients) can match.";
 var UNTAGGED_HINT = "Your own work on this Mac that no local-work log interval covers. Only business counts toward the suggested business use.";
 var DEDICATED = ["dedicated","Dedicated: 100%, less the time my own work ran"];
 var OWNED_USE = [["auto_paid_hours","Mixed use: only its paid Darkbloom and Sandbox time"], DEDICATED];
@@ -199,6 +200,7 @@ function machineCard(m, a) {
   var bonus = m.bonus_bp;
   form.appendChild(field("Business use", select("business_mode", OWNED_USE, useMode(m, OWNED_USE)), USE_HINT));
   form.appendChild(field("Untagged local work counts as", select("untagged_local_work", UNTAGGED, m.untagged_local_work || "unclassified"), UNTAGGED_HINT));
+  form.appendChild(field("Not wanted while serving", input("not_wanted_while_serving", (m.not_wanted_while_serving || []).join(", "), {placeholder: "none"}), NOTWANTED_HINT));
   form.appendChild(field("Method", select("depreciation_method", METHODS, m.depreciation_method || "macrs5")));
   form.appendChild(field("Recovery class", select("class", CLASSES, m["class"], "5-year (default)")));
   form.appendChild(field("Convention", select("convention", [["half_year","Half-year"],["mid_quarter","Mid-quarter"]], m.convention, "Half-year (default)")));
@@ -242,6 +244,7 @@ function leaseCard(m) {
   var form = el("div", {"class": "grid"});
   form.appendChild(field("Business use", select("business_mode", LEASED_USE, useMode(m, LEASED_USE)), USE_HINT));
   form.appendChild(field("Untagged local work counts as", select("untagged_local_work", UNTAGGED, m.untagged_local_work || "unclassified"), UNTAGGED_HINT));
+  form.appendChild(field("Not wanted while serving", input("not_wanted_while_serving", (m.not_wanted_while_serving || []).join(", "), {placeholder: "none"}), NOTWANTED_HINT));
   var by = el("textarea", {name: "business_use_bp", placeholder: "2026: 95"});
   by.value = yearMap(m.business_use_bp, function (v) { return v / 100; });
   form.appendChild(field("Business use by year (%)", by, "Blank years follow Business use."));
@@ -280,6 +283,8 @@ function collect() {
     if (!card) { return m; }
     var name = m.display_name || m.id, o = Object.assign({}, m), q = function (n) { return card.querySelector("[name=" + n + "]"); };
     o.business_mode = q("business_mode").value;
+    var nw = q("not_wanted_while_serving").value.split(",").map(function (x) { return x.trim(); }).filter(Boolean);
+    setOrDrop(o, "not_wanted_while_serving", nw.length ? nw : null);
     setOrDrop(o, "untagged_local_work", q("untagged_local_work").value === "unclassified" ? null : q("untagged_local_work").value);
     if (m.ownership !== "owned") { setOrDrop(o, "business_use_bp", years(q("business_use_bp").value, bp, name + " business use")); return o; }
     o.depreciation_method = q("depreciation_method").value; o.in_service = q("in_service").value.trim();

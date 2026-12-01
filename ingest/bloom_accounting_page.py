@@ -239,7 +239,15 @@ def now_js():
   }
   function localToday(m) {
     const lw = m.local_work;
-    return lw && lw.minutes_today ? el("span", "usub", "Local work today: " + lw.hours_today.toFixed(1) + " h") : null;
+    return lw && lw.minutes_today ? el("span", "usub", "Local work today: " + lw.hours_today.toFixed(1) + " h" + (lw.unverified_minutes_today ? " (may be overstated: this Mac's older client does not say which process was busy)" : "")) : null;
+  }
+  // Notices on a Mac's row: a runaway macOS process, something slowing Darkbloom, a not-wanted process. Never "local work".
+  function notices(m) {
+    const ns = m.notices || [];
+    if (!ns.length) return null;
+    const box = el("span", "usub unotice");
+    for (const n of ns) box.appendChild(el("span", "unotice-i" + (n.level === "alert" ? " bad" : ""), n.text));
+    return box;
   }
   function sub(text) { return text ? el("span", "usub", text) : null; }
   function trace(st) {
@@ -381,7 +389,7 @@ def now_js():
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
     const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
     btn.append(who,
-      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m)]),
+      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m)]),
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
@@ -1007,6 +1015,7 @@ def script_js():
           let txt;
           if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
           else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
+          else if (a.alert === "runaway-process") txt = (a.level === "alert" ? "ALERT: " : "Note: ") + (a.name || a.machine_id) + ": " + a.text;
           else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
         }
@@ -1151,6 +1160,7 @@ def style_block():
         '  .usub { display: block; color: var(--muted); font-size: var(--small); line-height: 1.4; text-wrap: pretty; }\n'
         '  .umodel { display: block; font-weight: 650; } .umodel.quiet { font-weight: 400; color: var(--muted); }\n'
         '  .uact { display: flex; align-items: baseline; gap: .4rem; } .uact.bad { color: var(--missing); font-weight: 600; }\n'
+        '  .unotice { display: block; } .unotice-i { display: block; color: var(--waiting); margin-top: 2px; } .unotice-i.bad { font-weight: 600; }\n'
         '  .ulocal { color: var(--ink); } .ulocal-t { font-weight: 600; color: var(--waiting); }\n'
         '  .light { flex: none; width: .55rem; height: .55rem; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--muted); }\n'
         '  .light.l-sealed { background: var(--sealed); box-shadow: none; } .light.l-waiting { background: var(--waiting); box-shadow: none; } .light.l-missing { background: var(--missing); box-shadow: none; }\n'
