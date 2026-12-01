@@ -390,6 +390,7 @@ def store_sandbox(db, machine_id, payload):
     if span[0] is not None:
         apply_sandbox_bridge(db, (machine_id, span[0], span[1]))
     db.commit()
+    return span
 
 
 def apply_sandbox_bridge(db, scope=None):
@@ -420,6 +421,7 @@ def store_net(db, machine_id, payload):
     if span[0] is not None:
         apply_net_bridge(db, (machine_id, span[0], span[1]))
     db.commit()
+    return span
 
 
 def apply_net_bridge(db, scope=None):
@@ -453,6 +455,7 @@ def store_usage(db, machine_id, payload):
     if span[0] is not None:
         apply_usage_bridge(db, (machine_id, span[0], span[1]))
     db.commit()
+    return span
 
 
 def apply_usage_bridge(db, scope=None):
@@ -489,17 +492,21 @@ class _Turns:
             self.lock.release()
 
 
-def index_new(db, root, lock=None, turn_s=0.5):
+def index_new(db, root, lock=None, turn_s=0.5, on_change=None):
     """Parse every not-yet-parsed `log` object into the derived tables; returns the number of objects handled.
 
     With `lock` (the server's database lock, NOT held by the caller), the work runs in turns of about `turn_s` under it,
     so a rebuild after an INDEX_VERSION bump, which re-reads every stored object, never stops the pages from loading.
-    Each object is committed with its parsed mark, so a restart mid-rebuild carries on where it stopped."""
+    Each object is committed with its parsed mark, so a restart mid-rebuild carries on where it stopped.
+
+    `on_change(what, machine_id, lo, hi)`, when given, hears which minutes changed: ("power", Mac, ...) for a Mac's
+    power minutes and sidecars, ("earned", "", ...) for the earnings window whose owners were decided again. It is
+    called under the lock (the Influx copy uses it)."""
     with _Turns(lock, turn_s) as turns:
-        return _index_new(db, root, turns)
+        return _index_new(db, root, turns, on_change or (lambda *a: None))
 
 
-def _index_new(db, root, turns):
+def _index_new(db, root, turns, on_change):
     n = 0
     span = [None, None]
     rows = db.execute("SELECT o.machine_id, o.sha256 FROM objects o LEFT JOIN acct_cursor c ON c.machine_id = o.machine_id"
@@ -533,16 +540,16 @@ def _index_new(db, root, turns):
                 apply_sandbox_bridge(db, scope)
                 apply_net_bridge(db, scope)
                 apply_usage_bridge(db, scope)
-        elif kind == "sandbox":
-            store_sandbox(db, machine_id, text)
-        elif kind == "net":
-            store_net(db, machine_id, text)
-        elif kind == "usage":
-            store_usage(db, machine_id, text)
+                on_change("power", machine_id, got[0], got[1])
+        elif kind in ("sandbox", "net", "usage"):
+            got = {"sandbox": store_sandbox, "net": store_net, "usage": store_usage}[kind](db, machine_id, text)
+            if got[0] is not None:
+                on_change("power", machine_id, got[0], got[1])
         mark_parsed(db, machine_id, sha)
         n += 1
     if span[0] is not None:
         # New jobs or new busy minutes can change who earned anything near them; a connection spans hours, so re-decide
         # every connection with an entry within a day of what came in.
         OWN.attribute(db, span[0] - 86400, span[1] + 86400, pause=turns.pause)
+        on_change("earned", "", span[0] - 86400, span[1] + 86400)
     return n

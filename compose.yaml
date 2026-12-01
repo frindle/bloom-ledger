@@ -28,6 +28,9 @@ services:
       PUSHOVER_TOKEN: ${PUSHOVER_TOKEN:-}
       PUSHOVER_USER: ${PUSHOVER_USER:-}
       DAILY_PUSH_HOUR: ${DAILY_PUSH_HOUR:-9}   # an hour of the UTC day
+      BLOOM_INFLUX_URL: ${BLOOM_INFLUX_URL:-}         # optional copy to InfluxDB 2.x; token file: secrets/influx_token
+      BLOOM_INFLUX_ORG: ${BLOOM_INFLUX_ORG:-}
+      BLOOM_INFLUX_BUCKET: ${BLOOM_INFLUX_BUCKET:-}
       BLOOM_ACCESS_TEAM_DOMAIN: ${BLOOM_ACCESS_TEAM_DOMAIN:-}
       BLOOM_ACCESS_AUD: ${BLOOM_ACCESS_AUD:-}
       BLOOM_KEYS: /keys
