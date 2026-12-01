@@ -144,16 +144,17 @@ def test_rack_renders_one_row_per_mac_with_sentence_and_totals(tmp_path):
     view = {"machines": [mac("studio", "serving", 20, 2500000), mac("desk", "idle", 30, 0), mac("old", "serving", 720, 0)]}
     dom = run_page(tmp_path, view)
     rack, total = D.find(dom, "now"), D.find(dom, "now-total")["text"]
-    assert rack["text"].count("Studio") == 1 and "Serving qwen3.5-35b-a3b, 2 running, 1 waiting" in rack["text"], rack["text"]
-    assert "Idle, model loaded" in rack["text"] and "Offline, last seen 12 minutes ago" in rack["text"]
-    assert "$2.50" in rack["text"] and "after power $2.40" in rack["text"]
-    assert total == "Today: $2.50 earned across 3 Macs, 1 serving.", total
+    assert rack["text"].count("Studio") == 1 and "qwen3.5-35b-a3b" in rack["text"], rack["text"]
+    assert "Serving 2 requests, 1 waiting" in rack["text"] and "Idle" in rack["text"] and "Offline, last seen 12 minutes ago" in rack["text"]
+    assert "$2.50" in rack["text"] and "$2.40 after power" in rack["text"]
+    assert total == "All 3 Macs, today (UTC)$2.50$2.20 after power", total
+    assert D.find(dom, "now-lead")["text"] == "3 Macs, 1 serving."
 
 
 def test_rack_total_names_when_the_utc_day_started_here(tmp_path):
     view = {"machines": [mac("studio", "serving", 20, 2500000)]}
     total = D.find(run_page(tmp_path, view, tz="America/Los_Angeles"), "now-total")["text"]
-    assert re.match(r"^Since [45]:00\sPM \(the ledger's UTC day\): \$2\.50 earned across 1 Mac, 1 serving\.$", total), total
+    assert re.match(r"^Today \(UTC\)The UTC day started at [45]:00\sPM here\.\$2\.50\$2\.40 after power$", total), total
 
 
 def test_rack_empty_state_says_what_to_do(tmp_path):
