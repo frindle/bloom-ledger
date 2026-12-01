@@ -37,7 +37,7 @@ def test_usage_value():
     for bad in ("", " ", "abc", "-1", "nan", "inf"):
         assert A.usage_value({"gpu_mj": bad}, "gpu_mj") is None, bad
     assert A.usage_value({}, "gpu_mj") is None
-    assert A.INDEX_VERSION == "6"
+    assert A.INDEX_VERSION == "7"
     assert A.route("power/usage-2026-11.csv") == "usage"
 
 

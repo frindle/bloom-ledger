@@ -22,6 +22,7 @@ import urllib.parse
 import bloom_accounting_config as CF
 import bloom_api_spend as SP
 import bloom_accounting_entries as AE
+import bloom_accounting_index as IX
 import bloom_accounting_report as RP
 import bloom_accounting_tax as TX
 import bloom_power_lib as P
@@ -87,7 +88,7 @@ def balances(db, end_ts):
 
 def _machine_ids(db, lo, hi, settings, entry_mids):
     ids = {m["id"] for m in settings.get("machines") or []} | {m for m in entry_mids if m and m != SHARED}
-    ids |= {r[0] for r in db.execute("SELECT DISTINCT source_machine FROM earnings WHERE ts >= ? AND ts < ?", (lo, hi)) if r[0]}
+    ids |= {r[0] for r in db.execute("SELECT DISTINCT " + IX.EARN_MACHINE_SQL + " FROM earnings WHERE ts >= ? AND ts < ?", (lo, hi)) if r[0]}
     ids |= {r[0] for r in db.execute("SELECT DISTINCT machine_id FROM power_minutes WHERE ts >= ? AND ts < ?", (lo, hi)) if r[0]}
     return sorted(ids)
 
@@ -146,8 +147,8 @@ def build_month(db, month, now, today=None):
     fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares)[month]
     rows_e = [_entry_row(e, agg["bp"]) for e in entries]
 
-    sandbox_w = {r[0] or SHARED: r[1] for r in db.execute("SELECT source_machine, COALESCE(SUM(micro_usd), 0) FROM earnings"
-                                                             " WHERE kind = 'sandbox' AND ts >= ? AND ts < ? GROUP BY source_machine", (lo, hi))}
+    sandbox_w = {r[0] or SHARED: r[1] for r in db.execute("SELECT " + IX.EARN_MACHINE_SQL + ", COALESCE(SUM(micro_usd), 0) FROM earnings"
+                                                             " WHERE kind = 'sandbox' AND ts >= ? AND ts < ? GROUP BY 1", (lo, hi))}
     fee_w = {mid: sandbox_w.get(mid, 0) // SANDBOX_FEE_DIVISOR for mid in ids + [SHARED]}
     earn_w, power_w, dep_w, lease_w = {}, {}, {}, {}
     for mid in ids + [SHARED]:

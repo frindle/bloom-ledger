@@ -39,7 +39,7 @@ def make(earn=(), power=(), schedule=None):
     db = sqlite3.connect(":memory:")
     AX.create_schema(db)
     for i, (ts, micro) in enumerate(earn):
-        db.execute("INSERT INTO earnings VALUES (?, ?, ?, 'job', 'm', ?, 1, 'm4')", ("e%d" % i, ts, micro, "j%d" % i))
+        db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine) VALUES (?, ?, ?, 'job', 'm', ?, 1, 'm4')", ("e%d" % i, ts, micro, "j%d" % i))
     for ts, wh in power:
         db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, other_work, tokens_delta) VALUES ('m4',?,?,60,1,0,0)", (ts, wh))
     db.commit()

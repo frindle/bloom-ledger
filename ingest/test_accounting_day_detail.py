@@ -17,7 +17,7 @@ def _db():
     db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, dbk_state, other_work, tokens_delta, sandbox_jobs) VALUES ('m', ?, 0, 60, 0, '', 0, 0, 0)", (T0 + 240,))
     for lid, ts, micro, kind, model in (("a", T0 + 5, 1000, "sandbox", "sandbox:linux"), ("b", T0 + 65, 300, "job", "gemma"),
                                         ("c", T0 + 3700, 200, "base", "base_reward")):
-        db.execute("INSERT INTO earnings VALUES (?, ?, ?, ?, ?, ?, ?, 'm')", (lid, ts, micro, kind, model, "j-" + lid, 7))
+        db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine) VALUES (?, ?, ?, ?, ?, ?, ?, 'm')", (lid, ts, micro, kind, model, "j-" + lid, 7))
     return db
 
 
@@ -49,7 +49,7 @@ def test_day_detail_route_ignores_the_electricity_zone(web):  # noqa: F811
     import bloom_accounting_config as CF
     AX.create_schema(web.db)
     CF.set_setting(web.db, "local_timezone", "America/Los_Angeles", "1970-01-01", 1)
-    web.db.execute("INSERT INTO earnings VALUES ('z', ?, 5, 'job', 'm', 'j', 1, 'm')", (T0 + 5,))
+    web.db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine) VALUES ('z', ?, 5, 'job', 'm', 'j', 1, 'm')", (T0 + 5,))
     web.db.commit()
     body = json.loads(web("GET", "/v1/accounting/day?date=2026-11-03")[2])
     assert [e["time"] for e in body["earnings"]] == ["00:00:05"]

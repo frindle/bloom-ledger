@@ -56,7 +56,7 @@ def test_build_uses_utc_whatever_the_electricity_zone(monkeypatch):
     monkeypatch.setenv("BLOOM_TIMEZONE", TZ)
     db = sqlite3.connect(":memory:")
     AX.create_schema(db)
-    db.execute("INSERT INTO earnings VALUES ('a', ?, 9, 'job', 'm', 'j', 1, 'm')", (utc(2026, 11, 2, 3, 0),))
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine) VALUES ('a', ?, 9, 'job', 'm', 'j', 1, 'm')", (utc(2026, 11, 2, 3, 0),))
     CF.set_setting(db, "local_timezone", TZ, "1970-01-01", 1)
     s = ES.build(db, today="2026-11-02")
     assert s["timezone"] == "UTC" and [d["date"] for d in s["days"]] == ["2026-11-02"]
