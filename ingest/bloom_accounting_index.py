@@ -6,6 +6,7 @@ import datetime as dt
 import os
 import json
 import re
+import time
 
 import bloom_accounting_owner as OWN
 
@@ -31,6 +32,7 @@ _DDL = (
     "CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, micro_usd INTEGER NOT NULL,"
     " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT)",
     "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
+    "CREATE INDEX IF NOT EXISTS earnings_ts ON earnings (ts)",
     # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
     "CREATE TABLE IF NOT EXISTS dbk_machines (dbk_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS account_totals (at TEXT PRIMARY KEY, count INTEGER, total_micro_usd INTEGER,"
@@ -361,9 +363,19 @@ def store_power(db, machine_id, sha, path, offset, payload, since_ts=None, span=
     return stored, bad
 
 
+def _scope_sql(scope):
+    """(" AND machine_id = ? AND ts BETWEEN ? AND ?", args) for scope (machine_id, lo, hi); ("", ()) for None (every row).
+    A bridge only has to look at the minutes that just arrived on either side: power rows just stored, or sidecar rows just
+    stored. Scoping keeps each upload to an index range instead of a scan of every minute ever recorded."""
+    if scope is None:
+        return "", ()
+    return " AND machine_id = ? AND ts BETWEEN ? AND ?", tuple(scope)
+
+
 def store_sandbox(db, machine_id, payload):
     """Sandbox-jobs sidecar rows (ts_utc,sandbox_jobs) -> sandbox_bridge, then copy onto the matching power_minutes rows.
     The sampler writes the sidecar while a month's power CSV header predates the sandbox_jobs column."""
+    span = [None, None]
     for ln in payload.splitlines():
         a = ln.strip().split(",")
         if len(a) != 2 or a[0] == "ts_utc":
@@ -374,20 +386,25 @@ def store_sandbox(db, machine_id, payload):
         except ValueError:
             continue
         db.execute("INSERT OR REPLACE INTO sandbox_bridge (machine_id, ts, jobs) VALUES (?, ?, ?)", (machine_id, ts, jobs))
-    apply_sandbox_bridge(db)
+        _widen(span, ts)
+    if span[0] is not None:
+        apply_sandbox_bridge(db, (machine_id, span[0], span[1]))
+    db.commit()
 
 
-def apply_sandbox_bridge(db):
+def apply_sandbox_bridge(db, scope=None):
+    where, args = _scope_sql(scope)
     db.execute("UPDATE power_minutes SET sandbox_jobs = (SELECT b.jobs FROM sandbox_bridge b WHERE b.machine_id = power_minutes.machine_id"
-               " AND b.ts = power_minutes.ts) WHERE sandbox_jobs = 0 AND EXISTS (SELECT 1 FROM sandbox_bridge b"
-               " WHERE b.machine_id = power_minutes.machine_id AND b.ts = power_minutes.ts AND b.jobs > 0)")
-    db.execute("UPDATE power_minutes SET other_work = 0 WHERE other_work = ? AND sandbox_jobs > 0", (VM_ONLY,))
+               " AND b.ts = power_minutes.ts) WHERE sandbox_jobs = 0" + where + " AND EXISTS (SELECT 1 FROM sandbox_bridge b"
+               " WHERE b.machine_id = power_minutes.machine_id AND b.ts = power_minutes.ts AND b.jobs > 0)", args)
+    db.execute("UPDATE power_minutes SET other_work = 0 WHERE other_work = ? AND sandbox_jobs > 0" + where, (VM_ONLY, *args))
     db.commit()
 
 
 def store_net(db, machine_id, payload):
     """Net-bytes sidecar rows -> net_bridge (by header name; a headerless increment uses the sidecar order), then power_minutes."""
     cols = ["ts_utc", *NET_COLUMNS, "net_scope"]     # a headerless increment: the current layout; older rows are shorter
+    span = [None, None]
     for vals in csv.reader(payload.splitlines()):
         if vals and vals[0] == "ts_utc":
             cols = vals
@@ -399,16 +416,20 @@ def store_net(db, machine_id, payload):
             continue
         db.execute("INSERT OR REPLACE INTO net_bridge (machine_id, ts, " + ", ".join(NET_COLUMNS) + ", net_scope) VALUES (?, ?"
                    + ", ?" * (len(NET_COLUMNS) + 1) + ")", (machine_id, ts, *[net_bytes(r, c) for c in NET_COLUMNS], net_scope(r)))
-    apply_net_bridge(db)
+        _widen(span, ts)
+    if span[0] is not None:
+        apply_net_bridge(db, (machine_id, span[0], span[1]))
+    db.commit()
 
 
-def apply_net_bridge(db):
+def apply_net_bridge(db, scope=None):
     """Fill power_minutes byte columns that are still NULL from net_bridge (same machine and minute)."""
+    where, args = _scope_sql(scope)
     for c in NET_COLUMNS:
         db.execute(f"UPDATE power_minutes SET {c} = (SELECT b.{c} FROM net_bridge b WHERE b.machine_id = power_minutes.machine_id"
-                   f" AND b.ts = power_minutes.ts) WHERE {c} IS NULL")
+                   f" AND b.ts = power_minutes.ts) WHERE {c} IS NULL" + where, args)
     db.execute("UPDATE power_minutes SET net_scope = (SELECT b.net_scope FROM net_bridge b WHERE b.machine_id = power_minutes.machine_id"
-               " AND b.ts = power_minutes.ts) WHERE net_scope IS NULL")
+               " AND b.ts = power_minutes.ts) WHERE net_scope IS NULL" + where, args)
     db.commit()
 
 
@@ -416,6 +437,7 @@ def store_usage(db, machine_id, payload):
     """Usage sidecar rows -> usage_bridge (by header name; a headerless increment uses the sidecar order), then
     power_minutes."""
     cols = ["ts_utc", *USAGE_COLUMNS]
+    span = [None, None]
     for vals in csv.reader(payload.splitlines()):
         if vals and vals[0] == "ts_utc":
             cols = vals
@@ -427,23 +449,63 @@ def store_usage(db, machine_id, payload):
             continue
         db.execute("INSERT OR REPLACE INTO usage_bridge (machine_id, ts, " + ", ".join(USAGE_COLUMNS) + ") VALUES (?, ?"
                    + ", ?" * len(USAGE_COLUMNS) + ")", (machine_id, ts, *[usage_value(r, c) for c in USAGE_COLUMNS]))
-    apply_usage_bridge(db)
-
-
-def apply_usage_bridge(db):
-    """Fill power_minutes usage columns that are still NULL from usage_bridge (same machine and minute)."""
-    for c in USAGE_COLUMNS:
-        db.execute(f"UPDATE power_minutes SET {c} = (SELECT b.{c} FROM usage_bridge b WHERE b.machine_id = power_minutes.machine_id"
-                   f" AND b.ts = power_minutes.ts) WHERE {c} IS NULL")
+        _widen(span, ts)
+    if span[0] is not None:
+        apply_usage_bridge(db, (machine_id, span[0], span[1]))
     db.commit()
 
 
-def index_new(db, root):
-    """Parse every not-yet-parsed `log` object into the derived tables; returns the number of objects handled."""
+def apply_usage_bridge(db, scope=None):
+    """Fill power_minutes usage columns that are still NULL from usage_bridge (same machine and minute)."""
+    where, args = _scope_sql(scope)
+    for c in USAGE_COLUMNS:
+        db.execute(f"UPDATE power_minutes SET {c} = (SELECT b.{c} FROM usage_bridge b WHERE b.machine_id = power_minutes.machine_id"
+                   f" AND b.ts = power_minutes.ts) WHERE {c} IS NULL" + where, args)
+    db.commit()
+
+
+class _Turns:
+    """Hold `lock` in short turns. `pause()` lets it go for a moment once the current turn has lasted `turn_s`, so the
+    HTTP handlers waiting on the same lock get in between objects. With lock None it does nothing."""
+
+    def __init__(self, lock, turn_s):
+        self.lock, self.turn_s, self.since = lock, turn_s, 0.0
+
+    def __enter__(self):
+        if self.lock is not None:
+            self.lock.acquire()
+        self.since = time.monotonic()
+        return self
+
+    def pause(self):
+        if self.lock is not None and time.monotonic() - self.since >= self.turn_s:
+            self.lock.release()
+            time.sleep(0.05)   # threading.Lock is not fair: give a waiting handler the chance to take it
+            self.lock.acquire()
+            self.since = time.monotonic()
+
+    def __exit__(self, *exc):
+        if self.lock is not None:
+            self.lock.release()
+
+
+def index_new(db, root, lock=None, turn_s=0.5):
+    """Parse every not-yet-parsed `log` object into the derived tables; returns the number of objects handled.
+
+    With `lock` (the server's database lock, NOT held by the caller), the work runs in turns of about `turn_s` under it,
+    so a rebuild after an INDEX_VERSION bump, which re-reads every stored object, never stops the pages from loading.
+    Each object is committed with its parsed mark, so a restart mid-rebuild carries on where it stopped."""
+    with _Turns(lock, turn_s) as turns:
+        return _index_new(db, root, turns)
+
+
+def _index_new(db, root, turns):
     n = 0
     span = [None, None]
-    rows = db.execute("SELECT machine_id, sha256 FROM objects WHERE kind = 'log' ORDER BY received_at, rowid").fetchall()
+    rows = db.execute("SELECT o.machine_id, o.sha256 FROM objects o LEFT JOIN acct_cursor c ON c.machine_id = o.machine_id"
+                      " AND c.sha256 = o.sha256 WHERE o.kind = 'log' AND c.sha256 IS NULL ORDER BY o.received_at, o.rowid").fetchall()
     for machine_id, sha in rows:
+        turns.pause()
         if is_parsed(db, machine_id, sha):
             continue
         try:
@@ -462,10 +524,15 @@ def index_new(db, root):
         elif kind == "totals":
             store_totals(db, text)
         elif kind == "power":
-            store_power(db, machine_id, sha, path, offset, text, span=span)
-            apply_sandbox_bridge(db)
-            apply_net_bridge(db)
-            apply_usage_bridge(db)
+            got = [None, None]
+            store_power(db, machine_id, sha, path, offset, text, span=got)
+            if got[0] is not None:
+                _widen(span, got[0])
+                _widen(span, got[1])
+                scope = (machine_id, got[0], got[1])
+                apply_sandbox_bridge(db, scope)
+                apply_net_bridge(db, scope)
+                apply_usage_bridge(db, scope)
         elif kind == "sandbox":
             store_sandbox(db, machine_id, text)
         elif kind == "net":
@@ -477,5 +544,5 @@ def index_new(db, root):
     if span[0] is not None:
         # New jobs or new busy minutes can change who earned anything near them; a connection spans hours, so re-decide
         # every connection with an entry within a day of what came in.
-        OWN.attribute(db, span[0] - 86400, span[1] + 86400)
+        OWN.attribute(db, span[0] - 86400, span[1] + 86400, pause=turns.pause)
     return n

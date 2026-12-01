@@ -66,9 +66,11 @@ def decide(scores):
     return None
 
 
-def attribute(db, lo=None, hi=None):
+def attribute(db, lo=None, hi=None, pause=None):
     """Set earnings.owner_machine for every provider connection with an entry in [lo, hi] (all of them when lo is None),
-    and for base rewards whose Darkbloom machine id a power log has named. Returns the number of connections decided."""
+    and for base rewards whose Darkbloom machine id a power log has named. Returns the number of connections decided.
+    `pause` (optional) is called between connections, with everything so far committed, so a caller can let go of its
+    lock for a moment."""
     win = "" if lo is None else " AND ts BETWEEN ? AND ?"
     args = () if lo is None else (lo, hi)
     # Base rewards: one cheap statement over all of them, so a Mac's first power upload also claims its older rewards.
@@ -77,7 +79,10 @@ def attribute(db, lo=None, hi=None):
     pids = [r[0] for r in db.execute("SELECT DISTINCT provider_id FROM earnings WHERE provider_id IS NOT NULL" + win, args)]
     machines = [r[0] for r in db.execute("SELECT DISTINCT machine_id FROM power_minutes")]
     decided = 0
+    db.commit()
     for pid in pids:
+        if pause is not None:
+            pause()
         jobs = db.execute("SELECT ts, completion_tokens FROM earnings WHERE provider_id = ? AND completion_tokens > 0"
                           " ORDER BY ts", (pid,)).fetchall()
         owner = None
@@ -90,6 +95,7 @@ def attribute(db, lo=None, hi=None):
                     scores[mid] = score(jobs, minutes)
             owner = decide(scores)
         db.execute("UPDATE earnings SET owner_machine = ? WHERE provider_id = ?", (owner, pid))
+        db.commit()
         decided += owner is not None
     db.commit()
     return decided
