@@ -9,6 +9,7 @@ from pathlib import Path
 
 import bloom_accounting_config as ACF
 import bloom_auth as AU
+import bloom_influx as IFX
 import bloom_ingest as I
 import bloom_integrations as IG
 import bloom_migrate as MIG
@@ -56,6 +57,12 @@ def checks(root, tokens_path, machines_path, port, now):
             add("PASS" if tz.get("rate_schedule") else "INFO", "Electricity price", "set" if tz.get("rate_schedule") else "not set (power cost is not computed)",
                 "Optional: enter it under Accounting settings.")
             add("INFO", "Export API (resell tracker)", "on" if MIG.export_api_enabled(db) else "off", "Set BLOOM_ENABLE_EXPORT_API=1 to turn it on.")
+            h = IFX.health(db, now)
+            if h is None:
+                add("INFO", "Influx copy (optional)", "off", "Set BLOOM_INFLUX_URL, BLOOM_INFLUX_ORG, BLOOM_INFLUX_BUCKET and the token file to copy the numbers to InfluxDB.")
+            else:
+                add({"ok": "PASS", "waiting": "INFO"}.get(h["state"], "WARN"), "Influx copy (optional)", h["detail"],
+                    "Check the URL, org, bucket and that the token in secrets/influx_token can write that bucket.")
         except Exception as e:
             add("FAIL", "Settings readable", type(e).__name__, "The database may be damaged; see the previous check.")
         finally:

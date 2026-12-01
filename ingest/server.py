@@ -35,6 +35,7 @@ import bloom_accounting_index as AX  # noqa: E402
 import bloom_accounting_live as LV
 import bloom_api_spend as SPD
 import bloom_now_store as NOW
+import bloom_influx as IFX
 import bloom_machine_profiles as MPR
 import bloom_accounting_writeoff as WO
 import bloom_pairing as PA  # noqa: E402
@@ -588,6 +589,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with DB_LOCK:
                 code, obj = NOW.post(self.server.db, mid, body, time.time())
+                if code == 200:
+                    try:
+                        IFX.queue_status(self.server.db, mid, int(time.time()))
+                    except Exception as e:  # noqa: BLE001 - the optional Influx copy must never fail a status post
+                        log(f"influx status point skipped {type(e).__name__}")
             self.reply(code, obj)
         elif self.path.startswith("/v1/settings/"):
             denied = self.write_denied()
@@ -692,7 +698,7 @@ def scheduler(db, stop):
                 AX.create_schema(db)
             # Not under one long hold: index_new takes DB_LOCK in short turns, so a full rebuild (an INDEX_VERSION bump
             # re-reads every stored object) never stops the pages and /healthz from answering.
-            n = AX.index_new(db, ROOT, lock=DB_LOCK)
+            n = AX.index_new(db, ROOT, lock=DB_LOCK, on_change=IFX.marker(db))
             if n:
                 log(f"accounting indexed {n} objects")
             with DB_LOCK:
@@ -716,6 +722,24 @@ def scheduler(db, stop):
         except Exception as e:  # noqa: BLE001 - the scheduler must survive; the next tick retries
             log(f"scheduler error {type(e).__name__}: {e}")
         stop.wait(300)
+
+
+def influx_loop(db, stop):
+    """The optional Influx copy (BLOOM_INFLUX_URL): every minute, send what changed. The first run copies all history,
+    a few minutes of it per pass. Logs only when the state changes; never logs the token."""
+    last, wait = None, 20
+    while not stop.wait(wait):
+        try:
+            res = IFX.flush(db, DB_LOCK)
+        except Exception as e:  # noqa: BLE001 - keep the loop alive; the next pass retries
+            res = {"state": "error", "sent": 0, "more": False, "error": type(e).__name__}
+        if res is None:
+            return
+        key = (res["state"], res["error"], res["more"])
+        if key != last:
+            log(f"influx copy {json.dumps(res, sort_keys=True)}")
+            last = key
+        wait = 1 if res["more"] else 60
 
 
 def reset_admin():
@@ -752,6 +776,9 @@ def main():
         log("no Macs added yet: add one at /setup or Settings. Data posts are refused until then.")
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(db, stop), daemon=True).start()
+    if IFX.config() is not None:
+        log("influx copy on: %s" % urllib.parse.urlsplit(IFX.config()["url"]).netloc)
+        threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.db = db
     log(f"listening on :{PORT}, data {ROOT}")
