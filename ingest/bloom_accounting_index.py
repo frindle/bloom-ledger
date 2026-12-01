@@ -545,6 +545,9 @@ def _index_new(db, root, turns, on_change):
             got = {"sandbox": store_sandbox, "net": store_net, "usage": store_usage}[kind](db, machine_id, text)
             if got[0] is not None:
                 on_change("power", machine_id, got[0], got[1])
+                if kind == "sandbox":   # Sandbox job counts decide who earned Sandbox payments
+                    _widen(span, got[0])
+                    _widen(span, got[1])
         mark_parsed(db, machine_id, sha)
         n += 1
     if span[0] is not None:
@@ -552,4 +555,12 @@ def _index_new(db, root, turns, on_change):
         # every connection with an entry within a day of what came in.
         OWN.attribute(db, span[0] - 86400, span[1] + 86400, pause=turns.pause)
         on_change("earned", "", span[0] - 86400, span[1] + 86400)
+    if db.execute("SELECT 1 FROM acct_meta WHERE k = 'sandbox_owners'").fetchone() is None:
+        # Once per ledger: place the Sandbox payments indexed before Sandbox attribution existed (no full rebuild needed).
+        OWN.attribute_sandbox(db, pause=turns.pause)
+        db.execute("INSERT OR REPLACE INTO acct_meta (k, v) VALUES ('sandbox_owners', '1')")
+        db.commit()
+        lo, hi = db.execute("SELECT MIN(ts), MAX(ts) FROM earnings WHERE kind = 'sandbox'").fetchone()
+        if lo is not None:
+            on_change("earned", "", lo, hi)
     return n
