@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Update this Mac's bloom-ledger client from the ledger (stdlib only; LaunchAgent dev.bloom-ledger.update, hourly).
 
-  bloom-update.py           check once; update only when Darkbloom is idle
+  bloom-update.py           check once; update when Darkbloom is idle, or after 6 h busy at every check
   bloom-update.py --force   also retry a version that failed here before
 
 The logic and its safety rules are in bloom_update.py. The token comes from the Keychain and goes only in a header."""
