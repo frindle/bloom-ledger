@@ -14,6 +14,8 @@ def summary(db, root, now):
     today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date()
     floor = today - dt.timedelta(days=WINDOW_DAYS - 1)
     out = []
+    import bloom_machine_profiles as MPR
+    names = MPR.names(db)
     for mid in IL.machines(db):
         first, last = db.execute("SELECT MIN(day), MAX(received_at) FROM objects WHERE machine_id = ?",
                                  (mid,)).fetchone()
@@ -35,5 +37,5 @@ def summary(db, root, now):
             days.append({"day": ds, "files": files, "bytes": nbytes, "state": state,
                          "chain_hash": (manifests.get(ds) or {}).get("chain_hash")})
             d += dt.timedelta(days=1)
-        out.append({"id": mid, "first_day": first, "last_seen": int(last), "objects": kinds, "days": days})
+        out.append({"id": mid, "name": names.get(mid, mid), "first_day": first, "last_seen": int(last), "objects": kinds, "days": days})
     return {"generated_at": int(now), "machines": out}

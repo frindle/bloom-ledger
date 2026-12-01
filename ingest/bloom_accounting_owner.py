@@ -10,9 +10,13 @@ says nothing about who served them. Two things in the data do:
   matched to the Mac whose busy minutes hold its jobs: hit share first, then the per-minute token correlation when two
   Macs were busy at the same times. No clear winner leaves owner_machine NULL, and the queries fall back to the uploader.
 
-- A Sandbox payment carries neither id, but it lands as its job ends, and each Mac's power log counts its running Sandbox
-  jobs per minute. The payment goes to the one Mac whose count dropped around then, or else to the one Mac that was running
-  Sandbox jobs just before. Two candidates, or none, leave it on the uploader."""
+- A Sandbox payment carries neither id, but its job_id holds the run's attempt id ("sandbox:sbx_<attempt id>"), and each
+  Mac's Sandbox agent logs the attempt ids it served (the Mac-side collector ships them; sandbox_attempts). A payment whose
+  attempt id one Mac reported goes to that Mac exactly (earnings.owner_method = "exact"). Failing that, as a fallback, it
+  lands as its job ends, and each Mac's power log counts its running Sandbox jobs per minute: the payment goes to the one
+  Mac whose count dropped around then, or else to the one Mac that was running Sandbox jobs just before ("timing"). Two
+  candidates, or none, leave it on the uploader (owner_method NULL)."""
+EXACT, TIMING = "exact", "timing"
 
 SLACK_BEFORE_S = 5  # a power row's ts ends its interval; a job finishing at t sits in the row with ts in [t - 5, t + 70]
 SLACK_AFTER_S = 70
@@ -84,9 +88,20 @@ def sandbox_owner(t, drops, busy):
     return None
 
 
+def exact_owner(db, job_id):
+    """The one Mac whose Sandbox agent logged the attempt id in a Sandbox payment's job_id, or None (not logged, no id, or two
+    Macs claim it)."""
+    if not isinstance(job_id, str) or not job_id.startswith("sandbox:sbx_"):
+        return None
+    rows = db.execute("SELECT DISTINCT machine_id FROM sandbox_attempts WHERE attempt_id = ?",
+                      (job_id[len("sandbox:sbx_"):].lower(),)).fetchall()
+    return rows[0][0] if len(rows) == 1 else None
+
+
 def attribute_sandbox(db, lo=None, hi=None, pause=None):
-    """Set owner_machine on every Sandbox payment in [lo, hi] (all when lo is None), a UTC day at a time. Returns how many
-    were placed on a Mac."""
+    """Set owner_machine (and owner_method) on every Sandbox payment in [lo, hi] (all when lo is None), a UTC day at a time:
+    exactly when a Mac's agent log names the run, else by timing. Also the backfill for payments already in the ledger.
+    Returns how many were placed on a Mac."""
     win = "" if lo is None else " AND ts BETWEEN ? AND ?"
     args = () if lo is None else (lo, hi)
     days = [r[0] for r in db.execute("SELECT DISTINCT ts / 86400 FROM earnings WHERE kind = 'sandbox'" + win + " ORDER BY 1",
@@ -96,7 +111,7 @@ def attribute_sandbox(db, lo=None, hi=None, pause=None):
         if pause is not None:
             pause()
         a, b = day * 86400, day * 86400 + 86399
-        pays = db.execute("SELECT ledger_id, ts FROM earnings WHERE kind = 'sandbox' AND ts BETWEEN ? AND ?" + win,
+        pays = db.execute("SELECT ledger_id, ts, job_id FROM earnings WHERE kind = 'sandbox' AND ts BETWEEN ? AND ?" + win,
                           (a, b, *args)).fetchall()
         drops, busy, last = {}, {}, {}
         for mid, ts, jobs in db.execute("SELECT machine_id, ts, COALESCE(sandbox_jobs, 0) FROM power_minutes"
@@ -108,9 +123,13 @@ def attribute_sandbox(db, lo=None, hi=None, pause=None):
             if jobs > 0:
                 busy.setdefault(mid, []).append(ts)
             last[mid] = (ts, jobs)
-        for lid, ts in pays:
-            owner = sandbox_owner(ts, drops, busy)
-            db.execute("UPDATE earnings SET owner_machine = ? WHERE ledger_id = ?", (owner, lid))
+        for lid, ts, jid in pays:
+            owner = exact_owner(db, jid)
+            method = EXACT
+            if owner is None:
+                owner, method = sandbox_owner(ts, drops, busy), TIMING
+            db.execute("UPDATE earnings SET owner_machine = ?, owner_method = ? WHERE ledger_id = ?",
+                       (owner, method if owner else None, lid))
             placed += owner is not None
         db.commit()
     return placed

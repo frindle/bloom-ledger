@@ -698,7 +698,7 @@ def script_js():
         tr.appendChild(el("td", e.kind));
         tr.appendChild(el("td", e.category));
         tr.appendChild(el("td", "$" + (e.amount_cents / 100).toFixed(2), "num"));
-        tr.appendChild(el("td", e.machine_id !== null ? e.machine_id : "All"));
+        tr.appendChild(el("td", e.machine_id !== null ? (e.machine_name || e.machine_id) : "All"));
         tr.appendChild(el("td", e.note || ""));
         tr.appendChild(el("td", e.vendor || ""));
         tr.appendChild(el("td", e.purpose || ""));
@@ -991,9 +991,9 @@ def script_js():
       } else {
         for (const a of alerts) {
           let txt;
-          if (a.alert === "machine-silent") txt = a.machine_id + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
-          else if (a.alert === "ring-snapshot-stale") txt = a.machine_id + " has an old ring snapshot.";
-          else txt = a.machine_id + ": " + a.alert;
+          if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
+          else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
+          else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
         }
       }
@@ -1017,7 +1017,7 @@ def script_js():
       for (const m of machines) {
         const opt = document.createElement("option");
         opt.setAttribute("value", m.id);
-        opt.textContent = m.id;
+        opt.textContent = m.name || m.id;
         sel.appendChild(opt);
       }
       sel.value = selected;
