@@ -1,5 +1,4 @@
 """Each machine record's business mode sets its own business share for depreciation and lease. Fake numbers."""
-import re
 import subprocess
 
 import bloom_accounting_deprpage as DPG
@@ -57,10 +56,13 @@ def test_recorded_business_use_by_year_still_wins_for_a_lease():
     assert half == FX.machine_fixed_cents(dict(LEASE, business_use_bp={"2026": 5000}), [], None, *dec)["lease_business_cents"]
 
 
-def test_month_shares_carries_other_minutes():
+def test_own_month_shares_adds_other_minutes():
     rows = [{"date": "2026-12-03", "minutes": 10, "paid_minutes": 2, "other_minutes": 3, "earned_micro": 0, "cost_micro": 0},
-            {"date": "2026-12-04", "minutes": 10, "paid_minutes": 0, "earned_micro": 0, "cost_micro": 0}]
-    assert T.month_shares(2026, rows)["2026-12"]["other_minutes"] == 3
+            {"date": "2026-12-04", "minutes": 10, "paid_minutes": 0, "earned_micro": 0, "cost_micro": 0},
+            {"date": "2026-11-04", "minutes": 10, "paid_minutes": 0, "other_minutes": 7, "earned_micro": 0, "cost_micro": 0}]
+    s = T.own_month_shares(2026, rows)
+    assert s["2026-12"]["other_minutes"] == 3 and s["2026-11"]["other_minutes"] == 7 and s["2026-01"]["other_minutes"] == 0
+    assert "other_minutes" not in T.month_shares(2026, rows)["2026-12"]
 
 
 def test_dedicated_is_a_valid_mode():
@@ -73,7 +75,7 @@ def test_dedicated_is_a_valid_mode():
 def test_page_offers_the_mode_for_owned_and_leased_and_parses(tmp_path):
     src = DPG.page()
     assert '"business_mode"' in src and "function leaseCard" in src and "Dedicated: 100%" in src
-    js = re.search(r"<script>(.*?)</script>", src, re.S).group(1)
+    js = src.split("<script>", 1)[1].split("</script>", 1)[0]
     p = tmp_path / "s.js"
     p.write_text(js)
     r = subprocess.run(["node", "--check", str(p)], capture_output=True, text=True)

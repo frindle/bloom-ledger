@@ -140,7 +140,7 @@ def build_month(db, month, now, today=None):
     pre = TX.pre_tracking_micro(db, start, month + "-31", settings.get("m4_in_service_date"))
     agg["income_micro"] += pre
     records = {m["id"]: m for m in settings.get("machines") or []}
-    own = {mid: TX.month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
+    own = {mid: TX.own_month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
            for mid in sorted(set(ids) | set(records))}
     mshares = {mid: {month: s} for mid, s in own.items()}
     fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares)[month]

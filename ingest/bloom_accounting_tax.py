@@ -124,7 +124,6 @@ def month_shares(year, day_rows, settings=None):
         out[key] = {"income_micro": sum(r["earned_micro"] for r in rows), "power_micro": None if None in costs else sum(costs),
                     "job_power_micro": job,
                     "minutes": minutes, "paid_minutes": paid, "business_minutes": round(biz, 3),
-                    "other_minutes": sum(r.get("other_minutes", 0) for r in rows),
                     "bp": bp}
     return out
 
@@ -146,9 +145,17 @@ def machine_bp(machine, fleet_bp, own):
     return own["bp"] if minutes and own.get("bp") is not None else fleet_bp
 
 
+def own_month_shares(year, day_rows, settings=None):
+    """month_shares for one machine's day rows, each month also carrying "other_minutes" (minutes its own work dominated)."""
+    out = month_shares(year, day_rows, settings)
+    for key, v in out.items():
+        v["other_minutes"] = sum(r.get("other_minutes", 0) for r in day_rows if r["date"][:7] == key)
+    return out
+
+
 def machine_month_shares(db, year, start, end, settings, cost=None):
-    """{machine_id: month_shares} for every machine record in settings["machines"], each from that machine's own minutes."""
-    return {m["id"]: month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, m["id"], settings, cost), settings)
+    """{machine_id: own_month_shares} for every machine record in settings["machines"], each from that machine's own minutes."""
+    return {m["id"]: own_month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, m["id"], settings, cost), settings)
             for m in settings.get("machines") or [] if m.get("id")}
 
 
