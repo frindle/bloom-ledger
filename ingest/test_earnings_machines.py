@@ -55,7 +55,8 @@ def test_totals_over_7_30_90_days():
     assert t["30"]["a"]["earned_micro"] == 5_500_000 + 4_000_000 + 1_000_000
     assert t["90"]["a"]["earned_micro"] == 10_500_000 + 8_000_000 + 16_000_000   # the row 90 days back is out
     assert t["7"]["b"]["earned_micro"] == t["90"]["b"]["earned_micro"] == 1_000_000
-    assert t["7"]["a"]["exact_micro"] == t["7"]["a"]["earned_micro"] - 500_000
+    assert t["7"]["a"]["exact_micro"] == 3_000_000   # only the base reward; the matched job and the uploader row are estimates
+    assert t["7"]["a"]["estimated_micro"] == 2_000_000 + 500_000
 
 
 def test_all_exact_when_only_base_rewards():
