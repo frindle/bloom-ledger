@@ -27,7 +27,7 @@ APP="$HOME/Library/Application Support/bloom-ledger"
 AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
-JOBS="power archive ship manifest earnings find now"
+JOBS="power archive ship manifest earnings find now update"
 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
@@ -78,7 +78,7 @@ if [ "$UNINSTALL" = 1 ]; then
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
-  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
+  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
   rm -f "$DBK/ledger.json"
   if [ "$DELETE_DATA" = 1 ]; then
@@ -165,6 +165,10 @@ mv "$TMP/bloom-ledger-client" "$APP/client.new"
 rm -rf "$APP/client"
 mv "$APP/client.new" "$APP/client"
 BIN="$APP/client"
+# The options this install was given, kept for the self-updater: an update changes files only, never these or the jobs below.
+printf '{"earnings": %s, "auto_switch": %s, "replace_old": %s}\n' \
+  "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+  "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
 if [ "$AUTO_SWITCH" = 1 ]; then
   printf '%s\n' '{"auto_switch": true}' > "$BIN/control.json"
   say "automatic model switching is allowed on this Mac (turn it on per Mac in the ledger; it stays off until you do)"
@@ -277,6 +281,7 @@ plist ship 60 bloom-ship.py
 plist manifest daily bloom-manifest.py daily
 plist find 600 bloom-find.py
 plist now 60 bloom-now.py
+plist update 3600 bloom-update.py
 if [ "$EARNINGS" = 1 ]; then
   plist earnings 300 bloom-earnings-archive.py
 else
