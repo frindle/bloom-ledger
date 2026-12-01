@@ -37,6 +37,7 @@ import bloom_accounting_index as AX  # noqa: E402
 import bloom_accounting_live as LV
 import bloom_api_spend as SPD
 import bloom_now_store as NOW
+import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
 import bloom_accounting_writeoff as WO
@@ -492,6 +493,15 @@ class Handler(BaseHTTPRequestHandler):
                 AX.create_schema(self.server.db)
                 mac = LV.mac_view(self.server.db, now)
             self.reply(200, LV.live(ROOT, mac, now))
+        elif self.path.split("?", 1)[0] == "/v1/ssd":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                days = int((q.get("days") or ["30"])[0])
+            except ValueError:
+                days = 30
+            with DB_LOCK:
+                ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+                self.reply(200, SSD.view(self.server.db, ids, time.time(), days))
         elif self.path == "/v1/status/now":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
@@ -624,6 +634,14 @@ class Handler(BaseHTTPRequestHandler):
                         IFX.queue_status(self.server.db, mid, int(time.time()))
                     except Exception as e:  # noqa: BLE001 - the optional Influx copy must never fail a status post
                         log(f"influx status point skipped {type(e).__name__}")
+                    try:   # the SSD write counter rides on the status post; a bad or missing part never fails it
+                        ssd = json.loads(body).get("ssd")
+                        t = time.time()
+                        added = SSD.record(self.server.db, mid, ssd, t)
+                        if added is not None:
+                            IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid)))
+                    except Exception as e:  # noqa: BLE001
+                        log(f"ssd sample skipped {type(e).__name__}")
             self.reply(code, obj)
         elif self.path == "/v1/client/report":
             try:

@@ -353,6 +353,11 @@ def now_js():
       line(dl, "Last seen", ago(m.age_s), m.stale);
       if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
       if (m.local_work) line(dl, "Local work today", m.local_work.minutes_today ? m.local_work.hours_today.toFixed(1) + " h (" + m.local_work.minutes_today + " minutes)" : "none");
+      if (m.ssd) {
+        const sd = m.ssd, gb = v => v == null ? "no data" : v.toFixed(v < 10 ? 1 : 0) + " GB/day";
+        line(dl, "SSD writes", gb(sd.gb_per_day_30) + " over 30 days, " + gb(sd.gb_per_day_90) + " over 90 days" +
+          (sd.lifetime_bytes != null ? ", " + (sd.lifetime_bytes / 1e12).toFixed(1) + " TB written in its life" : ""));
+      } else line(dl, "SSD writes", "not reported yet");
       line(dl, "Machine id", m.machine_id);
       two.appendChild(dl);
     }

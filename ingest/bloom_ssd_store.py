@@ -1,0 +1,142 @@
+"""SSD writes over time: how much each Mac writes to its internal SSD per day (what Darkbloom model loads and switches wear).
+
+Each Mac sends, inside its "Now" status post, the internal SSD's cumulative "Bytes (Write)" counter and its boot time. The
+counter restarts at zero on every boot, so the ledger keeps the raw samples (machine, time, boot, counter, optional lifetime
+"Data Units Written") and works the daily figures out from consecutive pairs:
+  same boot, counter up   -> the difference, spread over the time between the two samples (a gap spreads over its days)
+  new boot (or counter down with no reboot: a wrap or a bad reading) -> the counter is what was written since boot, spread
+                             from the boot time (or the previous sample, if later) to this sample; the unseen end of the
+                             previous boot is not guessed
+  an impossible jump (above MAX_RATE_BPS for the time between samples) -> counted as nothing
+Nothing is ever negative and no sample is counted twice. Days are UTC."""
+import datetime as dt
+
+SCHEMA = ("CREATE TABLE IF NOT EXISTS ssd_samples (machine_id TEXT NOT NULL, sampled_at REAL NOT NULL, boot INTEGER NOT NULL,"
+          " bytes_written INTEGER NOT NULL, lifetime_units INTEGER, PRIMARY KEY (machine_id, sampled_at))")
+MIN_GAP_S = 240           # keep at most one sample per 4 minutes per Mac (the Mac posts every minute)
+KEEP_DAYS = 400
+BOOT_TOLERANCE_S = 120    # kern.boottime moves by a few seconds when the clock is corrected: not a reboot
+MAX_COUNTER = 10 ** 18
+MAX_RATE_BPS = 20 * 10 ** 9   # no internal SSD writes faster than this for a whole interval: a bigger jump is a bad reading
+UNIT_BYTES = 512000
+DAY = 86400
+
+
+def _int(v, lo=0, hi=MAX_COUNTER):
+    return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
+
+
+def clean(ssd, now):
+    """(boot, bytes_written, lifetime_units) from a snapshot's "ssd" part, or None when it is missing or not believable."""
+    if not isinstance(ssd, dict):
+        return None
+    boot, written = _int(ssd.get("boot"), 1, int(now) + DAY), _int(ssd.get("bytes_written"))
+    if boot is None or written is None:
+        return None
+    return boot, written, _int(ssd.get("lifetime_units"))
+
+
+def record(db, machine_id, ssd, now):
+    """Keep one sample from a status post. Returns (bytes written since the previous sample or None) when a row was stored,
+    else None (nothing usable, or too soon after the last one)."""
+    c = clean(ssd, now)
+    if c is None:
+        return None
+    boot, written, units = c
+    db.execute(SCHEMA)
+    last = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? ORDER BY sampled_at DESC LIMIT 1",
+                      (machine_id,)).fetchone()
+    if last and now - last[0] < MIN_GAP_S:
+        return None
+    db.execute("INSERT OR REPLACE INTO ssd_samples (machine_id, sampled_at, boot, bytes_written, lifetime_units) VALUES (?,?,?,?,?)",
+               (machine_id, now, boot, written, units))
+    db.execute("DELETE FROM ssd_samples WHERE machine_id = ? AND sampled_at < ?", (machine_id, now - KEEP_DAYS * DAY))
+    db.commit()
+    if not last:
+        return None
+    return sum(b for _t0, _t1, b in pieces([(last[0], last[1], last[2], None), (now, boot, written, None)]))
+
+
+def pieces(rows):
+    """[(t0, t1, bytes)] for each consecutive pair of samples (time, boot, counter, units), oldest first."""
+    out = []
+    for (t0, b0, w0, _u0), (t1, b1, w1, _u1) in zip(rows, rows[1:]):
+        if t1 <= t0:
+            continue
+        if abs(b1 - b0) <= BOOT_TOLERANCE_S and w1 >= w0:
+            n, start = w1 - w0, t0
+        else:   # a reboot, or the counter went down by itself: the new counter is what was written since it started
+            n, start = w1, max(t0, float(b1))
+            if start >= t1:
+                start = t0
+        if n > MAX_RATE_BPS * (t1 - start):
+            n = 0
+        if n:
+            out.append((start, t1, n))
+    return out
+
+
+def per_day(rows):
+    """{"YYYY-MM-DD" (UTC): bytes} from the samples, each piece spread over the days it covers in proportion to time."""
+    days = {}
+    for t0, t1, n in pieces(rows):
+        span = t1 - t0
+        d = int(t0) // DAY
+        while d * DAY < t1:
+            lo, hi = max(t0, d * DAY), min(t1, (d + 1) * DAY)
+            if hi > lo:
+                key = dt.datetime.fromtimestamp(d * DAY, dt.timezone.utc).strftime("%Y-%m-%d")
+                days[key] = days.get(key, 0.0) + n * (hi - lo) / span
+            d += 1
+    return {k: int(round(v)) for k, v in days.items()}
+
+
+def series(db, machine_id, now, days=90):
+    """{"days": [{"day", "bytes"}] oldest first for the last `days` UTC days (0 for a day with no writes seen),
+    "lifetime_units", "lifetime_bytes", "last_sample_at"}; None when this Mac never sent a sample."""
+    db.execute(SCHEMA)
+    start = (int(now) // DAY - days) * DAY
+    rows = db.execute("SELECT sampled_at, boot, bytes_written, lifetime_units FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ?"
+                      " ORDER BY sampled_at", (machine_id, start - DAY)).fetchall()
+    if not rows:
+        return None
+    got = per_day([tuple(r) for r in rows])
+    out = []
+    for i in range(days, -1, -1):
+        key = dt.datetime.fromtimestamp((int(now) // DAY - i) * DAY, dt.timezone.utc).strftime("%Y-%m-%d")
+        out.append({"day": key, "bytes": got.get(key, 0)})
+    units = next((r[3] for r in reversed(rows) if r[3] is not None), None)
+    return {"days": out, "lifetime_units": units, "lifetime_bytes": None if units is None else units * UNIT_BYTES,
+            "last_sample_at": rows[-1][0]}
+
+
+def summary(s):
+    """Per-Mac figures for the page from a `series` result (90 days): GB per day over the last 30 and 90 days, and the lifetime.
+    The current partial day is left out of the averages; a window counts only the days since the first sample."""
+    if not s:
+        return None
+    days = s["days"][:-1]
+    first = next((i for i, d in enumerate(days) if d["bytes"]), None)
+
+    def avg(n):
+        w = [d["bytes"] for d in days[max(first, len(days) - n):]] if first is not None else []
+        return round(sum(w) / len(w) / 1e9, 2) if w else None
+    return {"gb_per_day_30": avg(30), "gb_per_day_90": avg(90), "lifetime_bytes": s["lifetime_bytes"],
+            "last_sample_at": s["last_sample_at"]}
+
+
+def view(db, ids, now, days=30):
+    """GET /v1/ssd: {"machines": [{"machine_id", "days", "summary", ...}]} for every machine in `ids`."""
+    days = max(1, min(int(days), 365))
+    out = []
+    for mid in ids:
+        s = series(db, mid, now, days)
+        out.append({"machine_id": mid, "series": s, "summary": summary(series(db, mid, now, 90)) if s else None})
+    return {"at": now, "machines": out}
+
+
+def influx_line(machine_id, written_since_last, counter, ts, name=None):
+    import bloom_influx as IFX
+    return IFX.line("bloom_ssd", {"machine": name or machine_id},
+                    {"written_bytes": (written_since_last, "i"), "counter_bytes": (counter, "i")}, ts)
+

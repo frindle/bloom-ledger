@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 
 import bloom_power_lib as P
+import bloom_ssd as SSD
 
 VERSION = 1
 STATE_STALE_S = 120.0          # daemon-state.json older than this: the provider is not writing it (off)
@@ -256,12 +257,20 @@ def host_part(now, run=_run):
             "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": rc2 == 0}
 
 
-def build(home, now=None, run=_run):
+def _ssd_part(ssd):
+    try:
+        return ssd()
+    except Exception:  # noqa: BLE001 - the SSD counter must never stop the status post
+        return None
+
+
+def build(home, now=None, run=_run, ssd=SSD.sample):
     """The whole snapshot (a few KB at most)."""
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "trace": trace_part(home, now), "host": host_part(now, run)}
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "trace": trace_part(home, now), "host": host_part(now, run),
+            "ssd": _ssd_part(ssd)}
 
 
 def post(url, token, snap, opener):
