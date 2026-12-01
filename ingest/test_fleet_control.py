@@ -85,18 +85,16 @@ def test_disk_and_memory_guards(tmp_path):
     assert run_step(home, client)[0]["waiting_for"] == "memory fit unknown"
 
 
-def test_gap_and_daily_cap(tmp_path):
+def test_gap_and_no_daily_cap(tmp_path):
     home, client = fixture(tmp_path)
     assert run_step(home, client)[1]
     C.remember_target(home, TARGET)
     out, cmds = run_step(home, client, now=NOW + 29 * 60)
     assert cmds == [] and out["waiting_for"] == "less than 30 minutes since the last switch"
-    for i in range(1, 6):   # five more switches 31 minutes apart: six in all
+    for i in range(1, 12):   # eleven more switches 31 minutes apart: no daily cap stops them
         assert run_step(home, client, now=NOW + i * 31 * 60)[1], i
         C.remember_target(home, TARGET)
-    out, cmds = run_step(home, client, now=NOW + 6 * 31 * 60)
-    assert cmds == [] and out["waiting_for"] == "6 switches already in the last 24 hours"
-    assert run_step(home, client, now=NOW + 25 * 3600)[1]   # the window rolls
+    assert not hasattr(C, "MAX_PER_DAY")
 
 
 def test_failure_backs_off_one_hour(tmp_path):

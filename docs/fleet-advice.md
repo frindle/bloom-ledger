@@ -110,7 +110,7 @@ Darkbloom's own state file:
 
 - no request running or waiting, no model loading, no add-on hold
 - the target model is on disk and fits in memory next to what stays loaded
-- at least 30 minutes since the last switch, and no more than 6 switches a day
+- at least 30 minutes since the last switch (there is no daily cap)
 - a configured "defer" lock (for example a local job queue that borrows the GPU) is not held
 - after a failed switch, a one-hour back-off
 

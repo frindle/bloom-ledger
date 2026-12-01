@@ -7,7 +7,7 @@ and, only when every guard passes, applies it with `darkbloom switch --model ...
 Guards (all must hold):
   - the daemon state is fresh, no request is running or waiting, no model is loading
   - the target is on disk and fits in memory
-  - at least MIN_GAP_S since the last switch and at most MAX_PER_DAY switches in the last 24 h
+  - at least MIN_GAP_S since the last switch (there is no daily cap)
   - BACKOFF_S since the last failed switch
 State (switch history, remembered target) lives in <home>/ledger-control.json. Config is control.json next to the client."""
 import json
@@ -19,7 +19,6 @@ import time
 from pathlib import Path
 
 MIN_GAP_S = 30 * 60
-MAX_PER_DAY = 6
 BACKOFF_S = 60 * 60
 DAY_S = 24 * 3600
 FIT_FRACTION = 0.75           # the target must need no more than this share of the Mac's memory
@@ -109,8 +108,6 @@ def check(now, snap, target, st, on_disk):
     sw = [t for t in st.get("switches", []) if now - t < DAY_S]
     if sw and now - max(sw) < MIN_GAP_S:
         return False, "less than 30 minutes since the last switch"
-    if len(sw) >= MAX_PER_DAY:
-        return False, "6 switches already in the last 24 hours"
     return True, None
 
 

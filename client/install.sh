@@ -9,7 +9,7 @@
 #   --earnings      also archive this Mac's Darkbloom earnings (one Mac per Darkbloom account is enough)
 #   --auto-switch   let the ledger switch this Mac's Darkbloom model (writes control.json next to the client). Off unless
 #                   given, and still needs the per-Mac switch in the ledger. Switches only with `darkbloom switch --model`,
-#                   only when idle, at most once per 30 minutes and 6 a day. Rerunning without it turns it off again
+#                   only when idle, at most once per 30 minutes (no daily cap). Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
