@@ -81,6 +81,19 @@ grep -q "$APP/python/bin/python3" "$HOME/Library/LaunchAgents/dev.bloom-ledger.p
 must "client doctor passes after reinstall" "$APP/python/bin/python3" "$APP/client/bloom-doctor.py"
 "$APP/python/bin/python3" "$APP/client/bloom-doctor.py" | grep 'macmon' | grep -q PASS && ok "doctor finds macmon" || bad "doctor finds macmon"
 
+step "6b --upgrade refreshes the client with the saved token, no pairing code"
+echo "stale" > "$APP/client/stale-marker"
+must "install.sh --upgrade (no --pair)" sh "$WORK/install.sh" --upgrade
+[ ! -e "$APP/client/stale-marker" ] && ok "--upgrade replaced the client folder" || bad "--upgrade replaced the client folder"
+must "client doctor passes after --upgrade" "$APP/python/bin/python3" "$APP/client/bloom-doctor.py"
+cp "$DBK/ledger.json" "$WORK/ledger.json.keep"
+sed 's/"machine_id": *"[^"]*"/"machine_id": "no-such-mac"/' "$WORK/ledger.json.keep" > "$DBK/ledger.json"
+echo "stale" > "$APP/client/stale-marker"
+mustnot "--upgrade refuses a Mac with no saved token" sh "$WORK/install.sh" --upgrade
+[ -e "$APP/client/stale-marker" ] && ok "a refused --upgrade changed nothing" || bad "a refused --upgrade changed nothing"
+cp "$WORK/ledger.json.keep" "$DBK/ledger.json"
+rm -f "$APP/client/stale-marker"
+
 step "7 uninstall the client"
 mkdir -p "$APP/old-launchagents" && echo keep > "$APP/old-launchagents/com.example.bloom-power-log.plist"
 must "install.sh --uninstall" sh "$WORK/install.sh" --uninstall
