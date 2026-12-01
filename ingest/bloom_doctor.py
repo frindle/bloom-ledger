@@ -10,6 +10,7 @@ from pathlib import Path
 import bloom_accounting_config as ACF
 import bloom_auth as AU
 import bloom_influx as IFX
+import bloom_digest as DG
 import bloom_ingest as I
 import bloom_integrations as IG
 import bloom_migrate as MIG
@@ -63,6 +64,12 @@ def checks(root, tokens_path, machines_path, port, now):
             else:
                 add({"ok": "PASS", "waiting": "INFO"}.get(h["state"], "WARN"), "Influx copy (optional)", h["detail"],
                     "Check the URL, org, bucket and that the token in secrets/influx_token can write that bucket.")
+            g = DG.health(root / "digest-lines.json")
+            if g is None:
+                add("INFO", "Digest lines (optional)", "off", "Set BLOOM_DIGEST_URL and put the digest token in secrets/digest_token to add yesterday's figures to a daily digest email.")
+            else:
+                add({"ok": "PASS", "waiting": "INFO"}.get(g["state"], "WARN"), "Digest lines (optional)", g["detail"],
+                    "Check BLOOM_DIGEST_URL, BLOOM_DIGEST_TZ and that secrets/digest_token holds the receiver's token.")
         except Exception as e:
             add("FAIL", "Settings readable", type(e).__name__, "The database may be damaged; see the previous check.")
         finally:

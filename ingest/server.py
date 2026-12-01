@@ -66,6 +66,7 @@ import decimal  # noqa: E402
 import bloom_doctor as DOC  # noqa: E402
 import bloom_alerts as AL  # noqa: E402
 import bloom_daily_push as DP  # noqa: E402
+import bloom_digest as DG  # noqa: E402
 import bloom_ingest as I  # noqa: E402
 import bloom_ingest_ledger as IL  # noqa: E402
 import bloom_ledger as L  # noqa: E402
@@ -682,8 +683,14 @@ def daily_push_tick(db):
                       lambda day, period: AS.build(db, day, period), PUSHOVER_TOKEN, PUSHOVER_USER)
 
 
+def digest_tick(db):
+    """Post yesterday's figures to the digest receiver when a pass is due (BLOOM_DIGEST_URL; off when unset)."""
+    return DG.run(db, ROOT / "digest-lines.json", ACF.utc_now(), DB_LOCK)
+
+
 def scheduler(db, stop):
     last_alerts = None
+    last_digest = None
     last_spend = 0.0
     while not stop.wait(1):
         now = time.time()
@@ -719,6 +726,10 @@ def scheduler(db, stop):
             sent = daily_push_tick(db)
             if sent:
                 log(f"daily push sent for {sent}")
+            dg = digest_tick(db)
+            if dg and (dg["day"], dg["pass"], dg["status"]) != last_digest:   # a failing pass retries quietly
+                last_digest = (dg["day"], dg["pass"], dg["status"])
+                log(f"digest lines {json.dumps(dg, sort_keys=True)}")
         except Exception as e:  # noqa: BLE001 - the scheduler must survive; the next tick retries
             log(f"scheduler error {type(e).__name__}: {e}")
         stop.wait(300)
