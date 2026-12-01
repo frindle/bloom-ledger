@@ -86,6 +86,13 @@ echo "stale" > "$APP/client/stale-marker"
 must "install.sh --upgrade (no --pair)" sh "$WORK/install.sh" --upgrade
 [ ! -e "$APP/client/stale-marker" ] && ok "--upgrade replaced the client folder" || bad "--upgrade replaced the client folder"
 must "client doctor passes after --upgrade" "$APP/python/bin/python3" "$APP/client/bloom-doctor.py"
+must "install.sh --upgrade --earnings" sh "$WORK/install.sh" --upgrade --earnings
+[ -f "$HOME/Library/LaunchAgents/dev.bloom-ledger.earnings.plist" ] && ok "--upgrade --earnings installs the earnings job" || bad "--upgrade --earnings installs the earnings job"
+# An install.json from an older installer could say false while the earnings job was installed: --upgrade keeps the job.
+sed 's/"earnings": *true/"earnings": false/' "$APP/install.json" > "$WORK/install.json.old" && cp "$WORK/install.json.old" "$APP/install.json"
+must "install.sh --upgrade with a stale install.json" sh "$WORK/install.sh" --upgrade
+[ -f "$HOME/Library/LaunchAgents/dev.bloom-ledger.earnings.plist" ] && ok "--upgrade keeps an installed earnings job" || bad "--upgrade keeps an installed earnings job"
+grep -q '"earnings": *true' "$APP/install.json" && ok "install.json records earnings on" || bad "install.json records earnings on"
 cp "$DBK/ledger.json" "$WORK/ledger.json.keep"
 sed 's/"machine_id": *"[^"]*"/"machine_id": "no-such-mac"/' "$WORK/ledger.json.keep" > "$DBK/ledger.json"
 echo "stale" > "$APP/client/stale-marker"
