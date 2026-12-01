@@ -16,15 +16,14 @@ def body_html():
         '  </div>\n'
         '  <p id="banner" class="banner" role="alert" hidden>Can\'t reach the ledger. Showing nothing until it answers.</p>\n'
         '  <section class="now" aria-labelledby="now-h"><h2 id="now-h">Your Macs</h2>\n'
-        '    <p id="now-total" class="ntotal"></p>\n'
-        '    <p class="nkey meta" aria-hidden="true">Last hour: <span class="k k-w"></span> power, <span class="k k-inf"></span> serving, '
-        '<span class="k k-sbx"></span> Sandbox job.</p>\n'
-        '    <ul id="now" class="rack"></ul>\n'
+        '    <p id="now-lead" class="nlead"></p>\n'
+        '    <p id="now-net" class="nnet" role="status" hidden></p>\n'
+        '    <div id="now-box" class="rackbox" hidden>\n'
+        '      <ul id="now" class="rack"></ul>\n'
+        '      <p id="now-total" class="rtotal"></p>\n'
+        '    </div>\n'
+        '    <p id="now-msg" class="nmsg" role="status"></p>\n'
         '    <p id="now-note" class="meta" role="status"></p>\n'
-        '  </section>\n'
-        '  <section class="live" aria-labelledby="live-h"><h2 id="live-h">Right now</h2>\n'
-        '    <dl id="live" class="live-grid"></dl>\n'
-        '    <p id="live-note" class="meta" role="status"></p>\n'
         '  </section>\n'
         + GR.section_html() +
         '  <div class="picker">\n'
@@ -100,71 +99,24 @@ def render_page():
     )
 
 
-def live_js():
-    """The 'Right now' strip: polls /v1/live every 30 s. Darkbloom and Sandbox come from Darkbloom's API (key saved in
-    Settings); watts and the Mac's own view of Sandbox jobs come from the Mac's newest power minute."""
-    return r"""
-(function () {
-  "use strict";
-  const dl = document.getElementById("live"), note = document.getElementById("live-note");
-  if (!dl) return;
-  function ago(s) { return s < 90 ? Math.round(s) + " s ago" : Math.round(s / 60) + " min ago"; }
-  function line(term, value, bad) {
-    const d = document.createElement("div"); if (bad) d.className = "bad";
-    const dt = document.createElement("dt"); dt.textContent = term;
-    const dd = document.createElement("dd"); dd.textContent = value;
-    d.append(dt, dd); dl.appendChild(d);
-  }
-  function darkbloom(db) {
-    if (!db || db.error) return [(db && db.error) || "unknown", true];
-    return [db.machines.map(m => {
-      let t = m.name + ": " + (m.online ? "online" : "offline");
-      if (m.online && m.routing && m.routing !== "eligible") t += ", not routed (" + m.routing + ")";
-      if (m.pending != null && m.max_concurrency) t += ", " + m.pending + "/" + m.max_concurrency + " requests";
-      if (m.decode_tps != null) t += ", " + m.decode_tps + " tok/s";
-      return t;
-    }).join("; "), db.machines.some(m => !m.online)];
-  }
-  function sandbox(sb, mac) {
-    if (sb && !sb.error) return [sb.hosts.map(h => (h.name || "host") + ": " + (h.online ? h.mode || "online" : "offline") +
-      ", " + (h.running || 0) + " running").join("; "), sb.hosts.some(h => !h.online)];
-    const jobs = mac.filter(m => m.sandbox_jobs != null);
-    if (jobs.length) return [jobs.map(m => (m.name || m.machine_id) + ": " + m.sandbox_jobs + " running (from the Mac)").join("; "), false];
-    return [(sb && sb.error) || "unknown", true];
-  }
-  async function tick() {
-    let d;
-    try {
-      const r = await fetch("/v1/live", { cache: "no-store" });
-      if (!r.ok) throw new Error("http");
-      d = await r.json();
-    } catch (e) { note.textContent = "Live status unavailable."; return; }
-    const mac = d.mac || [];
-    dl.replaceChildren();
-    const [dbt, dbBad] = darkbloom(d.darkbloom); line("Darkbloom", dbt, dbBad);
-    const [sbt, sbBad] = sandbox(d.sandbox, mac); line("Sandbox", sbt, sbBad);
-    if (mac.length) for (const m of mac) line(mac.length > 1 ? "Power, " + (m.name || m.machine_id) : "Power",
-      (m.watts == null ? "not measured" : m.watts + " W") + ", " + ago(m.age_s) + (m.stale ? " (the Mac has stopped reporting)" : ""), m.stale);
-    else line("Power", "no reports from the Mac yet", true);
-    const keyless = d.darkbloom && d.darkbloom.error === "no API key saved";
-    note.textContent = keyless ? "Save a Darkbloom API key in Settings to see Darkbloom and Sandbox status here." : "";
-  }
-  tick();
-  setInterval(tick, 30000);
-})();
-""".strip() + '\n'
-
-
 def now_js():
-    """The rack: one row per Mac from GET /v1/status/now (what each Mac sends every minute, plus what it earned today),
-    refreshed every 15 s. A row is a button that opens that Mac's details."""
+    """The rack: one row per Mac from GET /v1/status/now, refreshed every 15 s. A row puts the model the Mac is on next
+    to the one the ledger recommends, then how busy the Mac was over the last day on Darkbloom and on Sandbox, what it
+    earned today, and its automatic-switching switch (POST /v1/fleet/control). When the two models differ, a band under
+    the row says when that corrects itself and why. A row is a button that opens that Mac's details. Every figure in a
+    row comes from the one response, so a row cannot contradict itself."""
     return r"""
 (function () {
   "use strict";
-  const rack = document.getElementById("now"), note = document.getElementById("now-note"), total = document.getElementById("now-total");
+  const $ = id => document.getElementById(id);
+  const rack = $("now"), box = $("now-box"), note = $("now-note"), total = $("now-total"), lead = $("now-lead"), net = $("now-net"), msg = $("now-msg");
   if (!rack) return;
   const SVGNS = "http" + ":" + "//www.w3.org/2000/svg";   // an XML namespace id, not a link
-  const open = new Set();
+  const open = new Set(), saving = new Set();
+  const TONE = { dwell: "pending", waiting: "pending", switching: "pending", blocked: "stuck", offline: "stuck" };
+  const BASIS = { network: "network median", this_mac: "this Mac's own earnings", blend: "this Mac and the network" };
+  // The column heads. Each cell repeats its head as a label, shown once the table no longer fits side by side.
+  const HEADS = ["Mac", "Current model", "Recommended", "Darkbloom busy, 24 h", "Sandbox busy, 24 h", "Today (UTC)"], SWITCHING = "Automatic switching";
   function el(tag, cls, text) {
     const e = document.createElement(tag);
     if (cls) e.className = cls;
@@ -180,6 +132,12 @@ def now_js():
     if (m == null) return "n/a";
     return (m < 0 ? "-" : "") + "$" + (Math.abs(m) / 1e6).toFixed(2);
   }
+  function pct(f) {
+    if (f == null) return "n/a";
+    return f > 0 && f < 0.005 ? "<1%" : Math.round(f * 100) + "%";
+  }
+  function count(n) { return Math.round(n).toLocaleString("en-US"); }
+  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
   function ago(s) {
     if (s == null) return "never";
     if (s < 90) return Math.round(s) + " seconds ago";
@@ -193,29 +151,88 @@ def now_js():
     if (s < 172800) return (s / 3600).toFixed(1) + " hours";
     return (s / 86400).toFixed(1) + " days";
   }
-  function plural(n, one, many) { return n + " " + (n === 1 ? one : many); }
-  function info(m) {
-    const st = m.status, dbk = (st && st.darkbloom) || {}, sa = (st && st.sampler) || {};
-    const jobs = sa.sandbox_jobs || 0, models = dbk.models || [];
-    const running = models.reduce((a, x) => a + (x.running || 0), 0), waiting = models.reduce((a, x) => a + (x.waiting || 0), 0);
-    if (!st) return { kind: "missing", text: "No report yet", serving: false };
-    if (m.stale) return { kind: "missing", text: "Offline, last seen " + ago(m.age_s), serving: false };
-    if (dbk.state === "off") return { kind: "missing", text: "Darkbloom is not running", serving: false };
-    if (dbk.state === "unknown") return { kind: "missing", text: "Darkbloom has not written its state yet", serving: false };
-    if (dbk.state === "loading") return { kind: "waiting", text: "Loading a model", serving: false };
-    const extra = jobs > 0 ? ", plus " + plural(jobs, "Sandbox job", "Sandbox jobs") : "";
-    if (dbk.state === "serving") {
-      const top = models.find(x => x.running > 0) || models[0];
-      return { kind: "sealed", serving: true,
-        text: "Serving" + (top ? " " + top.model + ", " + running + " running, " + waiting + " waiting" : "") + extra };
-    }
-    if (jobs > 0) return { kind: "sealed", serving: true, text: plural(jobs, "Sandbox job", "Sandbox jobs") + " running" };
-    return { kind: "idle", serving: false, text: (dbk.warm_models || []).length ? "Idle, model loaded" : "Idle, no model loaded" };
+  function left(s) {
+    if (s < 60) return "under a minute";
+    if (s < 5400) return plural(Math.ceil(s / 60), "minute", "minutes");
+    return (s / 3600).toFixed(1) + " hours";
   }
-  function trace(st, stale) {
+  function clock(ts) { return new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); }
+  function stamp(iso) {
+    const d = iso ? new Date(iso) : null;
+    return d && !isNaN(d) ? d.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : (iso || "");
+  }
+  function modelName(a, id) { return (a && a.names && a.names[id]) || id; }
+  function modelNames(a, ids) { return (ids || []).map(id => modelName(a, id)).join(", "); }
+  function shortChip(c) { return String(c || "").replace(/^Apple\s+/, ""); }
+  // What the Mac is called: the display name saved for it in Settings, or its machine id until one is saved.
+  function label(m) { return String(m.name || "").trim() || m.machine_id; }
+
+  // What Darkbloom on the Mac is doing, in a few words, and the colour of the Mac's light.
+  function activity(m) {
+    const st = m.status, dbk = (st && st.darkbloom) || {}, models = dbk.models || [];
+    const running = models.reduce((s, x) => s + (x.running || 0), 0), waiting = models.reduce((s, x) => s + (x.waiting || 0), 0);
+    if (!st) return { kind: "missing", text: "No report yet" };
+    if (m.stale) return { kind: "missing", text: "Offline, last seen " + ago(m.age_s) };
+    if (dbk.state === "off") return { kind: "missing", text: "Darkbloom is not running" };
+    if (dbk.state === "unknown") return { kind: "missing", text: "Darkbloom has not written its state yet" };
+    if (dbk.state === "loading") return { kind: "waiting", text: "Loading a model" };
+    if (dbk.state === "serving") return { kind: "sealed", serving: true,
+      text: running ? "Serving " + plural(running, "request", "requests") + (waiting ? ", " + waiting + " waiting" : "") : "Serving" };
+    return { kind: "idle", text: "Idle" };
+  }
+  // The Mac's own description, with its memory added only when the description does not already say it.
+  function hardware(m) {
+    const st = m.status, ho = (st && st.host) || {}, mem = (st && st.memory) || {};
+    const gb = Math.round(ho.memory_gb || mem.total_gb || 0), base = m.chip || ho.chip || "";
+    if (!gb || new RegExp("(^|\\D)" + gb + "\\s?GB", "i").test(base)) return base;
+    return base ? base + ", " + gb + " GB" : gb + " GB memory";
+  }
+  // When the mismatch corrects itself. The ledger's own sentence when it sent one.
+  function etaText(a) {
+    const e = a.eta || {}, s = e.seconds;
+    if (e.text) return e.text;
+    if (e.state === "dwell") return s != null ? "Switches in about " + left(s) : "Switches after its minimum time on the current model";
+    if (e.state === "waiting") return "Switches once this Mac is idle";
+    if (e.state === "switching") return "Loading the recommended model now" + (s != null ? ", about " + left(s) + " to go" : "");
+    if (e.state === "blocked") return "Can't switch on its own";
+    if (e.state === "offline") return "This Mac has stopped reporting";
+    return a.control === "unavailable" ? "Automatic switching is not set up on this Mac" : "Automatic switching is off for this Mac";
+  }
+  function versus(r) {
+    const d = Math.round((r - 1) * 100);
+    return d ? Math.abs(d) + "% " + (d > 0 ? "above" : "below") : "";
+  }
+  // Earnings against the network median for the same chip on the same model. After a line that already
+  // speaks of earnings it drops its verb, so both fit the column.
+  function peerLine(u, after) {
+    if (u.vs_peer == null) return "";
+    const v = versus(u.vs_peer);
+    if (!v) return after ? "At the network median" : "Earns the network median";
+    return (after ? "" : "Earns ") + v + " network median";
+  }
+  function familyLine(u, fam) {
+    if (u.vs_family == null || !fam || fam.n < 2) return "";
+    if (u.vs_family >= 0.995) return "Your top " + shortChip(fam.chip) + " earner";
+    return "Earns " + Math.round((1 - u.vs_family) * 100) + "% less than " + (fam.best || "your best " + shortChip(fam.chip));
+  }
+  function meter(frac, kind) {
+    const m = el("span", "umeter"), track = el("span", "mtrack"), fill = el("span", "mfill m-" + kind);
+    fill.style.width = (100 * Math.max(0, Math.min(1, frac || 0))).toFixed(1) + "%";
+    track.setAttribute("aria-hidden", "true"); track.appendChild(fill);
+    m.append(track, el("span", "mnum", pct(frac)));
+    return m;
+  }
+  function cell(cls, name, kids) {
+    const c = el("span", "c " + cls);
+    c.appendChild(el("span", "lab", name));
+    for (const k of kids) if (k) c.appendChild(k);
+    return c;
+  }
+  function sub(text) { return text ? el("span", "usub", text) : null; }
+  function trace(st) {
     const rows = ((st && st.trace) || []).filter(r => r[0] != null);
-    const box = el("span", "utrace");
-    if (!rows.length || !document.createElementNS) { box.appendChild(el("span", "meta", "No power readings yet")); return box; }
+    const wrap = el("div", "utrace");
+    if (!rows.length || !document.createElementNS) return null;
     const W = 120, H = 36, n = rows.length, step = W / Math.max(59, n - 1), peak = Math.max(40, ...rows.map(r => r[0]));
     const svg = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", focusable: "false",
       "aria-label": "Power over the last hour, peak " + Math.round(peak) + " watts" });
@@ -227,60 +244,207 @@ def now_js():
     });
     svg.appendChild(sv("polyline", { class: "tr-w", fill: "none", "vector-effect": "non-scaling-stroke",
       points: rows.map((r, i) => (x0 + i * step).toFixed(2) + "," + (H - 3 - (H - 8) * r[0] / peak).toFixed(2)).join(" ") }));
-    box.appendChild(svg);
-    return box;
+    wrap.append(svg, el("p", "meta", "Power over the last hour, peak " + Math.round(peak) + " W. Shaded minutes were serving; the strip along the bottom marks Sandbox jobs."));
+    return wrap;
   }
   function line(dl, term, value, bad) {
     const d = el("div", bad ? "bad" : ""); d.append(el("dt", "", term), el("dd", "", value)); dl.appendChild(d);
   }
   function details(m) {
-    const st = m.status, box = el("div", "udetail"), dbk = (st && st.darkbloom) || {}, mem = (st && st.memory) || {};
-    if (!st) { box.appendChild(el("p", "meta", "Run the installer from Setup on this Mac again, then it will report here.")); return box; }
-    if (mem.total_gb) {
-      const used = mem.gpu_active_gb || 0, pct = Math.max(0, Math.min(100, 100 * used / mem.total_gb));
-      const bar = el("div", "nbar"); bar.setAttribute("role", "img");
-      bar.setAttribute("aria-label", "Memory " + used + " of " + mem.total_gb + " GB in use");
-      const fill = el("div", "nfill"); fill.style.width = pct.toFixed(1) + "%"; bar.appendChild(fill);
-      box.append(bar, el("p", "meta", used + " of " + mem.total_gb + " GB in use" +
-        (mem.free_for_load_gb != null ? ", " + mem.free_for_load_gb + " GB free for loading a model" : "")));
+    const st = m.status, a = m.advice, u = m.use, pane = el("div", "udetail"), one = el("div", "dcol"), two = el("div", "dcol");
+    if (a && a.match && a.why) one.append(el("h3", "dh", "Why this model"), el("p", "dp", a.why));
+    const cands = (a && a.candidates) || [];
+    if (cands.length) {
+      const ul = el("ul", "cands");
+      for (const c of cands) {
+        const tags = [], why = [BASIS[c.basis] || ""], li = el("li");
+        if ((a.recommended || []).includes(c.model)) tags.push("recommended");
+        if ((a.current || []).includes(c.model)) tags.push("current");
+        if (c.fits === false) why.push("does not fit in memory");
+        if (c.on_disk === false) why.push("not on disk");
+        li.append(el("span", "cn", modelName(a, c.model) + (tags.length ? " (" + tags.join(", ") + ")" : "")),
+          el("span", "cv", c.micro_per_day == null ? "n/a" : money(c.micro_per_day) + " a day"), el("span", "cb", why.filter(Boolean).join(", ")));
+        ul.appendChild(li);
+      }
+      one.append(el("h3", "dh", "What each model would pay this Mac"), ul);
     }
-    const dl = el("dl", "nrows"), sa = st.sampler, co = dbk.coordinator || {}, ho = st.host || {};
-    line(dl, "Power", sa && sa.watts != null ? sa.watts + " W" : "not measured");
-    line(dl, "GPU", sa && sa.gpu_pct != null ? sa.gpu_pct + " %" : "not measured");
-    const since = co.since ? new Date(co.since) : null;
-    const sinceText = since && !isNaN(since) ? since.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : co.since;
-    line(dl, "Coordinator", co.connected === true ? "connected" + (sinceText ? " since " + sinceText : "")
-      : co.connected === false ? "not connected" : "unknown", co.connected === false);
-    line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
-    line(dl, "BloomGauge", ho.bloomgauge ? "running" : "not running");
-    line(dl, "macOS", (ho.macos || "unknown") + ", up " + span(ho.uptime_s));
-    line(dl, "Last seen", ago(m.age_s), m.stale);
-    if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
-    box.appendChild(dl);
-    return box;
+    if (u) {
+      const dl = el("dl", "nrows"), p = u.peer;
+      line(dl, "Darkbloom", "Busy " + pct(u.busy_frac) + (u.minutes != null ? " of " + count(u.minutes) + " reported minutes" : ""));
+      line(dl, "Sandbox", "Jobs in " + pct(u.sandbox_frac) + " of those minutes");
+      if (u.earned_micro_per_day != null) line(dl, "Earning rate", money(u.earned_micro_per_day) + " a day");
+      if (u.tokens_per_h != null) line(dl, "Tokens", count(u.tokens_per_h) + " an hour");
+      if (p && p.median_micro_per_day != null) line(dl, "Network median", money(p.median_micro_per_day) + " a day for " + shortChip(p.chip) +
+        " on " + modelName(a, p.model) + (p.machines != null ? ", " + plural(p.machines, "Mac", "Macs") : ""));
+      one.append(el("h3", "dh", "Last " + (u.window_h || 24) + " hours"), dl);
+    }
+    const ctl = st && st.control;
+    if (a || ctl) {
+      const dl = el("dl", "nrows"), last = ctl && ctl.last;
+      if (a) line(dl, "In the ledger", a.control === "auto" ? "on" : a.control === "off" ? "off" : "not available for this Mac");
+      line(dl, "On this Mac", ctl ? (ctl.enabled ? "allowed" : "not allowed") : "not set up");
+      if (ctl && ctl.waiting_for) line(dl, "Waiting for", ctl.waiting_for);
+      if (last) line(dl, "Last switch", [last.outcome, modelNames(a, last.models), stamp(last.at), last.seconds != null ? "took " + left(last.seconds) : ""].filter(Boolean).join(", "));
+      if (ctl && (ctl.on_disk || []).length) line(dl, "On disk", modelNames(a, ctl.on_disk));
+      one.append(el("h3", "dh", "Automatic switching"), dl);
+      if (a && a.control === "unavailable" && (a.match || !(a.eta && a.eta.text)))
+        one.appendChild(el("p", "meta", "To allow it, run the installer on this Mac again with --auto-switch."));
+    }
+    if (!st) { two.appendChild(el("p", "meta", "Nothing else to show until this Mac reports.")); }
+    else {
+      const dbk = st.darkbloom || {}, mem = st.memory || {}, sa = st.sampler, co = dbk.coordinator || {}, ho = st.host || {}, tr = trace(st);
+      two.appendChild(el("h3", "dh", "This Mac"));
+      if (tr) two.appendChild(tr);
+      if (mem.total_gb) {
+        const used = mem.gpu_active_gb || 0, w = Math.max(0, Math.min(100, 100 * used / mem.total_gb));
+        const bar = el("div", "nbar"); bar.setAttribute("role", "img");
+        bar.setAttribute("aria-label", "Memory " + used + " of " + mem.total_gb + " GB in use");
+        const fill = el("div", "nfill"); fill.style.width = w.toFixed(1) + "%"; bar.appendChild(fill);
+        two.append(bar, el("p", "meta", used + " of " + mem.total_gb + " GB in use" +
+          (mem.free_for_load_gb != null ? ", " + mem.free_for_load_gb + " GB free for loading a model" : "")));
+      }
+      const dl = el("dl", "nrows");
+      line(dl, "Power", sa && sa.watts != null ? sa.watts + " W" : "not measured");
+      line(dl, "GPU", sa && sa.gpu_pct != null ? sa.gpu_pct + " %" : "not measured");
+      line(dl, "Coordinator", co.connected === true ? "connected" + (co.since ? " since " + stamp(co.since) : "")
+        : co.connected === false ? "not connected" : "unknown", co.connected === false);
+      line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
+      line(dl, "BloomGauge", ho.bloomgauge ? "running" : "not running");
+      line(dl, "macOS", (ho.macos || "unknown") + ", up " + span(ho.uptime_s));
+      line(dl, "Last seen", ago(m.age_s), m.stale);
+      if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
+      line(dl, "Machine id", m.machine_id);
+      two.appendChild(dl);
+    }
+    if (one.children.length) pane.appendChild(one);
+    pane.appendChild(two);
+    return pane;
   }
-  function unit(m) {
-    const inf = info(m), li = el("li", inf.kind === "missing" ? "unit off" : "unit"), id = "unit-" + m.machine_id, isOpen = open.has(m.machine_id);
-    const btn = el("button", "uhead"); btn.type = "button"; btn.dataset.id = m.machine_id;
-    btn.setAttribute("aria-expanded", isOpen ? "true" : "false"); btn.setAttribute("aria-controls", id);
-    const who = el("span", "uwho"), name = el("span", "uname"), sub = [];
-    name.append(el("span", "light l-" + inf.kind), el("span", "uname-t", m.name));
-    const mem = m.status && m.status.memory;
-    if (m.chip) sub.push(m.chip);
-    if (mem && mem.total_gb) sub.push(Math.round(mem.total_gb) + " GB memory");
-    who.append(name, el("span", "usub", sub.join(", ")));
-    const earn = el("span", "uearn"), t = m.today;
-    earn.append(el("span", "uearn-n", t ? money(t.earned_micro) : "n/a"),
-      el("span", "uafter", t ? (t.net_micro == null ? "no power price set" : "after power " + money(t.net_micro)) : ""));
-    btn.append(who, el("span", "udo", inf.text), trace(m.status, m.stale), earn);
-    const d = details(m); d.id = id; d.hidden = !isOpen;
+  async function refused(res) {
+    let b = null;
+    try { b = await res.json(); } catch (e) { b = null; }
+    if (b && b.error) return String(b.error).replace(/[.\s]+$/, "");
+    return res.status === 403 ? "changes are only accepted from your local network" : "the ledger refused it (" + res.status + ")";
+  }
+  async function setMode(m, b, word) {
+    if (saving.has(m.machine_id)) return;
+    const was = b.getAttribute("aria-checked") === "true", want = was ? "off" : "auto";
+    const show = on => { b.setAttribute("aria-checked", on ? "true" : "false"); word.textContent = on ? "On" : "Off"; };
+    saving.add(m.machine_id); b.setAttribute("aria-busy", "true"); show(!was); msg.textContent = "";
+    let res = null, failed = "";
+    try {
+      res = await fetch("/v1/fleet/control", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ machine_id: m.machine_id, mode: want }) });
+      if (!res.ok) failed = "Automatic switching for " + label(m) + " was not changed: " + await refused(res) + ".";
+    } catch (e) { failed = "Can't reach the ledger. Automatic switching for " + label(m) + " was not changed."; }
+    saving.delete(m.machine_id); b.removeAttribute("aria-busy");
+    if (failed) { show(was); msg.className = "nmsg bad"; msg.textContent = failed; return; }
+    msg.className = "nmsg"; msg.textContent = "Automatic switching is " + (want === "auto" ? "on" : "off") + " for " + label(m) + ".";
+    await tick();
+  }
+  function switchButton(m, on) {
+    const b = el("button", "usw"), track = el("span", "usw-track"), word = el("span", "usw-t", on ? "On" : "Off");
+    b.type = "button"; b.id = "sw-" + m.machine_id; b.dataset.key = "sw:" + m.machine_id;
+    b.setAttribute("role", "switch"); b.setAttribute("aria-checked", on ? "true" : "false");
+    b.setAttribute("aria-label", "Automatic switching, " + label(m));
+    track.appendChild(el("span", "usw-thumb")); b.append(track, word);
+    b.addEventListener("click", () => setMode(m, b, word));
+    return b;
+  }
+  function unit(m, fam) {
+    const a = m.advice || null, u = m.use || null, st = m.status, t = m.today, act = activity(m), mis = !!(a && a.match === false);
+    const li = el("li", "unit" + (act.kind === "missing" ? " off" : "") + (mis ? " mis" : "")), did = "unit-" + m.machine_id, isOpen = open.has(m.machine_id);
+    li.id = "mac-" + m.machine_id;
+    const btn = el("button", "uhead"); btn.type = "button"; btn.id = "row-" + m.machine_id; btn.dataset.key = "row:" + m.machine_id;
+    btn.setAttribute("aria-expanded", isOpen ? "true" : "false"); btn.setAttribute("aria-controls", did);
+    const who = el("span", "c c-who"), called = label(m), kit = hardware(m), hw = sub(kit.toLowerCase() === called.toLowerCase() ? "" : kit);
+    const doing = el("span", "usub uact" + (act.kind === "missing" ? " bad" : ""));
+    who.appendChild(el("span", "uname", called)); if (hw) who.appendChild(hw);
+    doing.append(el("span", "light l-" + act.kind), el("span", "uact-t", act.text));
+    const cur = a ? modelNames(a, a.current) : ((st && st.darkbloom && st.darkbloom.models) || []).map(x => x.model).join(", ");
+    const rec = a ? modelNames(a, a.recommended) : "";
+    const recName = el("span", "umodel" + (rec && mis ? "" : " quiet"), rec || "None yet");
+    const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
+    const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
+    btn.append(who,
+      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing]),
+      cell("c-rec", HEADS[2], [recName, sub(recSub)]),
+      cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
+      cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
+        sub(jobs == null ? "No figures yet" : jobs ? plural(jobs, "job", "jobs") + " now" : "No jobs now"), sub(t ? money(t.sandbox_micro) + " today" : "")]),
+      cell("c-earn", HEADS[5], [el("span", "uearn-n" + (t ? "" : " quiet"), t ? money(t.earned_micro) : "n/a"),
+        sub(t ? (t.net_micro == null ? "No power price set" : money(t.net_micro) + " after power") : "")]));
+    const ctl = el("div", "uctl");
+    ctl.appendChild(el("span", "lab", SWITCHING));
+    if (a && (a.control === "auto" || a.control === "off")) ctl.appendChild(switchButton(m, a.control === "auto"));
+    else ctl.appendChild(el("span", "usub unoctl", a ? "Not set up" : "Not available yet"));
+    // The band under a row: when the mismatch corrects itself, then why the other model is recommended.
+    const bandOf = (tone, when, why) => {
+      const b = el("div", "uband b-" + tone), inner = el("div", "uband-in");
+      inner.appendChild(el("p", "ueta", when));
+      if (why) inner.appendChild(el("p", "uwhy", why));
+      b.appendChild(inner);
+      return b;
+    };
+    let band = null;
+    if (!st) band = bandOf("manual", "This Mac has not reported yet", "Run the installer from Setup on this Mac and it will appear here with its figures.");
+    else if (mis) band = bandOf(TONE[(a.eta || {}).state] || "manual", etaText(a), a.why);
+    const d = details(m); d.id = did; d.hidden = !isOpen;
     btn.addEventListener("click", () => {
       const now = btn.getAttribute("aria-expanded") !== "true";
-      btn.setAttribute("aria-expanded", now ? "true" : "false"); d.hidden = !now;
+      btn.setAttribute("aria-expanded", now ? "true" : "false"); d.hidden = !now; d.classList.toggle("fresh", now);
       if (now) open.add(m.machine_id); else open.delete(m.machine_id);
     });
-    li.append(btn, d);
-    return [li, inf];
+    li.append(btn, ctl);
+    if (band) li.appendChild(band);
+    li.appendChild(d);
+    return li;
+  }
+  function familyHead(f) {
+    const li = el("li", "fam"), h = el("p", "fam-h");
+    h.append(el("strong", "", f.chip ? shortChip(f.chip) : "Chip not reported yet"), ", " + plural(f.n, "Mac", "Macs"));
+    li.appendChild(h);
+    if (f.note) li.appendChild(el("p", "fam-note", f.note));
+    return li;
+  }
+  function headRow() {
+    const li = el("li", "rhead"), inner = el("span", "rh-in");
+    li.setAttribute("aria-hidden", "true");
+    HEADS.forEach((text, i) => inner.appendChild(el("span", i === 5 ? "rh-earn" : "", text)));
+    li.append(inner, el("span", "rh-ctl", SWITCHING));
+    return li;
+  }
+  function summary(ms) {
+    const n = ms.length, advised = ms.filter(m => m.advice).length, mism = ms.filter(m => m.advice && m.advice.match === false).length;
+    const away = ms.filter(m => !m.status || m.stale).length;
+    if (!n) return "";
+    let s;
+    if (!advised) s = plural(n, "Mac", "Macs") + ", " + ms.filter(m => activity(m).serving).length + " serving.";
+    else if (!mism) s = n === 1 ? "This Mac is on its recommended model." : "All " + n + " Macs are on their recommended model.";
+    else if (n === 1) s = "This Mac is not on its recommended model.";
+    else s = mism + " of " + n + " Macs " + (mism === 1 ? "is not on its" : "are not on their") + " recommended model.";
+    return s + (away && advised ? " " + away + (away === 1 ? " is" : " are") + " not reporting." : "");
+  }
+  function totals(ms) {
+    total.replaceChildren();
+    if (!ms.length) return;
+    const withDay = ms.filter(m => m.today), earned = withDay.reduce((s, m) => s + (m.today.earned_micro || 0), 0);
+    const priced = withDay.length && withDay.every(m => m.today.net_micro != null);
+    // the ledger's day is the UTC day (same as the books), so say when it started here
+    const t0 = new Date(); t0.setUTCHours(0, 0, 0, 0);
+    const name = el("span", "rt-label"), fig = el("span", "rt-fig");
+    name.append(ms.length === 1 ? "Today (UTC)" : "All " + ms.length + " Macs, today (UTC)");
+    if (t0.getTimezoneOffset()) name.append(el("span", "rt-day", "The UTC day started at " + t0.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + " here."));
+    fig.appendChild(el("span", "rt-n", money(earned)));
+    if (priced) fig.appendChild(el("span", "usub", money(withDay.reduce((s, m) => s + m.today.net_micro, 0)) + " after power"));
+    total.append(name, fig);
+  }
+  function network(fleet) {
+    const nw = fleet && fleet.network;
+    if (!nw || nw.ok !== false) { net.hidden = true; net.textContent = ""; return; }
+    net.textContent = "Can't reach Darkbloom's network figures" + (nw.error ? " (" + nw.error + ")" : "") + ". " +
+      (nw.as_of ? "Recommendations use the figures from " + clock(nw.as_of) + "." : "Recommendations will appear once they load.");
+    net.hidden = false;
   }
   async function tick() {
     let d;
@@ -289,17 +453,27 @@ def now_js():
       if (!r.ok) throw new Error("http");
       d = await r.json();
     } catch (e) { note.textContent = "Can't reach the ledger for Mac status."; return; }
-    const ms = d.machines || [], focused = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.id;
-    const made = ms.map(unit);
-    rack.replaceChildren(...made.map(x => x[0]));
-    if (focused) { const b = rack.querySelector('[data-id="' + focused + '"]'); if (b) b.focus(); }
-    const seen = ms.filter(m => m.status).length, serving = made.filter(x => x[1].serving).length;
-    const earned = ms.reduce((a, m) => a + (m.today ? m.today.earned_micro : 0), 0);
-    // the ledger's day is the UTC day (same as the books), so name when it started here
-    const t0 = new Date(); t0.setUTCHours(0, 0, 0, 0);
-    const lead = t0.getTimezoneOffset() ? "Since " + t0.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) + " (the ledger's UTC day)" : "Today";
-    total.textContent = ms.length ? lead + ": " + money(earned) + " earned across " + plural(ms.length, "Mac", "Macs") + ", " + serving + " serving." : "";
-    note.textContent = seen ? "" : "No Mac has checked in yet. Run the installer from Setup on each Mac.";
+    const ms = d.machines || [], fams = (d.fleet && d.fleet.families) || [], byId = new Map(ms.map(m => [m.machine_id, m]));
+    const active = document.activeElement, key = active && active.dataset && active.dataset.key;
+    const grouped = ms.length > 1 && fams.length > 0, placed = new Set(), items = [];
+    for (const f of fams) {
+      const mine = (f.machines || []).map(id => byId.get(id)).filter(x => x && !placed.has(x.machine_id));
+      if (!mine.length) continue;
+      const best = mine.find(m => m.use && m.use.vs_family != null && m.use.vs_family >= 0.995);
+      const fam = { chip: f.chip, n: mine.length, best: best ? label(best) : "", note: f.note };
+      if (grouped) items.push(familyHead(fam));
+      for (const m of mine) { placed.add(m.machine_id); items.push(unit(m, fam)); }
+    }
+    const rest = ms.filter(m => !placed.has(m.machine_id));
+    if (rest.length && grouped && placed.size) items.push(familyHead({ chip: "", n: rest.length, note: null }));
+    for (const m of rest) items.push(unit(m, null));
+    rack.replaceChildren(...(ms.length ? [headRow()] : []), ...items);
+    if (key) for (const b of rack.querySelectorAll("button")) if (b.dataset.key === key) { b.focus(); break; }
+    box.hidden = !ms.length;
+    lead.textContent = summary(ms);
+    totals(ms);
+    network(d.fleet);
+    note.textContent = ms.some(m => m.status) ? "" : "No Mac has checked in yet. Run the installer from Setup on each Mac.";
   }
   tick();
   setInterval(tick, 15000);
@@ -859,7 +1033,7 @@ def script_js():
     await loadAlerts();
   }, 60000);
 })();
-""".strip() + '\n' + live_js() + now_js()
+""".strip() + '\n' + now_js()
 
 
 def style_block():
@@ -868,7 +1042,7 @@ def style_block():
         '<style>\n'
         '  :root { --paper: #e9efec; --card: #f6f9f7; --ink: #12211d; --muted: #4d625b; --rule: #a9bbb4; --bad: #9b2c2c; --warn: #b7791f;\n'
         '          --gpu: #2b5f86; --sandbox: #6d4a8f; --other: #c08a2e; --idle: #cbd8d2; --sealed: #0b6b57; --waiting: #8a5a00; --missing: #a32727;\n'
-        '          --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif; }\n'
+        '          --warn-bg: #f6ecd4; --banner-bg: #f3dede; --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Charter, Georgia, serif; }\n'
         '  * { box-sizing: border-box; }\n'
         '  body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.55 var(--serif); font-variant-numeric: lining-nums; }\n'
         '  main { max-width: 66rem; margin: 0 auto; padding: 2.25rem 1.25rem 4rem; }\n'
@@ -881,7 +1055,7 @@ def style_block():
         '  .top nav a { display: inline-block; padding: .35rem .5rem; }\n'
         + GR.style() +
         '  .meta { color: var(--muted); font-size: .9rem; margin: .5rem 0 0; max-width: 42rem; }\n'
-        '  .banner { margin: 1rem 0 0; padding: .7rem 1rem; border-left: 4px solid var(--bad); background: #f3dede; }\n'
+        '  .banner { margin: 1rem 0 0; padding: .7rem 1rem; border-left: 4px solid var(--bad); background: var(--banner-bg); }\n'
         '  .banner[hidden] { display: none; }\n'
         '  .picker { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; margin-top: 1.25rem; }\n'
         '  .picker select { font: inherit; background: var(--card); color: var(--ink); border: 2px solid var(--ink); border-radius: 0; padding: .3rem .6rem; min-height: 2.75rem; }\n'
@@ -919,8 +1093,8 @@ def style_block():
         '  .toggle::before { content: ""; display: inline-block; width: 0; height: 0; margin-right: .55rem; vertical-align: .08em;\n'
         '                    border-left: .45em solid currentColor; border-top: .3em solid transparent; border-bottom: .3em solid transparent; }\n'
         '  .toggle[aria-expanded="true"]::before { transform: rotate(90deg); }\n'
-        '  tr.day.open th, tr.day.open td { border-bottom-color: transparent; background: #edf3f0; }\n'
-        '  tr.detail > td { background: #edf3f0; padding: .25rem .75rem 1.25rem; white-space: normal; border-bottom: 2px solid var(--ink); }\n'
+        '  tr.day.open th, tr.day.open td { border-bottom-color: transparent; background: color-mix(in srgb, var(--ink) 4%, var(--card)); }\n'
+        '  tr.detail > td { background: color-mix(in srgb, var(--ink) 4%, var(--card)); padding: .25rem .75rem 1.25rem; white-space: normal; border-bottom: 2px solid var(--ink); }\n'
         '  .daydetail { display: grid; gap: 1rem; }\n'
         '  .more { text-decoration: underline; text-underline-offset: .2em; justify-self: start; }\n'
         '  table.inner { background: var(--card); font-size: .92rem; } table.inner caption { padding-left: 0; }\n'
@@ -934,35 +1108,84 @@ def style_block():
         '  .legend { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; list-style: none; margin: .5rem 0 0; padding: 0; font-size: .9rem; }\n'
         '  .key { display: inline-block; width: .9rem; height: .9rem; margin-right: .4rem; vertical-align: -.1em; border: 1px solid var(--ink); }\n'
         '  .alerts ul { margin: 0; padding-left: 1.2rem; color: var(--muted); }\n'
-        '  .live { margin-top: 1.5rem; } .live-grid { margin: 0; background: var(--card); border-left: 6px solid var(--ink); padding: .6rem 1.25rem; max-width: 52rem; }\n'
-        '  .live-grid div { display: grid; grid-template-columns: 7rem 1fr; gap: 1rem; padding: .2rem 0; }\n'
-        '  .live-grid dt { color: var(--muted); } .live-grid dd { margin: 0; } .live-grid .bad dd { color: var(--bad); }\n'
-        '  .now { margin-top: 1.5rem; } .ntotal { margin: 0 0 .6rem; font-size: 1.05rem; } .ntotal:empty { display: none; }\n'
-        '  .rack { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }\n'
-        '  .rack, .rack button { font-family: system-ui, -apple-system, sans-serif; color: var(--ink); } .rack .uhead { font-size: 1rem; line-height: 1.4; cursor: pointer; }\n'
-        '  .unit + .unit { border-top: 1px solid var(--rule); } .unit.off .utrace { opacity: .4; }\n'
-        '  .rack .uhead { display: grid; grid-template-columns: minmax(10rem, 1fr) minmax(0, 1.7fr) minmax(7rem, 11rem) minmax(7.5rem, 9rem); gap: 1rem; align-items: center;\n'
-        '                 width: 100%; min-height: 4.25rem; padding: .75rem 1rem; text-align: left; font-weight: 400; background: none; border: 0; border-radius: 0; }\n'
+        # The rack of Macs: one ruled table inside a card. --cols is shared by the head row, each row and the band under it,
+        # so the band starts under "Current model" and the total sits under "Today".
+        '  .now { margin-top: 1.5rem; } .nlead { margin: 0 0 .75rem; max-width: 46rem; } .nlead:empty, .nmsg:empty, .rtotal:empty { display: none; }\n'
+        '  .nnet { margin: 0 0 .75rem; padding: .55rem .9rem; max-width: 52rem; border-left: 4px solid var(--waiting); background: var(--warn-bg); }\n'
+        '  .nnet[hidden], .rackbox[hidden], .udetail[hidden] { display: none; }\n'
+        '  .nmsg { margin: .6rem 0 0; font-weight: 600; } .nmsg.bad { color: var(--missing); }\n'
+        '  .rackbox { --pad: 1rem; --gap: 1rem; --ctl: 6.5rem; --end: calc(var(--ctl) + var(--gap)); --small: var(--fs-small, .875rem);\n'
+        '             --cols: minmax(0, 1.1fr) minmax(0, 1.1fr) minmax(0, 1.05fr) minmax(0, 1.4fr) minmax(0, .95fr) 8rem;\n'
+        '             background: var(--card); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden;\n'
+        '             font-family: var(--sans, system-ui, -apple-system, "Segoe UI", sans-serif); font-variant-numeric: tabular-nums lining-nums; }\n'
+        '  .rack { list-style: none; margin: 0; padding: 0; }\n'
+        '  .rhead, .unit { display: grid; grid-template-columns: minmax(0, 1fr) var(--ctl); }\n'
+        '  .rh-in, .rack .uhead, .uband { display: grid; grid-template-columns: var(--cols); column-gap: var(--gap); }\n'
+        '  .rhead { align-items: end; color: var(--muted); font-size: var(--small); line-height: 1.3; border-bottom: 1px solid var(--ink); }\n'
+        '  .rh-in { align-items: end; padding: .6rem var(--gap) .5rem var(--pad); } .rh-ctl { padding: .6rem var(--pad) .5rem 0; } .rh-earn, .c-earn { text-align: right; }\n'
+        '  .unit + .unit, .fam { border-top: 1px solid var(--rule); } .rhead + .fam { border-top: 0; }\n'
+        '  .fam { padding: .5rem var(--pad) .55rem; background: color-mix(in srgb, var(--ink) 4%, var(--card)); } .fam p { margin: 0; }\n'
+        '  .fam-h { color: var(--muted); font-size: var(--small); } .fam-h strong { color: var(--ink); font-size: 1rem; font-weight: 650; } .fam-note { font-size: var(--small); max-width: 46rem; text-wrap: pretty; }\n'
+        '  .rack .uhead { width: 100%; min-height: 0; padding: .8rem var(--gap) .8rem var(--pad); align-items: start; text-align: left; font: inherit; font-weight: 400; line-height: 1.4;\n'
+        '                 color: var(--ink); background: none; border: 0; border-radius: 0; cursor: pointer; }\n'
         '  .rack .uhead:hover { background: color-mix(in srgb, var(--ink) 4%, transparent); } .rack .uhead:focus-visible { outline-offset: -3px; }\n'
-        '  .uwho, .udo { display: block; min-width: 0; } .uname { display: flex; align-items: center; gap: .6rem; font-weight: 650; font-size: 1.05rem; }\n'
-        '  .uname-t { overflow-wrap: anywhere; } .usub { display: block; margin-left: 1.3rem; color: var(--muted); font-size: var(--fs-small, .875rem); }\n'
-        '  .light { flex: none; width: .75rem; height: .75rem; border-radius: 50%; background: var(--muted); }\n'
-        '  .light.l-sealed { background: var(--sealed); } .light.l-waiting { background: var(--waiting); } .light.l-missing { background: var(--missing); }\n'
-        '  .udo { overflow-wrap: anywhere; }\n'
-        '  .utrace { display: block; min-width: 0; } .utrace svg { display: block; width: 100%; height: 2.25rem; overflow: visible; }\n'
+        '  .c { display: block; min-width: 0; overflow-wrap: anywhere; }\n'
+        '  .rack .lab { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }\n'
+        '  .uname { display: block; position: relative; padding-left: 1.1rem; font-weight: 650; } .c-who .usub { padding-left: 1.1rem; }\n'
+        '  .uname::before { content: ""; position: absolute; left: 0; top: .42em; border-left: .45em solid currentColor; border-top: .3em solid transparent; border-bottom: .3em solid transparent; }\n'
+        '  .uhead[aria-expanded="true"] .uname::before { transform: rotate(90deg); }\n'
+        '  .usub { display: block; color: var(--muted); font-size: var(--small); line-height: 1.4; text-wrap: pretty; }\n'
+        '  .umodel { display: block; font-weight: 650; } .umodel.quiet { font-weight: 400; color: var(--muted); }\n'
+        '  .uact { display: flex; align-items: baseline; gap: .4rem; } .uact.bad { color: var(--missing); font-weight: 600; }\n'
+        '  .light { flex: none; width: .55rem; height: .55rem; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--muted); }\n'
+        '  .light.l-sealed { background: var(--sealed); box-shadow: none; } .light.l-waiting { background: var(--waiting); box-shadow: none; } .light.l-missing { background: var(--missing); box-shadow: none; }\n'
+        '  .umeter { display: flex; align-items: center; gap: .5rem; min-height: 1.4rem; } .mnum { min-width: 2.4rem; text-align: right; font-weight: 650; }\n'
+        '  .mtrack { flex: 1 1 auto; max-width: 8rem; height: .5rem; border-radius: 2px; background: var(--idle); overflow: hidden; } .mfill { display: block; height: 100%; }\n'
+        '  .m-db { background: var(--gpu); } .m-sbx { background: var(--sandbox); }\n'
+        '  .uearn-n { display: block; font-size: 1.25rem; line-height: 1.12; font-weight: 650; } .uearn-n.quiet { font-size: 1rem; line-height: 1.4; font-weight: 400; color: var(--muted); }\n'
+        '  .uctl { padding: .25rem var(--pad) .5rem 0; } .uctl .unoctl { padding-top: .55rem; }\n'
+        '  .rack .usw { display: inline-flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 6px; cursor: pointer; }\n'
+        '  .usw-track { position: relative; flex: none; width: 2.5rem; height: 1.5rem; border-radius: 1rem; border: 1.5px solid var(--muted); background: var(--card); }\n'
+        '  .usw-thumb { position: absolute; top: 3px; left: 3px; width: calc(1.5rem - 9px); height: calc(1.5rem - 9px); border-radius: 50%; background: var(--muted); }\n'
+        '  .usw[aria-checked="true"] .usw-track { background: var(--sealed); border-color: var(--sealed); } .usw[aria-checked="true"] .usw-thumb { background: var(--card); transform: translateX(1rem); }\n'
+        '  .usw[aria-busy="true"] { opacity: .6; cursor: progress; } .usw-t { min-width: 1.6rem; }\n'
+        '  .uband { grid-column: 1; padding: 0 var(--gap) .85rem var(--pad); } .uband p { margin: 0; max-width: 46rem; text-wrap: pretty; }\n'
+        '  .uband-in { grid-column: 2 / -1; padding: .5rem .85rem .55rem; border-left: 4px solid var(--muted); border-radius: 0 6px 6px 0; background: color-mix(in srgb, var(--ink) 4%, transparent); }\n'
+        '  .ueta { font-weight: 650; } .uwhy { font-size: var(--small); }\n'
+        '  .b-pending .uband-in { border-left-color: var(--waiting); background: var(--warn-bg); } .b-pending .ueta { color: var(--waiting); }\n'
+        '  .b-stuck .uband-in { border-left-color: var(--missing); background: var(--banner-bg); } .b-stuck .ueta { color: var(--missing); }\n'
+        '  .udetail { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 0 2.5rem; padding: .2rem var(--pad) 1.1rem calc(var(--pad) + 1.1rem);\n'
+        '             border-top: 1px solid var(--rule); background: color-mix(in srgb, var(--ink) 3%, var(--card)); }\n'
+        '  .udetail p { margin: .3rem 0; } .rack .dh { margin: .85rem 0 .3rem; font-size: 1rem; line-height: 1.35; font-weight: 650; }\n'
+        '  .cands { list-style: none; margin: 0; padding: 0; } .cands li { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1rem; padding: .3rem 0; border-top: 1px solid var(--rule); }\n'
+        '  .cv { text-align: right; font-weight: 600; } .cb { grid-column: 1 / -1; color: var(--muted); font-size: var(--small); }\n'
+        '  .utrace svg { display: block; width: 100%; height: 2.75rem; overflow: visible; }\n'
         '  .tr-w { stroke: var(--gpu); stroke-width: 1.5; stroke-linejoin: round; } .tr-inf { fill: var(--sealed); opacity: .22; } .tr-sbx { fill: var(--sandbox); opacity: .8; }\n'
-        '  .nkey { margin: 0 0 .6rem; } .k { display: inline-block; width: .9rem; height: .7rem; vertical-align: middle; margin-left: .25rem; }\n'
-        '  .k-w { height: 0; border-top: 2px solid var(--gpu); } .k-inf { background: var(--sealed); opacity: .3; } .k-sbx { height: .3rem; background: var(--sandbox); }\n'
-        '  .uearn { display: block; text-align: right; } .uearn-n { display: block; font: 650 1.5rem/1.15 ui-rounded, system-ui, sans-serif; font-variant-numeric: tabular-nums; }\n'
-        '  .uafter { display: block; color: var(--muted); font-size: var(--fs-small, .875rem); font-variant-numeric: tabular-nums; }\n'
-        '  .udetail { padding: .25rem 1rem 1rem 2.6rem; max-width: 40rem; } .udetail p { margin: .35rem 0; }\n'
-        '  .nbar { height: .6rem; border: 1px solid var(--muted); border-radius: 3px; background: var(--idle); overflow: hidden; } .nfill { height: 100%; background: var(--gpu); }\n'
-        '  .nrows { margin: .5rem 0 0; } .nrows div { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: .75rem; padding: .15rem 0; }\n'
+        '  .nbar { height: .5rem; border-radius: 2px; background: var(--idle); overflow: hidden; } .nfill { height: 100%; background: var(--gpu); }\n'
+        '  .nrows { margin: 0; } .nrows div { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr); gap: .75rem; padding: .15rem 0; }\n'
         '  .nrows dt { color: var(--muted); } .nrows dd { margin: 0; overflow-wrap: anywhere; } .nrows .bad dd { color: var(--missing); }\n'
-        '  @media (max-width: 44rem) { .rack .uhead { grid-template-columns: minmax(0, 1fr) auto; row-gap: .45rem; padding: .7rem .8rem; }\n'
-        '    .uwho { grid-column: 1; grid-row: 1; } .uearn { grid-column: 2; grid-row: 1; } .udo { grid-column: 1 / -1; grid-row: 2; } .utrace { grid-column: 1 / -1; grid-row: 3; }\n'
-        '    .udetail { padding: .25rem .8rem 1rem; } .nrows div { grid-template-columns: 6rem minmax(0, 1fr); } }\n'
-        '  @media (prefers-reduced-motion: no-preference) { .udetail:not([hidden]) { animation: ureveal .18s ease-out; } @keyframes ureveal { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } } }\n'
+        '  .rtotal { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; margin: 0; max-width: none; padding: .7rem var(--end) .85rem var(--pad); border-top: 1px solid var(--ink); }\n'
+        '  .rt-day { display: block; color: var(--muted); font-size: var(--small); } .rt-fig { flex: none; text-align: right; }\n'
+        '  .rt-n { display: inline-block; font-size: 1.25rem; line-height: 1.12; font-weight: 650; border-bottom: 3px double var(--ink); } .rt-fig .usub { margin-top: .2rem; }\n'
+        # Between phone and full width: two tiers per Mac, each figure under its own label, the switch on its own line.
+        '  @media (max-width: 72rem) { .rackbox { --end: var(--pad); } .rhead { display: none; } .unit { grid-template-columns: minmax(0, 1fr); }\n'
+        '    .rack .uhead { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.3fr) 8rem; grid-template-areas: "who now rec earn" "who use sbx earn";\n'
+        '                   row-gap: .7rem; padding-right: var(--pad); }\n'
+        '    .c-who { grid-area: who; } .c-now { grid-area: now; } .c-rec { grid-area: rec; } .c-use { grid-area: use; } .c-sbx { grid-area: sbx; } .c-earn { grid-area: earn; }\n'
+        '    .rack .lab { position: static; display: block; width: auto; height: auto; margin: 0; overflow: visible; clip: auto; white-space: normal; color: var(--muted); font-size: var(--small); }\n'
+        '    .uband { display: block; order: 2; padding: 0 var(--pad) .6rem calc(var(--pad) + 1.1rem); }\n'
+        '    .uctl { order: 3; display: flex; align-items: center; gap: .75rem; min-height: 2.75rem; padding: 0 var(--pad) .4rem calc(var(--pad) + 1.1rem); } .uctl .unoctl { padding: 0; }\n'
+        '    .udetail { order: 4; } }\n'
+        # Phone: the Mac and its money on top, then one labelled line per figure.
+        '  @media (max-width: 44rem) { .rackbox { --pad: .8rem; }\n'
+        '    .rack .uhead { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "who earn" "now now" "rec rec" "use use" "sbx sbx"; row-gap: .6rem; }\n'
+        '    .c-now, .c-rec, .c-use, .c-sbx { display: grid; grid-template-columns: 7rem minmax(0, 1fr); column-gap: .75rem; align-items: start; padding-left: 1.1rem; }\n'
+        '    .c-now > .lab, .c-rec > .lab, .c-use > .lab, .c-sbx > .lab { grid-column: 1; grid-row: 1 / span 4; line-height: 1.3; padding-top: .2rem; }\n'
+        '    .c-now > :not(.lab), .c-rec > :not(.lab), .c-use > :not(.lab), .c-sbx > :not(.lab) { grid-column: 2; }\n'
+        '    .mtrack { max-width: none; } .uctl { justify-content: space-between; }\n'
+        '    .udetail { grid-template-columns: minmax(0, 1fr); padding-left: var(--pad); } .nrows div { grid-template-columns: 6.5rem minmax(0, 1fr); } }\n'
+        '  @media (prefers-reduced-motion: no-preference) { .udetail.fresh { animation: ureveal .18s ease-out; } .usw-thumb, .uname::before { transition: transform .15s ease-out; }\n'
+        '    @keyframes ureveal { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } } }\n'
         '  .notset { color: var(--bad); }\n'
         '  .entry-form { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem 1rem; padding: 1rem 1.25rem; background: var(--card); border-left: 6px solid var(--ink); max-width: 34rem; margin-bottom: .75rem; }\n'
         '  .entry-form label { font-size: .85rem; color: var(--muted); grid-column: 1; }\n'
