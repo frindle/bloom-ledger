@@ -12,6 +12,7 @@ import bloom_accounting_depr as DP
 import bloom_accounting_entries as AE
 import bloom_accounting_fixed as FX
 import bloom_accounting_index as AX
+import bloom_accounting_machines as MC
 import bloom_accounting_report as RP
 import bloom_accounting_taxpage as TP
 import bloom_accounting_writeoff as WO
@@ -123,8 +124,32 @@ def month_shares(year, day_rows, settings=None):
         out[key] = {"income_micro": sum(r["earned_micro"] for r in rows), "power_micro": None if None in costs else sum(costs),
                     "job_power_micro": job,
                     "minutes": minutes, "paid_minutes": paid, "business_minutes": round(biz, 3),
+                    "other_minutes": sum(r.get("other_minutes", 0) for r in rows),
                     "bp": bp}
     return out
+
+
+def machine_bp(machine, fleet_bp, own):
+    """Business share (basis points) of one machine record for one month.
+
+    `own` is that machine's own month_shares entry (None when it was not computed). dedicated (and the older personal_windows)
+    machines are 100% business less the minutes their own work dominated, and 100% with no metered minutes; leased_100 is 100%;
+    auto_paid_hours uses the machine's own measured share, or fleet_bp when it has no metered minutes that month."""
+    mode = machine.get("business_mode")
+    minutes = (own or {}).get("minutes") or 0
+    if mode in MC.DEDICATED_MODES:
+        if not minutes:
+            return 10000
+        return (minutes - min(own.get("other_minutes", 0), minutes)) * 10000 // minutes
+    if mode == "leased_100":
+        return 10000
+    return own["bp"] if minutes and own.get("bp") is not None else fleet_bp
+
+
+def machine_month_shares(db, year, start, end, settings, cost=None):
+    """{machine_id: month_shares} for every machine record in settings["machines"], each from that machine's own minutes."""
+    return {m["id"]: month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, m["id"], settings, cost), settings)
+            for m in settings.get("machines") or [] if m.get("id")}
 
 
 def month_rows(year, shares, fixed, extras=None):
@@ -170,13 +195,15 @@ def tax_totals(rows):
     return out
 
 
-def fixed_by_month(settings, entries, year, shares, through=None):
+def fixed_by_month(settings, entries, year, shares, through=None, machine_shares=None):
     """Per-month fixed costs at business share, {"YYYY-MM": {"depreciation_business_cents", "lease_business_cents"}} for each key of `shares`.
 
     The share for a month is its shares[key]["bp"] (0 when None). When settings["machines"] is a non-empty list the machine records are
     summed with FX.machine_fixed_cents (None if any machine gives None); otherwise the legacy settings are used (FX.owned_depreciation_cents
     and FX.lease_cents, then DP.business_cents; None when those inputs are not set). `entries` are the live ledger entries.
-    When `through` is not None and a month's computed end satisfies start <= through < end, the end is truncated to through."""
+    When `through` is not None and a month's computed end satisfies start <= through < end, the end is truncated to through.
+    machine_shares ({machine_id: month_shares}) gives each machine record its own share through machine_bp (its business
+    mode); without it every owned machine uses the month's fleet share and every lease 100%, as before."""
     out = {}
     for key in sorted(shares):
         y, m = int(key[:4]), int(key[5:])
@@ -187,7 +214,13 @@ def fixed_by_month(settings, entries, year, shares, through=None):
         bp = shares[key]["bp"] or 0
         machines = settings.get("machines")
         if machines:
-            parts = [FX.machine_fixed_cents(mc, entries, settings.get("entry_machine_links"), start, end, bp) for mc in machines]
+            parts = []
+            for mc in machines:
+                mbp, lbp = bp, None
+                if machine_shares is not None:
+                    mbp = machine_bp(mc, bp, (machine_shares.get(mc.get("id")) or {}).get(key))
+                    lbp = mbp if mc.get("business_mode") in MC.DEDICATED_MODES else None
+                parts.append(FX.machine_fixed_cents(mc, entries, settings.get("entry_machine_links"), start, end, mbp, lbp))
             dep, lease = ([p[k] for p in parts] for k in ("depreciation_business_cents", "lease_business_cents"))
             dep, lease = (None if None in v else sum(v) for v in (dep, lease))
         else:
@@ -215,15 +248,16 @@ def apply_view(report, view):
 def build_tax(db, year, view="business"):
     """Tax-year report dict for calendar `year` from the ledger database, shaped for `view` ("business" or "hobby"; ValueError otherwise).
 
-    Business share is paid minutes only. Voided entries are excluded. Pre-tracking pay is computed by pre_tracking_micro
+    Business share is paid minutes only, except that each machine record's depreciation and lease use machine_bp. Voided entries are excluded. Pre-tracking pay is computed by pre_tracking_micro
     for the month holding m4_in_service_date, receipts are other income, entries follow entry_amounts_micro,
     fixed costs stop at today.
     Keys: year, view, months (month_rows), totals (tax_totals), disclaimer."""
     settings = CF.effective_settings(db, "%d-12-31" % year)["values"]
     start, end = "%d-01-01" % year, "%d-12-31" % year
-    shares = month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, None, settings), settings)
+    cost = RP.minute_costs(settings)
+    shares = month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, None, settings, cost), settings)
     entries = AE.current_entries(db)
-    fixed = fixed_by_month(settings, entries, year, shares, CF.utc_today())
+    fixed = fixed_by_month(settings, entries, year, shares, CF.utc_today(), machine_month_shares(db, year, start, end, settings, cost))
     extras = {}
     for key, s in shares.items():
         a, b = key + "-01", key + "-31"

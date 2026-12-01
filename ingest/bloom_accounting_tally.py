@@ -139,22 +139,25 @@ def build_month(db, month, now, today=None):
     agg = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, None, settings, cost), settings)[month]
     pre = TX.pre_tracking_micro(db, start, month + "-31", settings.get("m4_in_service_date"))
     agg["income_micro"] += pre
-    fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today)[month]
+    records = {m["id"]: m for m in settings.get("machines") or []}
+    own = {mid: TX.month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
+           for mid in sorted(set(ids) | set(records))}
+    mshares = {mid: {month: s} for mid, s in own.items()}
+    fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares)[month]
     rows_e = [_entry_row(e, agg["bp"]) for e in entries]
 
     sandbox_w = {r[0] or SHARED: r[1] for r in db.execute("SELECT source_machine, COALESCE(SUM(micro_usd), 0) FROM earnings"
                                                              " WHERE kind = 'sandbox' AND ts >= ? AND ts < ? GROUP BY source_machine", (lo, hi))}
     fee_w = {mid: sandbox_w.get(mid, 0) // SANDBOX_FEE_DIVISOR for mid in ids + [SHARED]}
     earn_w, power_w, dep_w, lease_w = {}, {}, {}, {}
-    records = {m["id"]: m for m in settings.get("machines") or []}
     for mid in ids + [SHARED]:
         if mid == SHARED:
             earn_w[mid], power_w[mid] = pre, 0
         else:
-            s = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
+            s = own[mid]
             earn_w[mid], power_w[mid] = s["income_micro"], s["job_power_micro"]
         if records:
-            one = TX.fixed_by_month({**settings, "machines": [records[mid]]}, everything, y, {month: agg}, today)[month] if mid in records else {}
+            one = TX.fixed_by_month({**settings, "machines": [records[mid]]}, everything, y, {month: agg}, today, mshares)[month] if mid in records else {}
             dep_w[mid], lease_w[mid] = one.get("depreciation_business_cents", 0), one.get("lease_business_cents", 0)
         else:  # legacy single-machine settings: fixed costs are not split by machine, so they sit on the shared row
             dep_w[mid] = fixed["depreciation_business_cents"] if mid == SHARED else 0

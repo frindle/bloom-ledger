@@ -94,6 +94,7 @@ h3 { font-size: 1.05rem; margin: 1.25rem 0 .4rem; }
 section.machine { background: var(--card); border: 1px solid var(--rule); border-left: 4px solid var(--sealed); padding: 1rem 1.25rem;
   margin: 1.25rem 0; border-radius: 3px; }
 section.machine.nobasis { border-left-color: var(--waiting); }
+section.machine.lease { border-left-color: var(--muted); }
 .basis { color: var(--muted); margin: 0 0 .75rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: .6rem 1rem; }
 label { display: flex; flex-direction: column; font-size: .9rem; color: var(--muted); }
@@ -118,14 +119,14 @@ button { font: inherit; background: var(--sealed); color: #fff; border: 0; paddi
 </style></head><body><main>
 <p class="nav"><a href="/settings">Settings</a><a href="/settings/accounting">Accounting settings</a><a href="/tax">Tax</a></p>
 <h1>Depreciation</h1>
-<p class="lede">How each owned machine is written off, year by year. Record the elections you or your CPA chose; nothing here
-picks one for you. Bookkeeping estimates, not tax advice.</p>
+<p class="lede">How each machine is written off, year by year, and how much of it is business use. Record the elections you
+or your CPA chose; nothing here picks one for you. Bookkeeping estimates, not tax advice.</p>
 <div id="seeded" hidden><p class="warn">No machine records are saved yet. These were filled in from your machine settings;
 check them and save to start keeping depreciation records.</p></div>
 <div id="mq"></div>
 <form id="dep-form"><div id="machines"></div>
 <div class="bar"><label>Applies from <input id="effective-from" required pattern="\d{4}-\d{2}-\d{2}"></label>
-<button type="submit">Save depreciation records</button><span id="status" role="status"></span></div></form>
+<button type="submit">Save machine records</button><span id="status" role="status"></span></div></form>
 <p class="hint">Each save adds a new dated record of all machines; earlier records are kept. The tax packet for a year uses the
 record in force on December 31 of that year.</p>
 </main>
@@ -134,6 +135,12 @@ var METHODS = [["macrs5","MACRS 200% declining balance"],["macrs_150db","MACRS 1
   ["straight_line","Straight line (any life, salvage)"],["section179","Section 179, full cost"],["de_minimis","De minimis safe harbor ($2,500)"],
   ["manual","Manual schedule"]];
 var CLASSES = ["3-year","5-year","7-year"], DATA = null;
+var DEDICATED = ["dedicated","Dedicated: 100%, less the time my own work ran"];
+var OWNED_USE = [["auto_paid_hours","Mixed use: only its paid Darkbloom and Sandbox time"], DEDICATED];
+var LEASED_USE = [["leased_100","Leased: 100%"], DEDICATED];
+var USE_HINT = "Business use by year, when entered, overrides this for that year.";
+function useMode(m, opts) { var v = m.business_mode === "personal_windows" ? "dedicated" : m.business_mode;
+  return opts.some(function (o) { return o[0] === v; }) ? v : opts[0][0]; }
 function el(tag, attrs, kids) {
   var e = document.createElement(tag);
   Object.keys(attrs || {}).forEach(function (k) { if (k === "text") { e.textContent = attrs[k]; } else { e.setAttribute(k, attrs[k]); } });
@@ -167,6 +174,7 @@ function machineCard(m, a) {
   var form = el("div", {"class": "grid"});
   var bonusHint = a && a.bonus_in_force_bp != null ? "Rate in force for this date: " + a.bonus_in_force_bp / 100 + "%. 0 elects out." : "0 elects out.";
   var bonus = m.bonus_bp;
+  form.appendChild(field("Business use", select("business_mode", OWNED_USE, useMode(m, OWNED_USE)), USE_HINT));
   form.appendChild(field("Method", select("depreciation_method", METHODS, m.depreciation_method || "macrs5")));
   form.appendChild(field("Recovery class", select("class", CLASSES, m["class"], "5-year (default)")));
   form.appendChild(field("Convention", select("convention", [["half_year","Half-year"],["mid_quarter","Mid-quarter"]], m.convention, "Half-year (default)")));
@@ -179,7 +187,7 @@ function machineCard(m, a) {
   form.appendChild(field("Sold or retired on", input("disposed_on", m.disposed_on, {pattern: "\\d{4}-\\d{2}-\\d{2}", placeholder: "YYYY-MM-DD"})));
   form.appendChild(field("Sale price ($)", input("disposal_price_cents", dollarsIn(m.disposal_price_cents), {inputmode: "decimal"})));
   var more = el("div", {"class": "grid"});
-  more.appendChild(field("Business use by year (%)", el("textarea", {name: "business_use_bp", placeholder: "2026: 90\n2027: 85"}), "Blank years use the measured share."));
+  more.appendChild(field("Business use by year (%)", el("textarea", {name: "business_use_bp", placeholder: "2026: 90\n2027: 85"}), "Blank years follow Business use above."));
   more.appendChild(field("Manual schedule ($ by year)", el("textarea", {name: "manual_schedule_cents", placeholder: "2026: 1200.00\n2027: 800.00"}), "Used as is when the method is Manual schedule."));
   more.querySelector("[name=business_use_bp]").value = yearMap(m.business_use_bp, function (v) { return v / 100; });
   more.querySelector("[name=manual_schedule_cents]").value = yearMap(m.manual_schedule_cents, function (v) { return (v / 100).toFixed(2); });
@@ -203,6 +211,18 @@ function machineCard(m, a) {
   }
   if (a && a.flags.length) { card.appendChild(el("ul", {"class": "flags"}, a.flags.map(function (f) { return el("li", {text: f}); }))); }
   return card;
+}
+function leaseCard(m) {
+  var form = el("div", {"class": "grid"});
+  form.appendChild(field("Business use", select("business_mode", LEASED_USE, useMode(m, LEASED_USE)), USE_HINT));
+  var by = el("textarea", {name: "business_use_bp", placeholder: "2026: 95"});
+  by.value = yearMap(m.business_use_bp, function (v) { return v / 100; });
+  form.appendChild(field("Business use by year (%)", by, "Blank years follow Business use."));
+  return el("section", {"class": "machine lease", "data-id": m.id}, [
+    el("h2", {text: m.display_name || m.id}),
+    el("p", {"class": "basis", text: "Leased" + (m.lease_monthly_cents ? " at " + money(m.lease_monthly_cents) + " a month" : "") +
+      (m.lease_start ? " from " + m.lease_start : "") + ". Lease payments are deducted at the business share, not depreciated."}),
+    form]);
 }
 function cents(v, what) {
   v = String(v).trim().replace(/[$,]/g, ""); if (v === "") { return null; }
@@ -230,6 +250,8 @@ function collect() {
     var card = document.querySelector('section.machine[data-id="' + m.id + '"]');
     if (!card) { return m; }
     var name = m.display_name || m.id, o = Object.assign({}, m), q = function (n) { return card.querySelector("[name=" + n + "]"); };
+    o.business_mode = q("business_mode").value;
+    if (m.ownership !== "owned") { setOrDrop(o, "business_use_bp", years(q("business_use_bp").value, bp, name + " business use")); return o; }
     o.depreciation_method = q("depreciation_method").value; o.in_service = q("in_service").value.trim();
     setOrDrop(o, "class", q("class").value); setOrDrop(o, "convention", q("convention").value);
     setOrDrop(o, "purchase_cents", cents(q("purchase_cents").value, name + " purchase price"));
@@ -266,6 +288,7 @@ function render(d) {
   var owned = d.machines.filter(function (m) { return m.ownership === "owned"; });
   if (!owned.length) { box.appendChild(el("p", {text: "No owned machines. Mark a machine as owned with a purchase price in Settings, then come back here."})); }
   owned.forEach(function (m) { box.appendChild(machineCard(m, byId[m.id])); });
+  d.machines.filter(function (m) { return m.ownership === "leased"; }).forEach(function (m) { box.appendChild(leaseCard(m)); });
 }
 function load() { return fetch("/v1/accounting/depreciation").then(function (r) { return r.json(); }).then(render); }
 document.getElementById("dep-form").addEventListener("submit", function (ev) {

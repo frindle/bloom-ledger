@@ -5,7 +5,11 @@ import datetime as dt
 import re
 
 OWNERSHIP = ("owned", "leased")
-BUSINESS_MODES = ("auto_paid_hours", "leased_100", "personal_windows")
+# auto_paid_hours: mixed-use Mac, business share is its own measured paid minutes. dedicated: an offload-only Mac, 100%
+# business less the minutes its own (non-Darkbloom, non-Sandbox) work dominated. leased_100: a lease at 100%.
+# personal_windows is an older name that is read as dedicated.
+BUSINESS_MODES = ("auto_paid_hours", "dedicated", "leased_100", "personal_windows")
+DEDICATED_MODES = ("dedicated", "personal_windows")
 DEP_METHODS = ("macrs5", "macrs_150db", "ads", "straight_line", "section179", "de_minimis", "manual")
 CLASSES = ("3-year", "5-year", "7-year")
 CONVENTIONS = ("half_year", "mid_quarter")
