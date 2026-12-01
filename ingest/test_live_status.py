@@ -11,7 +11,7 @@ import bloom_accounting_live as LV
 import bloom_accounting_page as PG
 import dom_support as D
 
-KEY ="dbk_test_0123456789abcdef"
+KEY = "dbk_test_0123456789abcdef"
 PROVIDERS = {"providers": [{"nickname": "Studio", "online": True, "status": "online", "current_model": "m1",
                             "routing_eligibility": [{"model": "m0", "reason": "not_loaded"}, {"model": "m1", "reason": "eligible"}],
                             "pending_requests": 2, "max_concurrency": 24,
