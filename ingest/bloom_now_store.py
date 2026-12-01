@@ -8,6 +8,7 @@ import sqlite3
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
+import bloom_ssd_health as SSDH
 
 STALE_S = 180
 MAX_BODY = 16384
@@ -131,6 +132,12 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
         client = CU.status_for(db, ids)
     except sqlite3.OperationalError:
         client = {}
+    ssd = {}
+    for mid in ids:
+        try:
+            ssd[mid] = SSDH.overview(db, mid, now)
+        except sqlite3.OperationalError:
+            ssd[mid] = None
     out = []
     for mid in ids:
         at, snap = got.get(mid, (None, None))
@@ -150,5 +157,6 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
                 notes = []
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
-                    "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid)})
+                    "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
+                    "ssd": ssd.get(mid)})
     return {"at": now, "stale_after_s": STALE_S, "machines": out}

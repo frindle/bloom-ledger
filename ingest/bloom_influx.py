@@ -247,6 +247,16 @@ def queue_status(db, machine_id, now, env=None):
     return True
 
 
+def queue_line(db, ln):
+    """Queue one prepared line (caller holds the lock). No-op when the copy is off or the line is empty."""
+    if not ln or config() is None:
+        return False
+    ensure(db)
+    db.execute("INSERT INTO influx_outbox (line) VALUES (?)", (ln,))
+    db.commit()
+    return True
+
+
 # ---- sending ----
 
 class InfluxError(Exception):

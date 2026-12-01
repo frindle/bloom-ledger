@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<array>
+	<dict>
+		<key>IOObjectClass</key>
+		<string>IOBlockStorageDriver</string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key>
+				<string>disk4</string>
+				<key>Ejectable</key>
+				<false/>
+				<key>IOObjectClass</key>
+				<string>IOMedia</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Name</key>
+						<string>disk4s2</string>
+						<key>IOObjectClass</key>
+						<string>IOMedia</string>
+						<key>IORegistryEntryName</key>
+						<string>Container</string>
+						<key>Whole</key>
+						<false/>
+					</dict>
+				</array>
+				<key>IORegistryEntryName</key>
+				<string>Example Disk Image Media</string>
+				<key>Removable</key>
+				<false/>
+				<key>Size</key>
+				<integer>500000000000</integer>
+				<key>Whole</key>
+				<true/>
+			</dict>
+		</array>
+		<key>IORegistryEntryName</key>
+		<string>IOBlockStorageDriver</string>
+		<key>Statistics</key>
+		<dict>
+			<key>Bytes (Read)</key>
+			<integer>91522871296</integer>
+			<key>Bytes (Write)</key>
+			<integer>0</integer>
+			<key>Errors (Read)</key>
+			<integer>0</integer>
+			<key>Errors (Write)</key>
+			<integer>0</integer>
+			<key>Operations (Read)</key>
+			<integer>3376363</integer>
+			<key>Operations (Write)</key>
+			<integer>2296168</integer>
+		</dict>
+	</dict>
+	<dict>
+		<key>IOObjectClass</key>
+		<string>IOBlockStorageDriver</string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key>
+				<string>disk6</string>
+				<key>Ejectable</key>
+				<false/>
+				<key>IOObjectClass</key>
+				<string>IOMedia</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Name</key>
+						<string>disk6s2</string>
+						<key>IOObjectClass</key>
+						<string>IOMedia</string>
+						<key>IORegistryEntryName</key>
+						<string>Container</string>
+						<key>Whole</key>
+						<false/>
+					</dict>
+				</array>
+				<key>IORegistryEntryName</key>
+				<string>Example External SSD Media</string>
+				<key>Removable</key>
+				<false/>
+				<key>Size</key>
+				<integer>500000000000</integer>
+				<key>Whole</key>
+				<true/>
+			</dict>
+		</array>
+		<key>IORegistryEntryName</key>
+		<string>IOBlockStorageDriver</string>
+		<key>Statistics</key>
+		<dict>
+			<key>Bytes (Read)</key>
+			<integer>91522871296</integer>
+			<key>Bytes (Write)</key>
+			<integer>421152866304</integer>
+			<key>Errors (Read)</key>
+			<integer>0</integer>
+			<key>Errors (Write)</key>
+			<integer>0</integer>
+			<key>Operations (Read)</key>
+			<integer>3376363</integer>
+			<key>Operations (Write)</key>
+			<integer>2296168</integer>
+		</dict>
+	</dict>
+	<dict>
+		<key>IOObjectClass</key>
+		<string>IOBlockStorageDriver</string>
+		<key>IORegistryEntryChildren</key>
+		<array>
+			<dict>
+				<key>BSD Name</key>
+				<string>disk0</string>
+				<key>Ejectable</key>
+				<false/>
+				<key>IOObjectClass</key>
+				<string>IOMedia</string>
+				<key>IORegistryEntryChildren</key>
+				<array>
+					<dict>
+						<key>BSD Name</key>
+						<string>disk0s2</string>
+						<key>IOObjectClass</key>
+						<string>IOMedia</string>
+						<key>IORegistryEntryName</key>
+						<string>Container</string>
+						<key>Whole</key>
+						<false/>
+					</dict>
+				</array>
+				<key>IORegistryEntryName</key>
+				<string>Example Internal SSD Media</string>
+				<key>Removable</key>
+				<false/>
+				<key>Size</key>
+				<integer>500000000000</integer>
+				<key>Whole</key>
+				<true/>
+			</dict>
+		</array>
+		<key>IORegistryEntryName</key>
+		<string>IOBlockStorageDriver</string>
+		<key>Statistics</key>
+		<dict>
+			<key>Bytes (Read)</key>
+			<integer>91522871296</integer>
+			<key>Bytes (Write)</key>
+			<integer>31775920128</integer>
+			<key>Errors (Read)</key>
+			<integer>0</integer>
+			<key>Errors (Write)</key>
+			<integer>0</integer>
+			<key>Operations (Read)</key>
+			<integer>3376363</integer>
+			<key>Operations (Write)</key>
+			<integer>2296168</integer>
+		</dict>
+	</dict>
+</array>
+</plist>

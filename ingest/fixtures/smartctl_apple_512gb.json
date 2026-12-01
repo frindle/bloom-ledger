@@ -1,0 +1,42 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "smartctl": {
+  "version": [
+   7,
+   5
+  ],
+  "exit_status": 64,
+  "messages": [
+   {
+    "string": "Read Error Information Log failed: Invalid Field in Command",
+    "severity": "error"
+   }
+  ]
+ },
+ "device": {
+  "name": "disk0",
+  "type": "nvme"
+ },
+ "model_name": "APPLE SSD EXAMPLE",
+ "smart_status": {
+  "passed": true
+ },
+ "nvme_smart_health_information_log": {
+  "critical_warning": 0,
+  "temperature": 31,
+  "available_spare": 100,
+  "available_spare_threshold": 99,
+  "percentage_used": 3,
+  "data_units_read": 183000000,
+  "data_units_written": 122460938,
+  "host_reads": 3376363,
+  "host_writes": 2296168,
+  "media_errors": 0,
+  "num_err_log_entries": 0,
+  "unsafe_shutdowns": 21,
+  "power_on_hours": 10
+ }
+}

@@ -354,6 +354,28 @@ def now_js():
       line(dl, "Last seen", ago(m.age_s), m.stale);
       if (sa && (sa.other_procs || []).length) line(dl, "Other work", sa.other_procs.join(", "));
       if (m.local_work) line(dl, "Local work today", m.local_work.minutes_today ? m.local_work.hours_today.toFixed(1) + " h (" + m.local_work.minutes_today + " minutes)" : "none");
+      if (m.ssd) {
+        const sd = m.ssd, h = sd.health, pj = sd.projection || {}, gb = v => v == null ? "no data" : v.toFixed(v < 10 ? 1 : 0) + " GB/day";
+        const tb = b => (b / 1e12).toFixed(1) + " TB";
+        line(dl, "SSD writes", gb(sd.gb_per_day_30) + " over 30 days, " + gb(sd.gb_per_day_90) + " over 90 days" +
+          (sd.lifetime_bytes != null ? ", " + tb(sd.lifetime_bytes) + " written in its life" : ""));
+        if (h) {
+          line(dl, "SSD health", (h.percentage_used != null ? h.percentage_used + "% worn" : "wear unknown") +
+            (h.available_spare != null ? ", spare " + h.available_spare + "%" + (h.available_spare_threshold != null ? " (threshold " + h.available_spare_threshold + "%)" : "") : "") +
+            (h.media_errors != null ? ", " + plural(h.media_errors, "media error", "media errors") : "") +
+            (h.critical_warning ? ", critical warning " + h.critical_warning : ""), (sd.warnings || []).length > 0);
+          const fc = sd.forecast || {}, fl = fc.basis === "fleet", why = fl ? " (estimate from other Macs' measured wear, scaled to this drive's size)" : "";
+          line(dl, "SSD wear forecast", pj.state === "ok" || pj.state === "no writes"
+            ? (pj.state === "no writes" ? "no writes seen at the 30-day rate, so no date for 100%" : (fc.days_to_100 === 0 ? "100% worn now" : "100% in about " + count(pj.days_to_100) + " days, around " + fc.date_100) + " at the 30-day rate") +
+              ", " + pj.tb_per_pct + " TB written per 1% of wear" + (fl ? "" : " (measured on this Mac)") + why
+            : "not enough data yet" + (pj.why ? ": " + pj.why : ""), fl && pj.days_to_100 != null && pj.days_to_100 < 1095);
+          if (fc.wear_3y != null) line(dl, "SSD wear in 3 years", fc.wear_3y + "% worn at the 30-day rate" + (fl ? " (estimate)" : ""));
+          if (fc.lease_end) line(dl, "SSD wear at lease end", fc.lease_end.wear + "% worn on " + fc.lease_end.date + (fl ? " (estimate)" : ""));
+          const rt = fc.rates || {};
+          line(dl, "SSD write rate", "today so far " + (rt.today_gb == null ? "no data" : rt.today_gb.toFixed(rt.today_gb < 10 ? 1 : 0) + " GB") + ", 7 days " + gb(rt.gb_per_day_7) + ", 30 days " + gb(rt.gb_per_day_30));
+        } else line(dl, "SSD health", "not reported (smartctl not found on this Mac)");
+        for (const w of sd.warnings || []) line(dl, "SSD warning", w, true);
+      } else line(dl, "SSD writes", "not reported yet");
       line(dl, "Machine id", m.machine_id);
       two.appendChild(dl);
     }
