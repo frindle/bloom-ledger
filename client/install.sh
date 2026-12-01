@@ -6,7 +6,8 @@
 #   --pair CODE     pair this Mac (the code from Settings; single use, 30 minutes). Without it you are asked.
 #   --upgrade       refresh this Mac's client with the token it already holds (Keychain + ledger.json): no pairing code.
 #                   For a Mac installed before the self-updater existed. Refused, before anything is changed, unless the
-#                   ledger accepts the stored token. Keeps the earnings option from install.json when --earnings is not given
+#                   ledger accepts the stored token. Keeps earnings on when install.json says so or the earnings job is
+#                   installed. Needs the unlocked login Keychain, so over ssh run it as a one-shot LaunchAgent in gui/<uid>
 #   --server URL    the ledger's address, when you downloaded this file by hand instead of from the ledger
 #   --bloomgauge / --no-bloomgauge   answer the optional BloomGauge question up front (default: asked once, or skipped)
 #   --earnings      also archive this Mac's Darkbloom earnings (one Mac per Darkbloom account is enough)
@@ -163,9 +164,13 @@ MID=""
 if [ "$UPGRADE" = 1 ]; then
   # The token this Mac already holds proves it is paired: the ledger must accept it before any file is touched. It is read from
   # the Keychain inside Python and sent in the Authorization header only, never in an argument, a URL or the output.
-  [ "$EARNINGS" = 1 ] || ! grep -q '"earnings": *true' "$APP/install.json" 2>/dev/null || EARNINGS=1
+  # Earnings stay on when install.json says so or the earnings job is already installed (an install.json from an
+  # older installer can say false while the job runs, and --upgrade would then remove it without a word).
+  if [ "$EARNINGS" != 1 ] && { grep -q '"earnings": *true' "$APP/install.json" 2>/dev/null || [ -f "$AGENTS/$PREFIX.earnings.plist" ]; }; then
+    EARNINGS=1
+  fi
   MID=$("$PY" - "$DBK/ledger.json" "$URL" <<'PYEOF'
-import json, re, subprocess, sys, urllib.request
+import json, os, re, subprocess, sys, urllib.request
 cfg_path, url = sys.argv[1], sys.argv[2]
 try:
     mid = json.load(open(cfg_path)).get("machine_id")
@@ -177,7 +182,11 @@ r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "bloom-l
                    text=True, capture_output=True)
 token = r.stdout.strip()
 if r.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,512}", token):
-    sys.exit("bloom-ledger: --upgrade found no saved token in the login Keychain: use --pair <code>")
+    hint = ""
+    if "interaction is not allowed" in (r.stderr or "") or os.environ.get("SSH_CONNECTION"):
+        hint = (" (over ssh the login Keychain stays locked: run --upgrade in the Mac's own Terminal, or as a one-shot"
+                " LaunchAgent loaded with launchctl bootstrap gui/<uid>)")
+    sys.exit("bloom-ledger: --upgrade found no saved token in the login Keychain: use --pair <code>" + hint)
 req = urllib.request.Request(url + "/v1/client/manifest", headers={"Authorization": "Bearer " + token})
 try:
     urllib.request.urlopen(req, timeout=15).read(1)
