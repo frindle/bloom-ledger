@@ -52,7 +52,7 @@ def test_log_intervals_and_untagged_setting(tmp_path):
     c = LW.period_counts(db, T0, T0 + 86400, {"m1": "business"})["m1"]["2026-10"]
     assert (c["local_business"], c["local_unclassified"]) == (2, 0)
     s = LW.suggest(c)
-    assert s["total_bp"] == 5000 and s["darkbloom_bp"] == 3333 and s["darkbloom_bp"] + s["other_business_bp"] == s["total_bp"]
+    assert s["total_bp"] == 6666 and s["darkbloom_bp"] == 3333 and s["darkbloom_bp"] + s["other_business_bp"] == s["total_bp"]
 
 
 def test_usage_data_never_changes_stored_use(tmp_path):

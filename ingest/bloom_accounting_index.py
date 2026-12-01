@@ -62,7 +62,7 @@ def create_schema(db):
         for t in TABLES:
             db.execute("DROP TABLE IF EXISTS " + t)
         db.execute("INSERT OR REPLACE INTO acct_meta (k, v) VALUES ('index_version', ?)", (INDEX_VERSION,))
-    for ddl in _DDL:
+    for ddl in tuple(_DDL) + LW.DDL:
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
         db.execute("ALTER TABLE power_minutes ADD COLUMN sandbox_jobs INTEGER NOT NULL DEFAULT 0")
