@@ -7,6 +7,7 @@ missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with t
 latest one per machine."""
 import csv
 import json
+import os
 import re
 import subprocess
 import time
@@ -218,6 +219,33 @@ def _run(cmd, timeout=3):
         return 1, ""
 
 
+def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
+    """The Darkbloom Sandbox add-on's state from the agent's own status.json, or None on a Mac without the add-on.
+    Read-only; only the fields below are copied (no image digests, paths, host id or keys). "state" is off when the
+    status file is older than SANDBOX_STALE_S (the agent stopped writing it)."""
+    try:
+        path, _ = P.resolve_sandbox_status(env, plist)
+        if path is None:
+            return {"state": "missing"} if os.path.exists(os.path.expanduser(plist)) else None
+        d = json.loads(path.read_text())
+        if not isinstance(d, dict):
+            raise ValueError("not an object")
+        at = _num(d.get("updated_at"), 1, 1e11)
+        age = max(0.0, now - (at if at is not None else path.stat().st_mtime))
+    except (OSError, ValueError):
+        return {"state": "unknown"}
+    slots = {}
+    for kind in ("linux", "macos"):
+        s = _dict(_dict(d.get("slots")).get(kind))
+        slots[kind] = {"free": _int(s.get("free"), 1000), "total": _int(s.get("total"), 1000)}
+    disks = [x.get("state") for x in d.get("disks") if isinstance(x, dict)] if isinstance(d.get("disks"), list) else []
+    stale = age > P.SANDBOX_STALE_S
+    return {"state": "off" if stale else "on", "status_age_s": round(age), "mode": _s(d.get("mode"), 40),
+            "session": _s(d.get("session"), 40), "jobs_running": None if stale else _int(d.get("jobs_running"), 10 ** 6),
+            "slots": slots, "version": _s(d.get("version"), 40), "updating": d.get("updating") is True,
+            "disks_online": None if not disks else all(x == "online" for x in disks)}
+
+
 def host_part(now, run=_run):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
@@ -233,7 +261,7 @@ def build(home, now=None, run=_run):
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "trace": trace_part(home, now), "host": host_part(now, run)}
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "trace": trace_part(home, now), "host": host_part(now, run)}
 
 
 def post(url, token, snap, opener):

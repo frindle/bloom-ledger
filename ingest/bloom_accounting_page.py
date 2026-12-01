@@ -336,6 +336,18 @@ def now_js():
       line(dl, "Coordinator", co.connected === true ? "connected" + (co.since ? " since " + stamp(co.since) : "")
         : co.connected === false ? "not connected" : "unknown", co.connected === false);
       line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
+      const sb = st.sandbox;
+      if (sb) {
+        const sl = sb.slots || {}, slotText = k => sl[k] && sl[k].total != null ? (sl[k].free == null ? "?" : sl[k].free) + " of " + sl[k].total + " free" : "unknown";
+        line(dl, "Sandbox", sb.state === "on" ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
+          plural(sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
+          : sb.state === "off" ? "agent not reporting (last status " + span(sb.status_age_s) + " ago)"
+          : sb.state === "missing" ? "installed but no status file" : "status unreadable", sb.state !== "on" || sb.session !== "connected");
+        if (sb.state === "on") {
+          line(dl, "Sandbox slots", "Linux " + slotText("linux") + ", macOS " + slotText("macos"));
+          line(dl, "Sandbox agent", (sb.version || "unknown version") + (sb.disks_online === false ? ", image disk offline" : ""), sb.disks_online === false);
+        }
+      }
       line(dl, "BloomGauge", ho.bloomgauge ? "running" : "not running");
       line(dl, "macOS", (ho.macos || "unknown") + ", up " + span(ho.uptime_s));
       line(dl, "Last seen", ago(m.age_s), m.stale);

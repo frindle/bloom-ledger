@@ -160,3 +160,47 @@ def test_rack_total_names_when_the_utc_day_started_here(tmp_path):
 def test_rack_empty_state_says_what_to_do(tmp_path):
     dom = run_page(tmp_path, {"machines": [mac("new", None, None, 0)]})
     assert "Run the installer from Setup" in D.find(dom, "now-note")["text"]
+
+
+# The Sandbox section. fixtures/sandbox_status_real.json is a real status.json written by the Sandbox agent.
+SBX_REAL = HERE / "fixtures" / "sandbox_status_real.json"
+
+
+def sbx_env(tmp_path):
+    return {"BLOOM_SANDBOX_STATUS": str(SBX_REAL)}, json.loads(SBX_REAL.read_text())["updated_at"]
+
+
+def test_sandbox_part_reads_the_agents_real_status_and_copies_only_the_allowlist(tmp_path):
+    env, at = sbx_env(tmp_path)
+    sb = CL.sandbox_part(at + 20, env, str(tmp_path / "no.plist"))
+    assert sb["state"] == "on" and sb["mode"] == "accepting" and sb["session"] == "connected" and sb["version"] == "1.3.14"
+    assert sb["jobs_running"] == 0 and sb["slots"] == {"linux": {"free": 2, "total": 2}, "macos": {"free": 1, "total": 1}}
+    assert sb["disks_online"] is True and sb["updating"] is False and sb["status_age_s"] == 20
+    assert "digest" not in json.dumps(sb) and "/Volumes" not in json.dumps(sb)
+    assert NOW.sanitize({"darkbloom": {"state": "idle"}, "sandbox": sb})["sandbox"] == sb
+
+
+def test_sandbox_part_says_off_when_the_agent_stopped_writing_and_nothing_without_the_add_on(tmp_path):
+    env, at = sbx_env(tmp_path)
+    sb = CL.sandbox_part(at + 3600, env, str(tmp_path / "no.plist"))
+    assert sb["state"] == "off" and sb["jobs_running"] is None and sb["status_age_s"] == 3600
+
+
+def test_sandbox_part_is_none_without_the_add_on_and_flags_a_missing_file_beside_an_installed_agent(tmp_path, monkeypatch):
+    monkeypatch.setattr(P, "resolve_sandbox_status", lambda env=None, plist=None: (None, []))
+    assert CL.sandbox_part(NOWTS, {}, str(tmp_path / "no.plist")) is None
+    plist = tmp_path / "agent.plist"
+    plist.write_text("x")
+    assert CL.sandbox_part(NOWTS, {}, str(plist)) == {"state": "missing"}
+
+
+def test_page_shows_the_sandbox_state_and_slots_per_mac(tmp_path):
+    env, at = sbx_env(tmp_path)
+    m = mac("studio", "idle", 20, 0)
+    m["status"]["sandbox"] = CL.sandbox_part(at + 20, env, str(tmp_path / "no.plist"))
+    dom = run_page(tmp_path, {"machines": [m]})
+    text = D.find(dom, "now")["text"]
+    assert "Sandboxaccepting, connected, 0 jobs running" in text, text
+    assert "Sandbox slotsLinux 2 of 2 free, macOS 1 of 1 free" in text and "Sandbox agent1.3.14" in text
+    m["status"]["sandbox"] = CL.sandbox_part(at + 3600, env, str(tmp_path / "no.plist"))
+    assert "agent not reporting" in D.find(run_page(tmp_path, {"machines": [m]}), "now")["text"]
