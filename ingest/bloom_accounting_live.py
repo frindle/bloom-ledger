@@ -162,10 +162,12 @@ def mac_view(db, now):
     rows = db.execute("SELECT p.machine_id, p.ts, p.wh, p.interval_s, p.dbk_state, p.sandbox_jobs"
                       " FROM power_minutes p JOIN (SELECT machine_id, MAX(ts) AS ts FROM power_minutes GROUP BY machine_id) n"
                       " ON p.machine_id = n.machine_id AND p.ts = n.ts ORDER BY p.machine_id").fetchall()
+    import bloom_machine_profiles as MPR
+    names = MPR.names(db)
     out = []
     for mid, ts, wh, iv, dbk, sbx in rows:
         watts = round(wh * 3600 / iv, 1) if isinstance(wh, (int, float)) and iv else None
-        out.append({"machine_id": mid, "ts": ts, "age_s": max(0, int(now - ts)), "stale": now - ts > STALE_S,
+        out.append({"machine_id": mid, "name": names.get(mid, mid), "ts": ts, "age_s": max(0, int(now - ts)), "stale": now - ts > STALE_S,
                     "watts": watts, "darkbloom_state": dbk, "sandbox_jobs": sbx})
     return out
 

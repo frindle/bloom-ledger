@@ -153,6 +153,12 @@ def _power_columns(db):
     return cols
 
 
+def tag_name(db, machine_id):
+    """The Mac's display name from Settings (its id when none is set): the `machine` tag, so Grafana shows names."""
+    import bloom_machine_profiles as MPR
+    return MPR.names(db).get(machine_id, machine_id)
+
+
 def power_lines(db, machine_id, a, b):
     cols = _power_columns(db)
     q = ("SELECT ts, dbk_state, %s FROM power_minutes WHERE machine_id = ? AND ts >= ? AND ts < ? ORDER BY ts"
@@ -165,7 +171,7 @@ def power_lines(db, machine_id, a, b):
             fields["watts"] = (wh * 3600.0 / iv, "f")
         if row[1]:
             fields["state"] = row[1]
-        ln = line("bloom_power", {"machine": machine_id}, fields, row[0])
+        ln = line("bloom_power", {"machine": tag_name(db, machine_id)}, fields, row[0])
         if ln:
             out.append(ln)
     return out
@@ -185,14 +191,16 @@ def earned_lines(db, a, b):
         s[1] += 1
         s[2] += tokens or 0
     out = []
+    import bloom_machine_profiles as MPR
+    names = MPR.names(db)
     for (mid, kind, model, hour), (micro, n, tokens) in sorted(sums.items(), key=lambda kv: (kv[0][3], kv[0][:3])):
-        out.append(line("bloom_earned", {"machine": mid, "kind": kind, "model": model},
+        out.append(line("bloom_earned", {"machine": names.get(mid, mid), "kind": kind, "model": model},
                          {"micro_usd": (micro, "i"), "usd": (micro / 1e6, "f"), "count": (n, "i"), "tokens": (tokens, "i")},
                          hour))
     return out
 
 
-def status_line(machine_id, snap, ts):
+def status_line(machine_id, snap, ts, name=None):
     d = snap.get("darkbloom") or {}
     m = snap.get("memory") or {}
     s = snap.get("sampler") or {}
@@ -215,7 +223,7 @@ def status_line(machine_id, snap, ts):
         "watts": num(s.get("watts"), "f"), "gpu_pct": num(s.get("gpu_pct"), "f"),
         "sandbox_jobs": num(s.get("sandbox_jobs"), "i"),
     }
-    return line("bloom_status", {"machine": machine_id}, fields, ts)
+    return line("bloom_status", {"machine": name or machine_id}, fields, ts)
 
 
 def queue_status(db, machine_id, now, env=None):
@@ -226,7 +234,7 @@ def queue_status(db, machine_id, now, env=None):
     if not row:
         return False
     try:
-        ln = status_line(machine_id, json.loads(row[0]), now)
+        ln = status_line(machine_id, json.loads(row[0]), now, tag_name(db, machine_id))
     except (ValueError, TypeError, AttributeError):
         return False
     if not ln:

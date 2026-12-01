@@ -95,6 +95,13 @@ def list_profiles(db):
     return out
 
 
+def names(db):
+    """{machine_id: display name} from Settings; a Mac with no name set is left out (callers fall back to its id)."""
+    create_table(db)
+    return {mid: n.strip() for mid, n in db.execute("SELECT machine_id, display_name FROM machine_profiles")
+            if isinstance(n, str) and n.strip()}
+
+
 def profile_post(path, body, db, machines_path, now):
     """Handle POST /v1/settings/machines/profile and /v1/settings/machines/remove; returns (status, json-able object).
 
