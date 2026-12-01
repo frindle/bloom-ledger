@@ -1,10 +1,9 @@
 """Live status: the Darkbloom key is stored privately and never echoed, /v1/live summarises Darkbloom + Sandbox from the
-account API and watts from the Mac's newest power minute, and the page and settings render it. Fake data throughout."""
+account API and watts from the Mac's newest power minute, and the settings page renders it. Fake data throughout."""
 import json
 import os
 import sqlite3
 import stat
-import subprocess
 from pathlib import Path
 
 import bloom_accounting_index as AX
@@ -12,8 +11,7 @@ import bloom_accounting_live as LV
 import bloom_accounting_page as PG
 import dom_support as D
 
-HERE = Path(__file__).resolve().parent
-KEY = "dbk_test_0123456789abcdef"
+KEY ="dbk_test_0123456789abcdef"
 PROVIDERS = {"providers": [{"nickname": "Studio", "online": True, "status": "online", "current_model": "m1",
                             "routing_eligibility": [{"model": "m0", "reason": "not_loaded"}, {"model": "m1", "reason": "eligible"}],
                             "pending_requests": 2, "max_concurrency": 24,
@@ -104,34 +102,9 @@ def test_live_without_key_or_with_failures(tmp_path):
     assert LV.PROVIDERS_URL not in calls  # a rejected key is not re-asked for an hour
 
 
-def run_home(tmp_path, live):
-    page = tmp_path / "home.html"
-    page.write_text(PG.render_page())
-    sp = tmp_path / "s.json"
-    sp.write_text(json.dumps({"fetch": {"/v1/live": {"status": 200, "body": live}}, "steps": []}))
-    res = subprocess.run(["node", str(HERE / "dom_harness.js"), str(page), str(sp)], capture_output=True, text=True, timeout=60,
-                         env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
-    assert res.returncode == 0 and res.stdout, res.stderr[-600:]
-    out = json.loads(res.stdout)
-    assert out["errors"] == [], out["errors"]
-    return D.find(out["dom"], "live")["text"], D.find(out["dom"], "live-note")["text"]
-
-
-def test_page_strip_shows_status_and_watts(tmp_path):
-    live = {"darkbloom": LV.darkbloom_view(PROVIDERS), "sandbox": LV.sandbox_view(HOSTS),
-            "mac": [{"machine_id": "mac-a", "age_s": 40, "stale": False, "watts": 150.0, "sandbox_jobs": 1}]}
-    text, note = run_home(tmp_path, live)
-    assert "Studio: online, 2/24 requests, 41.3 tok/s" in text, text
-    assert "studio-sbx: accepting, 1 running" in text and "150 W, 40 s ago" in text, text
-    assert note == ""
-
-
-def test_page_strip_without_key_falls_back_to_the_mac(tmp_path):
-    live = {"darkbloom": {"error": "no API key saved"}, "sandbox": {"error": "no API key saved"},
-            "mac": [{"machine_id": "mac-a", "age_s": 400, "stale": True, "watts": None, "sandbox_jobs": 2}]}
-    text, note = run_home(tmp_path, live)
-    assert "mac-a: 2 running (from the Mac)" in text and "not measured" in text and "stopped reporting" in text, text
-    assert "Settings" in note
+def test_home_page_no_longer_asks_for_live_status():
+    # The home page's Macs table reads /v1/status/now alone; /v1/live stays for the settings page and other callers.
+    assert "/v1/live" not in PG.script_js() and 'id="live"' not in PG.body_html()
 
 
 def test_settings_key_form_posts_and_shows_probe_without_the_key(tmp_path):
