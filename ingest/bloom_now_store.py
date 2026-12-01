@@ -34,6 +34,9 @@ SPEC = {
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
+    "sandbox": {"state": STR, "status_age_s": NUM, "mode": STR, "session": STR, "jobs_running": NUM, "version": STR,
+                "updating": BOOL, "disks_online": BOOL,
+                "slots": {"linux": {"free": NUM, "total": NUM}, "macos": {"free": NUM, "total": NUM}}},
     "trace": "trace",
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL},
 }
