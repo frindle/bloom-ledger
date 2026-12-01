@@ -92,7 +92,9 @@ Each entry in `machines[]` keeps its existing fields (`machine_id`, `name`, `chi
 ## POST /v1/fleet/control
 
 Body `{"machine_id": "studio-a", "mode": "auto" | "off"}`. Writes are guarded like every other settings write.
-Returns `{"ok": true, "mode": "auto"}`.
+Returns `{"ok": true, "mode": "auto", "advice": {"control": "auto"}}`. Off is the default for every Mac. `auto` is refused
+with 409 for a Mac whose last status post does not say `control.enabled` (it was not installed with `--auto-switch`);
+`off` is always accepted. An unknown machine is 404. The setting is stored in the `fleet_control` table.
 
 ## The Mac side
 

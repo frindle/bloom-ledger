@@ -238,18 +238,27 @@ def build(home, now=None, run=_run):
 
 def post(url, token, snap, opener):
     """POST the snapshot. Returns "ok" | "auth" | "retry" | "reject"."""
+    return post_reply(url, token, snap, opener)[0]
+
+
+def post_reply(url, token, snap, opener):
+    """Like post, but returns (result, reply object or None): the ledger may answer with a switch target."""
     data = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
     req = urllib.request.Request(url.rstrip("/") + "/v1/status/now", data=data, method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
         with opener(req, timeout=TIMEOUT_S) as resp:
             code = resp.status
+            try:
+                reply = json.loads(resp.read(65536) or b"null")
+            except (ValueError, AttributeError, TypeError):
+                reply = None
     except urllib.error.HTTPError as e:
-        code = e.code
+        code, reply = e.code, None
     except Exception:  # noqa: BLE001 - a network blip is simply "try next minute"
-        return "retry"
+        return "retry", None
     if code in (200, 201, 204):
-        return "ok"
+        return "ok", reply if isinstance(reply, dict) else None
     if code in (401, 403):
-        return "auth"
-    return "reject" if code in (400, 404, 413, 422) else "retry"
+        return "auth", None
+    return ("reject" if code in (400, 404, 413, 422) else "retry"), None

@@ -27,6 +27,8 @@ SPEC = {
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
     },
+    "control": {"enabled": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+                "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
     "trace": "trace",

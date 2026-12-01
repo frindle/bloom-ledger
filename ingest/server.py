@@ -11,6 +11,7 @@
   GET  /v1/withdrawals   read-only list of Darkbloom withdrawal requests found in the balance snapshots
   GET  /v1/earnings/series   daily earnings with a running total and a month roll-up (the home page graph)
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
+  POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
   GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
@@ -596,6 +597,23 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as e:  # noqa: BLE001 - the optional Influx copy must never fail a status post
                         log(f"influx status point skipped {type(e).__name__}")
             self.reply(code, obj)
+        elif self.path == "/v1/fleet/control":
+            denied = self.write_denied()
+            if denied:
+                self.reply(*denied)
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                n = -1
+            if n < 0 or n > 4096:
+                self.reply(411 if n < 0 else 413, {"error": "length required" if n < 0 else "too large"})
+                self.close_connection = n > 4096
+                return
+            body = self.rfile.read(n)
+            import bloom_fleet_control as FC
+            with DB_LOCK:
+                self.reply(*FC.post(self.server.db, body, set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()), time.time()))
         elif self.path.startswith("/v1/settings/"):
             denied = self.write_denied()
             if denied:
