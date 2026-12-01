@@ -134,6 +134,11 @@ def validate_machine(m):
     if ulw is not None and ulw not in ("unclassified", "business", "personal"):
         errors["untagged_local_work"] = "untagged_local_work must be unclassified, business or personal"
 
+    # not_wanted_while_serving: process names to flag while this Mac is serving (default none)
+    nw = m.get("not_wanted_while_serving")
+    if nw is not None and (not isinstance(nw, list) or len(nw) > 20 or any(not isinstance(x, str) or not x.strip() or len(x) > 60 for x in nw)):
+        errors["not_wanted_while_serving"] = "not_wanted_while_serving must be a list of up to 20 process names, each 1-60 characters"
+
     # lease_months: when not None, must be int (bool excluded) > 0
     lm = m.get("lease_months")
     if lm is not None:

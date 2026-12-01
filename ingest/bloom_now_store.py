@@ -132,7 +132,15 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
             snap = None
         age = None if at is None else max(0, int(now - at))
         prof = (profiles or {}).get(mid) or {}
+        notes = []
+        if mid in local and not (at is None or now - at > STALE_S):
+            cfg = next((m for m in (settings or {}).get("machines") or [] if m.get("id") == mid), {})
+            serving = bool(isinstance(snap, dict) and (snap.get("darkbloom") or {}).get("state") == "serving")
+            try:
+                notes = LW.notices(db, now, mid, serving, fresh.get(mid), LW.clean_not_wanted(cfg.get("not_wanted_while_serving")))
+            except sqlite3.OperationalError:
+                notes = []
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
-                    "today": money.get(mid), "local_work": local.get(mid)})
+                    "today": money.get(mid), "local_work": local.get(mid), "notices": notes})
     return {"at": now, "stale_after_s": STALE_S, "machines": out}
