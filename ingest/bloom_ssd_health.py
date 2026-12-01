@@ -4,7 +4,7 @@ a projection of when the wear reaches 100%, and the warnings that say a Mac may 
 Wear projection: TB written per 1% of wear = (lifetime bytes written now - at the first sample) / (percentage used now - at the
 first sample). It is only offered once percentage_used has moved past its first sample ("not enough data" before). Days to
 100% = remaining percent x that figure / the 30-day write rate. Warnings: critical_warning other than 0, any media errors,
-available spare within 5 points of its threshold, 80% or more used, or a projected 100% inside 3 years.
+available spare below 100 and within 5 points of its threshold, 80% or more used, or a projected 100% inside 3 years.
 
 Fleet estimate: a Mac whose own wear has not moved borrows the measured TB per 1% of wear from the Macs whose wear has, scaled
 by drive capacity (TB per 1% per TB of capacity; the median over those Macs). The projection then carries basis "fleet" and
@@ -112,7 +112,7 @@ def warnings(latest, proj):
     if latest.get("media_errors"):
         out.append("SSD media errors: %d" % latest["media_errors"])
     sp, th = latest.get("available_spare"), latest.get("available_spare_threshold")
-    if sp is not None and th is not None and sp < th + SPARE_MARGIN:
+    if sp is not None and th is not None and sp < 100 and sp < th + SPARE_MARGIN:   # a full spare is never a warning, even when the drive's threshold is 99
         out.append("SSD spare %d%% close to its %d%% threshold" % (sp, th))
     if (latest.get("percentage_used") or 0) >= WEAR_WARN:
         out.append("SSD %d%% worn" % latest["percentage_used"])

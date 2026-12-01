@@ -260,7 +260,7 @@ def test_each_warning_threshold():
     assert SH.warnings(ok, {"days_to_100": None}) == []
     assert SH.warnings(dict(ok, critical_warning=4), None) == ["SSD critical warning flag set"]
     assert "media errors" in SH.warnings(dict(ok, media_errors=2), None)[0]
-    assert SH.warnings(dict(ok, available_spare=103), None) and not SH.warnings(dict(ok, available_spare=104), None)   # threshold 99, +5
+    assert SH.warnings(dict(ok, available_spare=99), None) and not SH.warnings(dict(ok, available_spare=100), None)   # a full spare never warns
     assert SH.warnings(dict(ok, percentage_used=80), None) and not SH.warnings(dict(ok, percentage_used=79), None)
     assert SH.warnings(ok, {"days_to_100": 1094}) and not SH.warnings(ok, {"days_to_100": 1095})
     assert SH.warnings(None, None) == []
