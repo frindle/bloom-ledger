@@ -17,6 +17,8 @@ import datetime as dt
 import json
 import os
 import re
+import sqlite3
+import time
 import urllib.error
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -25,6 +27,7 @@ import bloom_accounting_config as ACF
 import bloom_accounting_index as IX
 import bloom_accounting_report as RP
 import bloom_machine_profiles as MPR
+import bloom_ssd_health as SSDH
 
 APP = "bloom"
 ROUTE = "/api/digest-lines"
@@ -140,7 +143,15 @@ def figures(db, tz, day):
     for mid in ids:
         name = (profiles.get(mid) or {}).get("display_name") or mid
         machines.append((mid, name, _figures(RP.day_rows(db, tz, start, day, machine=mid), day, day_minutes)))
-    return {"fleet": fleet, "machines": machines, "counts": _counts(db, dlo, dhi)}
+    ssd = {}
+    for mid, _name, _f in machines:
+        try:
+            o = SSDH.overview(db, mid, time.time())
+        except sqlite3.OperationalError:
+            o = None
+        if o and o["warnings"]:
+            ssd[mid] = o["warnings"]
+    return {"fleet": fleet, "machines": machines, "counts": _counts(db, dlo, dhi), "ssd": ssd}
 
 
 def lines(fig):
@@ -172,6 +183,9 @@ def lines(fig):
                 name, hours(d["minutes"]), hours(usual)))
         elif d["minutes"] >= LOW_SHARE * f["day_minutes"] and d["paid_minutes"] == 0 and (f["base_earned"] or 0) > 0:
             needs.append("%s logged %s h but did no paid work: check Darkbloom is serving" % (name, hours(d["minutes"])))
+    for mid, name, _f in fig["machines"]:
+        if mid in (fig.get("ssd") or {}):
+            needs.append("%s: %s (check AppleCare)" % (name, "; ".join(fig["ssd"][mid])))
     out = needs + out
     out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:MAX_LINES]
     return [ln for ln in out if not PRIVATE_RE.search(ln)], bool(needs)

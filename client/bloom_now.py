@@ -259,7 +259,7 @@ def host_part(now, run=_run):
 
 def _ssd_part(ssd):
     try:
-        return ssd()
+        return ssd(app_bin=str(Path(__file__).resolve().parent.parent / "bin")) if ssd is SSD.sample else ssd()
     except Exception:  # noqa: BLE001 - the SSD counter must never stop the status post
         return None
 

@@ -8,7 +8,7 @@ import sqlite3
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
-import bloom_ssd_store as SSD
+import bloom_ssd_health as SSDH
 
 STALE_S = 180
 MAX_BODY = 16384
@@ -135,7 +135,7 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
     ssd = {}
     for mid in ids:
         try:
-            ssd[mid] = SSD.summary(SSD.series(db, mid, now, 90))
+            ssd[mid] = SSDH.overview(db, mid, now)
         except sqlite3.OperationalError:
             ssd[mid] = None
     out = []

@@ -77,6 +77,9 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
     macmon_paths = ("/opt/homebrew/bin/macmon", "/usr/local/bin/macmon", str(Path(__file__).resolve().parent.parent / "bin" / "macmon"))
     add("PASS" if which("macmon") or any(Path(p).exists() for p in macmon_paths) else "WARN",
         "macmon (power sensor)", "", "Rerun the installer; it downloads macmon. Without it earnings still work but power shows as unavailable.")
+    smart_paths = ("/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl", str(Path(__file__).resolve().parent.parent / "bin" / "smartctl"))
+    add("PASS" if which("smartctl") or any(Path(p).exists() for p in smart_paths) else "WARN",
+        "smartctl (SSD health)", "", "Optional: put smartctl in the bloom-ledger bin folder or Homebrew (smartmontools). Without it SSD wear is not tracked.")
     if loaded is None:
         loaded = lambda label: subprocess.run(["launchctl", "print", "gui/%d/%s" % (os.getuid(), label)], capture_output=True).returncode == 0
     missing = [j for j in JOBS if not loaded("dev.bloom-ledger." + j)]

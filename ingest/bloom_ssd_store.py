@@ -1,8 +1,8 @@
 """SSD writes over time: how much each Mac writes to its internal SSD per day (what Darkbloom model loads and switches wear).
 
 Each Mac sends, inside its "Now" status post, the internal SSD's cumulative "Bytes (Write)" counter and its boot time. The
-counter restarts at zero on every boot, so the ledger keeps the raw samples (machine, time, boot, counter, optional lifetime
-"Data Units Written") and works the daily figures out from consecutive pairs:
+counter restarts at zero on every boot, so the ledger keeps the raw samples (machine, time, boot, counter and the SSD's own health
+fields) and works the daily figures out from consecutive pairs:
   same boot, counter up   -> the difference, spread over the time between the two samples (a gap spreads over its days)
   new boot (or counter down with no reboot: a wrap or a bad reading) -> the counter is what was written since boot, spread
                              from the boot time (or the previous sample, if later) to this sample; the unseen end of the
@@ -11,14 +11,16 @@ counter restarts at zero on every boot, so the ledger keeps the raw samples (mac
 Nothing is ever negative and no sample is counted twice. Days are UTC."""
 import datetime as dt
 
+HEALTH = ("percentage_used", "available_spare", "available_spare_threshold", "critical_warning", "media_errors",
+          "unsafe_shutdowns", "bytes_written_life", "bytes_read_life")
 SCHEMA = ("CREATE TABLE IF NOT EXISTS ssd_samples (machine_id TEXT NOT NULL, sampled_at REAL NOT NULL, boot INTEGER NOT NULL,"
-          " bytes_written INTEGER NOT NULL, lifetime_units INTEGER, PRIMARY KEY (machine_id, sampled_at))")
+          " bytes_written INTEGER NOT NULL, " + ", ".join(h + " INTEGER" for h in HEALTH) + ", PRIMARY KEY (machine_id, sampled_at))")
+LIMITS = {"percentage_used": 255, "available_spare": 100, "available_spare_threshold": 100, "critical_warning": 255}
 MIN_GAP_S = 240           # keep at most one sample per 4 minutes per Mac (the Mac posts every minute)
 KEEP_DAYS = 400
 BOOT_TOLERANCE_S = 120    # kern.boottime moves by a few seconds when the clock is corrected: not a reboot
 MAX_COUNTER = 10 ** 18
 MAX_RATE_BPS = 20 * 10 ** 9   # no internal SSD writes faster than this for a whole interval: a bigger jump is a bad reading
-UNIT_BYTES = 512000
 DAY = 86400
 
 
@@ -27,40 +29,45 @@ def _int(v, lo=0, hi=MAX_COUNTER):
 
 
 def clean(ssd, now):
-    """(boot, bytes_written, lifetime_units) from a snapshot's "ssd" part, or None when it is missing or not believable."""
+    """{"boot", "bytes_written", <health fields>} from a snapshot's "ssd" part (a health field that is not believable becomes
+    None), or None when the counter or the boot time is missing or not believable."""
     if not isinstance(ssd, dict):
         return None
     boot, written = _int(ssd.get("boot"), 1, int(now) + DAY), _int(ssd.get("bytes_written"))
     if boot is None or written is None:
         return None
-    return boot, written, _int(ssd.get("lifetime_units"))
+    out = {"boot": boot, "bytes_written": written}
+    for k in HEALTH:
+        out[k] = _int(ssd.get(k), 0, LIMITS.get(k, MAX_COUNTER))
+    return out
 
 
 def record(db, machine_id, ssd, now):
-    """Keep one sample from a status post. Returns (bytes written since the previous sample or None) when a row was stored,
-    else None (nothing usable, or too soon after the last one)."""
+    """Keep one sample from a status post. Returns the bytes written since the previous sample when a row was stored with
+    one before it, else None (nothing usable, the first sample, or too soon after the last one)."""
     c = clean(ssd, now)
     if c is None:
         return None
-    boot, written, units = c
     db.execute(SCHEMA)
     last = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? ORDER BY sampled_at DESC LIMIT 1",
                       (machine_id,)).fetchone()
     if last and now - last[0] < MIN_GAP_S:
         return None
-    db.execute("INSERT OR REPLACE INTO ssd_samples (machine_id, sampled_at, boot, bytes_written, lifetime_units) VALUES (?,?,?,?,?)",
-               (machine_id, now, boot, written, units))
+    cols = ("machine_id", "sampled_at", "boot", "bytes_written") + HEALTH
+    db.execute("INSERT OR REPLACE INTO ssd_samples (%s) VALUES (%s)" % (", ".join(cols), ",".join("?" * len(cols))),
+               (machine_id, now, c["boot"], c["bytes_written"]) + tuple(c[k] for k in HEALTH))
     db.execute("DELETE FROM ssd_samples WHERE machine_id = ? AND sampled_at < ?", (machine_id, now - KEEP_DAYS * DAY))
     db.commit()
     if not last:
         return None
-    return sum(b for _t0, _t1, b in pieces([(last[0], last[1], last[2], None), (now, boot, written, None)]))
+    return sum(b for _t0, _t1, b in pieces([(last[0], last[1], last[2]), (now, c["boot"], c["bytes_written"])]))
 
 
 def pieces(rows):
     """[(t0, t1, bytes)] for each consecutive pair of samples (time, boot, counter, units), oldest first."""
     out = []
-    for (t0, b0, w0, _u0), (t1, b1, w1, _u1) in zip(rows, rows[1:]):
+    for a, b in zip(rows, rows[1:]):
+        (t0, b0, w0), (t1, b1, w1) = a[:3], b[:3]
         if t1 <= t0:
             continue
         if abs(b1 - b0) <= BOOT_TOLERANCE_S and w1 >= w0:
@@ -93,10 +100,10 @@ def per_day(rows):
 
 def series(db, machine_id, now, days=90):
     """{"days": [{"day", "bytes"}] oldest first for the last `days` UTC days (0 for a day with no writes seen),
-    "lifetime_units", "lifetime_bytes", "last_sample_at"}; None when this Mac never sent a sample."""
+    "lifetime_bytes", "last_sample_at"}; None when this Mac never sent a sample."""
     db.execute(SCHEMA)
     start = (int(now) // DAY - days) * DAY
-    rows = db.execute("SELECT sampled_at, boot, bytes_written, lifetime_units FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ?"
+    rows = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ?"
                       " ORDER BY sampled_at", (machine_id, start - DAY)).fetchall()
     if not rows:
         return None
@@ -105,9 +112,9 @@ def series(db, machine_id, now, days=90):
     for i in range(days, -1, -1):
         key = dt.datetime.fromtimestamp((int(now) // DAY - i) * DAY, dt.timezone.utc).strftime("%Y-%m-%d")
         out.append({"day": key, "bytes": got.get(key, 0)})
-    units = next((r[3] for r in reversed(rows) if r[3] is not None), None)
-    return {"days": out, "lifetime_units": units, "lifetime_bytes": None if units is None else units * UNIT_BYTES,
-            "last_sample_at": rows[-1][0]}
+    life = db.execute("SELECT bytes_written_life FROM ssd_samples WHERE machine_id = ? AND bytes_written_life IS NOT NULL"
+                      " ORDER BY sampled_at DESC LIMIT 1", (machine_id,)).fetchone()
+    return {"days": out, "lifetime_bytes": life[0] if life else None, "last_sample_at": rows[-1][0]}
 
 
 def summary(s):
@@ -127,11 +134,12 @@ def summary(s):
 
 def view(db, ids, now, days=30):
     """GET /v1/ssd: {"machines": [{"machine_id", "days", "summary", ...}]} for every machine in `ids`."""
+    import bloom_ssd_health as H
     days = max(1, min(int(days), 365))
     out = []
     for mid in ids:
         s = series(db, mid, now, days)
-        out.append({"machine_id": mid, "series": s, "summary": summary(series(db, mid, now, 90)) if s else None})
+        out.append({"machine_id": mid, "series": s, "summary": H.overview(db, mid, now) if s else None})
     return {"at": now, "machines": out}
 
 

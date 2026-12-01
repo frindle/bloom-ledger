@@ -7,9 +7,12 @@ whole disk's "BSD Name". A driver counts when its whole-disk media is one of the
 disks are added. When no internal disk can be told apart nothing is sent (never a guess that could be an external drive).
 
 The counter only counts since the last boot, so the snapshot carries the boot time (kern.boottime) with it and the ledger
-handles the reset. Optional lifetime "Data Units Written" (units of 512000 bytes) comes from `smartctl` only when it is
-already on PATH; it is skipped quietly otherwise and nothing is ever installed."""
+handles the reset. Wear and health come from `smartctl -j -a disk0` (the text form when the JSON does not parse), found
+where macmon is: $APP/bin, Homebrew's folders, then PATH. It needs no root. It is skipped quietly when smartctl is absent and
+nothing is ever installed. Apple's SSDs make smartctl say "Error Information Log failed"; that is not a health failure and the
+exit status is ignored. power_on_hours is not read (Apple's value is not real uptime)."""
 import json
+import os
 import plistlib
 import re
 import shutil
@@ -71,17 +74,85 @@ def write_counter(raw, internal):
     return (total, n) if n else (None, 0)
 
 
-def lifetime_units(run=_run, which=shutil.which, disk="disk0"):
-    """Lifetime "Data Units Written" from smartctl when it is already installed and works without root, else None."""
-    exe = which("smartctl")
-    if not exe:
-        return None
-    rc, out = run([exe, "-j", "-a", "/dev/" + disk], 15)
+SMART_PATHS = ("/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl")
+HEALTH_KEYS = ("percentage_used", "available_spare", "available_spare_threshold", "critical_warning", "media_errors",
+               "unsafe_shutdowns", "bytes_written_life", "bytes_read_life")
+# power_on_hours is left out on purpose: Apple's value does not match real uptime.
+_TEXT = (("percentage_used", r"Percentage Used:\s*([0-9,]+)"), ("available_spare", r"Available Spare:\s*([0-9,]+)"),
+         ("available_spare_threshold", r"Available Spare Threshold:\s*([0-9,]+)"),
+         ("critical_warning", r"Critical Warning:\s*(?:0x)?([0-9A-Fa-f]+)"),
+         ("media_errors", r"Media and Data Integrity Errors:\s*([0-9,]+)"), ("unsafe_shutdowns", r"Unsafe Shutdowns:\s*([0-9,]+)"),
+         ("units_written", r"Data Units Written:\s*([0-9,]+)"), ("units_read", r"Data Units Read:\s*([0-9,]+)"))
+
+
+def _is_exe(p):
+    return os.path.isfile(p) and os.access(p, os.X_OK)
+
+
+def find_smartctl(app_bin=None, which=shutil.which, exists=_is_exe):
+    """smartctl where macmon is looked for: the installer's own bin folder, Homebrew's folders, then PATH. None when absent
+    (the reading is then skipped; nothing is ever installed)."""
+    for p in ((os.path.join(app_bin, "smartctl"),) if app_bin else ()) + SMART_PATHS:
+        if exists(p):
+            return p
+    return which("smartctl")
+
+
+def _count(v, hi=MAX_COUNTER):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= hi else None
+
+
+def parse_smart_json(raw):
+    """The health fields from `smartctl -j -a` output, or None when it is not JSON with an NVMe health log. A non-zero exit
+    status (the Apple "Error Information Log failed" message sets one) does not matter: only the health log is read."""
     try:
-        v = json.loads(out)["nvme_smart_health_information_log"]["data_units_written"]
+        d = json.loads(raw)
+        log = d["nvme_smart_health_information_log"]
     except (ValueError, KeyError, TypeError):
         return None
-    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_COUNTER else None
+    if not isinstance(log, dict):
+        return None
+    cw = log.get("critical_warning")
+    return _health({"percentage_used": log.get("percentage_used"), "available_spare": log.get("available_spare"),
+                    "available_spare_threshold": log.get("available_spare_threshold"), "critical_warning": cw,
+                    "media_errors": log.get("media_errors"), "unsafe_shutdowns": log.get("unsafe_shutdowns"),
+                    "units_written": log.get("data_units_written"), "units_read": log.get("data_units_read")})
+
+
+def parse_smart_text(raw):
+    """The same fields from the plain `smartctl -a` text (when the JSON did not parse), or None."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw or "")
+    got = {}
+    for key, rx in _TEXT:
+        m = re.search(rx, text)
+        if m:
+            got[key] = int(m.group(1).replace(",", ""), 16 if key == "critical_warning" else 10)
+    return _health(got) if got else None
+
+
+def _health(g):
+    """Validated, byte-converted fields; units become bytes (512000 per unit). None when nothing usable."""
+    out = {"percentage_used": _count(g.get("percentage_used"), 255), "available_spare": _count(g.get("available_spare"), 100),
+           "available_spare_threshold": _count(g.get("available_spare_threshold"), 100),
+           "critical_warning": _count(g.get("critical_warning"), 255), "media_errors": _count(g.get("media_errors")),
+           "unsafe_shutdowns": _count(g.get("unsafe_shutdowns"))}
+    for k, src in (("bytes_written_life", "units_written"), ("bytes_read_life", "units_read")):
+        u = _count(g.get(src), MAX_COUNTER // UNIT_BYTES)
+        out[k] = None if u is None else u * UNIT_BYTES
+    return out if any(v is not None for v in out.values()) else None
+
+
+def smart_health(run=_run, which=shutil.which, disk="disk0", app_bin=None, exists=_is_exe):
+    """Health fields from smartctl (JSON first, then the text), or None when it is not installed or gives nothing."""
+    exe = find_smartctl(app_bin, which, exists)
+    if not exe:
+        return None
+    rc, out = run([exe, "-j", "-a", disk], 20)
+    got = parse_smart_json(out)
+    if got is None:
+        rc, out = run([exe, "-a", disk], 20)
+        got = parse_smart_text(out)
+    return got
 
 
 def boot_epoch(raw):
@@ -90,8 +161,8 @@ def boot_epoch(raw):
     return int(m.group(1)) if m else None
 
 
-def sample(run=_run, which=shutil.which):
-    """{"bytes_written", "boot", "disks", "lifetime_units"} for the internal SSD, or None when it cannot be read."""
+def sample(run=_run, which=shutil.which, app_bin=None, exists=_is_exe):
+    """{"bytes_written", "boot", "disks"} plus the smartctl health fields (when available) for the internal SSD, or None."""
     rc, dl = run(["/usr/sbin/diskutil", "list", "-plist", "internal", "physical"])
     internal = internal_disks(dl) if rc == 0 else []
     if not internal:
@@ -104,5 +175,7 @@ def sample(run=_run, which=shutil.which):
     boot = boot_epoch(bt) if rc == 0 else None
     if boot is None:
         return None
-    units = lifetime_units(run, which, internal[0]) if len(internal) == 1 else None
-    return {"bytes_written": total, "boot": boot, "disks": n, "lifetime_units": units}
+    out = {"bytes_written": total, "boot": boot, "disks": n}
+    health = smart_health(run, which, internal[0], app_bin, exists) if len(internal) == 1 else None
+    out.update(health or {k: None for k in HEALTH_KEYS})
+    return out

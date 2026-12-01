@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import bloom_accounting_page as PA
+import bloom_ssd_health as SH
 import bloom_ssd_store as S
 from server_fixture import web  # noqa: F401
 
@@ -42,7 +43,12 @@ def test_boot_time_parse():
     assert C.boot_epoch(b"garbage") is None
 
 
-def fake(smart=None):
+SMART_JSON = (HERE / "fixtures" / "smartctl_apple_512gb.json").read_bytes()
+SMART_TXT = (HERE / "fixtures" / "smartctl_apple_512gb.txt").read_bytes()
+NO_BIN = lambda p: False  # noqa: E731
+
+
+def fake(smart=None, text=None):
     def run(cmd, timeout=10):
         if cmd[0].endswith("diskutil"):
             return 0, DU
@@ -50,28 +56,63 @@ def fake(smart=None):
             return 0, IO
         if cmd[0].endswith("sysctl"):
             return 0, b"{ sec = 1796145722, usec = 1 }"
-        return (0, smart) if smart is not None else (1, b"")
+        if cmd[1] == "-j":
+            return (64, smart) if smart is not None else (1, b"")      # 64: Apple's "Error Information Log failed"
+        return (64, text) if text is not None else (1, b"")
     return run
 
 
+def test_smartctl_json_gives_the_health_fields_in_bytes_and_skips_power_on_hours():
+    h = C.parse_smart_json(SMART_JSON)
+    assert h == {"percentage_used": 3, "available_spare": 100, "available_spare_threshold": 99, "critical_warning": 0,
+                 "media_errors": 0, "unsafe_shutdowns": 21, "bytes_written_life": 122460938 * 512000,
+                 "bytes_read_life": 183000000 * 512000}
+    assert abs(h["bytes_written_life"] / 1e12 - 62.7) < 0.05          # the 62.7 TB the drive reports
+
+
+def test_smartctl_text_gives_the_same_fields_and_ignores_the_error_log_line():
+    assert C.parse_smart_text(SMART_TXT) == C.parse_smart_json(SMART_JSON)
+    assert C.parse_smart_text(b"nothing here") is None and C.parse_smart_json(b"{}") is None and C.parse_smart_json(b"x") is None
+
+
+def test_smart_values_out_of_range_are_dropped():
+    j = json.loads(SMART_JSON)
+    j["nvme_smart_health_information_log"].update(percentage_used=-1, available_spare=900, media_errors="x")
+    h = C.parse_smart_json(json.dumps(j))
+    assert h["percentage_used"] is None and h["available_spare"] is None and h["media_errors"] is None and h["unsafe_shutdowns"] == 21
+
+
+def test_smartctl_is_looked_up_in_the_app_bin_first_then_homebrew_then_path():
+    have = {"/app/bin/smartctl", "/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl"}
+    assert C.find_smartctl("/app/bin", lambda n: "/p/smartctl", lambda p: p in have) == "/app/bin/smartctl"
+    have.discard("/app/bin/smartctl")
+    assert C.find_smartctl("/app/bin", lambda n: "/p/smartctl", lambda p: p in have) == "/opt/homebrew/bin/smartctl"
+    have.discard("/opt/homebrew/bin/smartctl")
+    assert C.find_smartctl("/app/bin", lambda n: "/p/smartctl", lambda p: p in have) == "/usr/local/bin/smartctl"
+    assert C.find_smartctl("/app/bin", lambda n: "/p/smartctl", NO_BIN) == "/p/smartctl"
+    assert C.find_smartctl("/app/bin", lambda n: None, NO_BIN) is None
+
+
 def test_sample_without_smartctl_skips_it_quietly():
-    got = C.sample(fake(), which=lambda name: None)
-    assert got == {"bytes_written": 31775920128, "boot": 1796145722, "disks": 1, "lifetime_units": None}
+    got = C.sample(fake(), which=lambda name: None, exists=NO_BIN)
+    assert got["bytes_written"] == 31775920128 and got["boot"] == 1796145722 and got["disks"] == 1
+    assert got["percentage_used"] is None and got["bytes_written_life"] is None
 
 
-def test_sample_with_smartctl_adds_lifetime_units():
-    smart = json.dumps({"nvme_smart_health_information_log": {"data_units_written": 123456}}).encode()
-    assert C.sample(fake(smart), which=lambda name: "/opt/x/smartctl")["lifetime_units"] == 123456
-    assert C.sample(fake(b"{}"), which=lambda name: "/opt/x/smartctl")["lifetime_units"] is None
-    assert C.sample(fake(b"nope"), which=lambda name: "/opt/x/smartctl")["lifetime_units"] is None
+def test_sample_with_smartctl_json_adds_health_and_falls_back_to_text():
+    kw = {"which": lambda name: "/p/smartctl", "exists": NO_BIN}
+    assert C.sample(fake(smart=SMART_JSON), **kw)["percentage_used"] == 3
+    got = C.sample(fake(smart=b"not json", text=SMART_TXT), **kw)
+    assert got["bytes_written_life"] == 122460938 * 512000 and got["unsafe_shutdowns"] == 21
+    assert C.sample(fake(smart=b"{}", text=b"junk"), **kw)["percentage_used"] is None
 
 
 def test_sample_is_none_when_a_tool_is_missing():
-    assert C.sample(lambda cmd, timeout=10: (1, b""), which=lambda n: None) is None
+    assert C.sample(lambda cmd, timeout=10: (1, b""), which=lambda n: None, exists=NO_BIN) is None
 
 
 def test_snapshot_carries_the_ssd_part_and_survives_a_failure(tmp_path):
-    snap = CL.build(tmp_path, 1_800_000_000.0, lambda cmd: (1, ""), ssd=lambda: {"bytes_written": 5, "boot": 9, "disks": 1, "lifetime_units": None})
+    snap = CL.build(tmp_path, 1_800_000_000.0, lambda cmd: (1, ""), ssd=lambda: {"bytes_written": 5, "boot": 9, "disks": 1})
     assert snap["ssd"]["bytes_written"] == 5
 
     def boom():
@@ -131,7 +172,7 @@ def test_counter_wrap_or_garbage_never_goes_negative_or_huge():
     assert S.clean({"boot": 5, "bytes_written": True}, T0) is None
     assert S.clean({"boot": 5, "bytes_written": "9"}, T0) is None
     assert S.clean("x", T0) is None
-    assert S.clean({"boot": 5, "bytes_written": 9, "lifetime_units": "z"}, T0) == (5, 9, None)
+    assert S.clean({"boot": 5, "bytes_written": 9, "percentage_used": "z"}, T0)["percentage_used"] is None
 
 
 def test_record_keeps_one_sample_per_few_minutes_and_returns_the_new_writes():
@@ -147,9 +188,9 @@ def test_summary_averages_and_lifetime():
     db = sqlite3.connect(":memory:")
     boot = T0 - 100 * DAY
     for i in range(0, 10):
-        S.record(db, "m", {"boot": boot, "bytes_written": i * 50 * GB, "lifetime_units": 1_000_000 + i}, T0 + i * DAY + 5)
+        S.record(db, "m", {"boot": boot, "bytes_written": i * 50 * GB, "bytes_written_life": (1_000_000 + i) * 512000}, T0 + i * DAY + 5)
     now = T0 + 10 * DAY + 60
-    s = S.summary(S.series(db, "m", now, 90))
+    s = SH.overview(db, "m", now)
     assert 44.9 <= s["gb_per_day_30"] <= 45.1 and s["gb_per_day_30"] == s["gb_per_day_90"]   # 450 GB over the 10 days seen
     assert s["lifetime_bytes"] == 1_000_009 * 512000
     assert S.summary(None) is None and S.series(db, "nobody", now) is None
@@ -185,3 +226,81 @@ def test_a_mac_that_never_sent_a_sample_has_no_series(web):  # noqa: F811
 
 def test_page_shows_ssd_writes_per_mac():
     assert "SSD writes" in PA.render_page()
+
+
+# ---- health, projection and warnings ----
+
+def life(tb):
+    return int(tb * 1e12)
+
+
+def sample_row(pct, tb, **over):
+    d = {"percentage_used": pct, "available_spare": 100, "available_spare_threshold": 99, "critical_warning": 0, "media_errors": 0,
+         "unsafe_shutdowns": 3, "bytes_written_life": life(tb), "bytes_read_life": 1}
+    d.update(over)
+    return d
+
+
+def test_projection_needs_the_wear_to_move_past_the_first_sample():
+    first = sample_row(3, 62.7)
+    assert SH.projection(first, sample_row(3, 70.0), 100 * GB)["state"] == "not enough data"
+    assert SH.projection(None, None, 100 * GB)["state"] == "not enough data"
+    assert SH.projection(first, sample_row(3, 70.0, bytes_written_life=None), 100 * GB)["state"] == "not enough data"
+
+
+def test_projection_math_tb_per_percent_and_days_to_100():
+    p = SH.projection(sample_row(3, 62.7), sample_row(5, 102.7), 200 * GB)      # 40 TB for 2 points: 20 TB per 1%
+    assert p["state"] == "ok" and p["tb_per_pct"] == 20.0
+    assert p["days_to_100"] == int(95 * 20e12 / 200e9) == 9500
+    assert SH.projection(sample_row(3, 62.7), sample_row(5, 102.7), 0)["state"] == "no writes"
+
+
+def test_each_warning_threshold():
+    ok = sample_row(3, 62.7)
+    assert SH.warnings(ok, {"days_to_100": None}) == []
+    assert SH.warnings(dict(ok, critical_warning=4), None) == ["SSD critical warning flag set"]
+    assert "media errors" in SH.warnings(dict(ok, media_errors=2), None)[0]
+    assert SH.warnings(dict(ok, available_spare=103), None) and not SH.warnings(dict(ok, available_spare=104), None)   # threshold 99, +5
+    assert SH.warnings(dict(ok, percentage_used=80), None) and not SH.warnings(dict(ok, percentage_used=79), None)
+    assert SH.warnings(ok, {"days_to_100": 1094}) and not SH.warnings(ok, {"days_to_100": 1095})
+    assert SH.warnings(None, None) == []
+
+
+def test_overview_reports_wear_projection_and_warning_for_a_worn_mac():
+    db = sqlite3.connect(":memory:")
+    boot = T0 - 100 * DAY
+    for i in range(12):
+        pct = 3 if i < 6 else 5
+        S.record(db, "m", dict(sample_row(pct, 62.7 + i * 3.4), boot=boot, bytes_written=i * 3400 * GB // 1000 * 1000), T0 + i * DAY + 5)
+    o = SH.overview(db, "m", T0 + 12 * DAY + 60)
+    assert o["health"]["percentage_used"] == 5 and o["projection"]["state"] == "ok"
+    assert o["projection"]["tb_per_pct"] == round((62.7 + 11 * 3.4 - 62.7) / 2, 1)
+    assert o["gb_per_day_30"] > 0 and o["lifetime_bytes"] == life(62.7 + 11 * 3.4)
+    assert o["warnings"] == [w for w in o["warnings"] if "projected" in w] and isinstance(o["warnings"], list)
+
+
+def test_a_mac_without_health_data_has_no_projection_or_warning():
+    db = sqlite3.connect(":memory:")
+    S.record(db, "m", {"boot": T0 - 100, "bytes_written": GB}, T0)
+    S.record(db, "m", {"boot": T0 - 100, "bytes_written": 2 * GB}, T0 + 600)
+    o = SH.overview(db, "m", T0 + 700)
+    assert o["health"] is None and o["warnings"] == [] and o["projection"]["state"] == "not enough data"
+
+
+def test_route_carries_the_health_in_the_summary(web):  # noqa: F811
+    snap = {"darkbloom": {"state": "idle"}, "ssd": dict(sample_row(80, 300), boot=1_700_000_000, bytes_written=10 * GB)}
+    assert web("POST", "/v1/status/now", json.dumps(snap).encode(), "mac1-token")[0] == 200
+    [m] = json.loads(web("GET", "/v1/ssd")[2])["machines"]
+    assert m["summary"]["health"]["percentage_used"] == 80 and m["summary"]["warnings"] == ["SSD 80% worn"]
+
+
+def test_digest_gets_a_line_when_a_warning_is_active():
+    import bloom_digest as DG
+    day = dict(paid_minutes=60, minutes=1440, gpu_minutes=60, sandbox_minutes=0, wh=1000, earned_micro=0, sandbox_micro=0, tokens=0)
+    f = {"day": day, "day_minutes": 1440, "base_days": 0, "base_earned": None, "base_minutes": None}
+    fig = {"fleet": f, "machines": [("m", "Studio", f)], "counts": {}, "ssd": {}}
+    body, needs = DG.lines(fig)
+    assert not needs and len(body) == 2
+    fig["ssd"] = {"m": ["SSD 80% worn", "SSD projected 100% worn in 900 days"]}
+    body, needs = DG.lines(fig)
+    assert needs and body[0] == "Studio: SSD 80% worn; SSD projected 100% worn in 900 days (check AppleCare)"
