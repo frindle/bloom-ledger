@@ -92,6 +92,10 @@ See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZO
 
 Set `BLOOM_INFLUX_URL`, `BLOOM_INFLUX_ORG` and `BLOOM_INFLUX_BUCKET` in `.env`, put a token that can write that bucket in the secrets folder as `influx_token`, and restart. The first start copies all history, then every change follows within a minute or so. Measurements (tag `machine`): `bloom_power` (one point per Mac-minute: watts, energy split, tokens, Sandbox jobs, state), `bloom_earned` (per Mac, kind and model per UTC hour: `micro_usd`, `usd`, `count`, `tokens`) and `bloom_status` (each Mac's status snapshot, about once a minute: state, serving model, memory). The ledger's database stays the record; Influx gets a copy that is rewritten when the ledger's figures change, so a payment the ledger moves to another Mac is never counted twice. Status points wait in the ledger while Influx is down. `doctor` shows whether the copy is working.
 
+## Optional: lines for a daily digest email
+
+Set `BLOOM_DIGEST_URL` in `.env` and put the receiver's token in the secrets folder as `digest_token`. After local midnight (00:20, again at 04:40 for late uploads) the ledger posts yesterday's figures to `<url>/api/digest-lines` as `{"app": "bloom", "day", "lines", "needs_you"}` with `Authorization: Bearer <token>`: one line for all Macs and one per Mac (its display name from Settings), with logged and paid hours, GPU and Sandbox hours, requests, tokens, Sandbox runs, kWh and earnings as a percent of the 7-day average. No amounts, so a line never trips the receiver's privacy check. A Mac that logged under half the day (when it usually logs more), or logged all day but did no paid work, gets a line at the top and sets `needs_you`. Days are local: `BLOOM_DIGEST_TZ`, else `BLOOM_TIMEZONE`, else `TZ`, else UTC; match the receiver's clock. `doctor` shows the last pass sent.
+
 ## Backup and update
 
 Back up the Docker volumes `bloom-data` and `bloom-keys` (or the data folder on a Mac). Check what exists with `docker volume ls`.
