@@ -243,16 +243,16 @@ def sample_row(pct, tb, **over):
 
 def test_projection_needs_the_wear_to_move_past_the_first_sample():
     first = sample_row(3, 62.7)
-    assert SH.projection(first, sample_row(3, 70.0), 100 * GB)["state"] == "not enough data"
-    assert SH.projection(None, None, 100 * GB)["state"] == "not enough data"
-    assert SH.projection(first, sample_row(3, 70.0, bytes_written_life=None), 100 * GB)["state"] == "not enough data"
+    assert SH.projection((first, sample_row(3, 70.0)), sample_row(3, 70.0), 100 * GB)["state"] == "not enough data"
+    assert SH.projection((None, None), None, 100 * GB)["state"] == "not enough data"
+    assert SH.projection((first, sample_row(3, 70.0, bytes_written_life=None)), sample_row(3, 70.0), 100 * GB)["state"] == "not enough data"
 
 
 def test_projection_math_tb_per_percent_and_days_to_100():
-    p = SH.projection(sample_row(3, 62.7), sample_row(5, 102.7), 200 * GB)      # 40 TB for 2 points: 20 TB per 1%
+    p = SH.projection((sample_row(3, 62.7), sample_row(5, 102.7)), sample_row(5, 102.7), 200 * GB)      # 40 TB for 2 points: 20 TB per 1%
     assert p["state"] == "ok" and p["tb_per_pct"] == 20.0
     assert p["days_to_100"] == int(95 * 20e12 / 200e9) == 9500
-    assert SH.projection(sample_row(3, 62.7), sample_row(5, 102.7), 0)["state"] == "no writes"
+    assert SH.projection((sample_row(3, 62.7), sample_row(5, 102.7)), sample_row(5, 102.7), 0)["state"] == "no writes"
 
 
 def test_each_warning_threshold():
@@ -270,11 +270,11 @@ def test_overview_reports_wear_projection_and_warning_for_a_worn_mac():
     db = sqlite3.connect(":memory:")
     boot = T0 - 100 * DAY
     for i in range(12):
-        pct = 3 if i < 6 else 5
+        pct = 3 if i < 4 else 4 if i < 8 else 5         # steps at samples 4 and 8: 4 x 3.4 TB between them for 1%
         S.record(db, "m", dict(sample_row(pct, 62.7 + i * 3.4), boot=boot, bytes_written=i * 3400 * GB // 1000 * 1000), T0 + i * DAY + 5)
     o = SH.overview(db, "m", T0 + 12 * DAY + 60)
     assert o["health"]["percentage_used"] == 5 and o["projection"]["state"] == "ok"
-    assert o["projection"]["tb_per_pct"] == round((62.7 + 11 * 3.4 - 62.7) / 2, 1)
+    assert o["projection"]["tb_per_pct"] == round(4 * 3.4, 1)
     assert o["gb_per_day_30"] > 0 and o["lifetime_bytes"] == life(62.7 + 11 * 3.4)
     assert o["warnings"] == [w for w in o["warnings"] if "projected" in w] and isinstance(o["warnings"], list)
 

@@ -90,7 +90,7 @@ See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZO
 
 ## SSD wear forecast
 
-SSD wear forecast (home page, per Mac): days to 100% and the date, expected wear after 3 years, and the write rate today, over 7 days and over 30 days. While a Mac's own wear figure has not moved, the forecast borrows the measured TB written per 1% of wear from any Mac whose wear has moved, scaled by drive size, and the page labels it an estimate from other Macs' measured wear; with no such Mac it says so. To also see the expected wear on a lease end date, set `BLOOM_SSD_LEASE_END` in `.env` as `machine_id=YYYY-MM-DD` pairs separated by commas (machine ids, not display names; unreadable pairs are ignored).
+SSD wear forecast (home page, per Mac): days to 100% and the date, expected wear after 3 years, and the write rate today, over 7 days and over 30 days. The drive reports wear in whole percents, so a Mac's own TB per 1% is measured from one wear step to a later one (it needs two steps; one step alone can make a healthy drive look nearly worn out). Until then the forecast borrows the measured TB written per 1% of wear from any Mac that has one, scaled by drive size, and the page labels it an estimate from other Macs' measured wear; with no such Mac it says so. To also see the expected wear on a lease end date, set `BLOOM_SSD_LEASE_END` in `.env` as `machine_id=YYYY-MM-DD` pairs separated by commas (machine ids, not display names; unreadable pairs are ignored).
 
 ## Optional: tag your own work on a Mac (local work)
 

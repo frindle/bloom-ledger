@@ -1,9 +1,11 @@
 """SSD health against the Darkbloom load: the SSD's own wear figures (from smartctl on the Mac), what the Mac writes per day,
 a projection of when the wear reaches 100%, and the warnings that say a Mac may need AppleCare early.
 
-Wear projection: TB written per 1% of wear = (lifetime bytes written now - at the first sample) / (percentage used now - at the
-first sample). It is only offered once percentage_used has moved past its first sample ("not enough data" before). Days to
-100% = remaining percent x that figure / the 30-day write rate. Warnings: critical_warning other than 0, any media errors,
+Wear projection: the drive reports wear in whole percents, so bytes per 1% is only measured from one wear step to another:
+TB written per 1% of wear = (lifetime bytes at the first sample of the latest wear value - at the first sample after the first
+step) / (the percents between them). It needs two steps after the first sample ("not enough data" before): one step alone
+can land just after the first sample and make a healthy drive look nearly worn out. Days to 100% = remaining percent x that
+figure / the 30-day write rate. Warnings: critical_warning other than 0, any media errors,
 available spare below 100 and within 5 points of its threshold, 80% or more used, or a projected 100% inside 3 years.
 
 Fleet estimate: a Mac whose own wear has not moved borrows the measured TB per 1% of wear from the Macs whose wear has, scaled
@@ -26,6 +28,21 @@ COLS = "sampled_at, " + ", ".join(S.HEALTH)
 
 def _row(r):
     return None if r is None else dict(zip(("sampled_at",) + S.HEALTH, r))
+
+
+def wear_span(db, machine_id):
+    """(the first sample after the first wear step, the first sample at the latest wear value) as dicts, measured step to step;
+    (None, None) until the wear has stepped twice after the first sample."""
+    first, latest = first_and_latest(db, machine_id)
+    if not first or not latest:
+        return None, None
+    q = ("SELECT %s FROM ssd_samples WHERE machine_id = ? AND percentage_used %s ? AND bytes_written_life IS NOT NULL"
+         " ORDER BY sampled_at ASC LIMIT 1")
+    a = _row(db.execute(q % (COLS, ">"), (machine_id, first["percentage_used"])).fetchone())
+    b = _row(db.execute(q % (COLS, ">="), (machine_id, latest["percentage_used"])).fetchone())
+    if not a or not b or b["percentage_used"] <= a["percentage_used"]:
+        return None, None
+    return a, b
 
 
 def first_and_latest(db, machine_id):
@@ -64,7 +81,7 @@ def fleet_estimate(db):
     S.ensure(db)
     vals = []
     for (mid,) in db.execute("SELECT DISTINCT machine_id FROM ssd_samples").fetchall():
-        per, cap = _per_pct(*first_and_latest(db, mid)), capacity(db, mid)
+        per, cap = _per_pct(*wear_span(db, mid)), capacity(db, mid)
         if per and cap:
             vals.append(per / (cap / 1e12))
     if not vals:
@@ -74,19 +91,20 @@ def fleet_estimate(db):
     return {"bytes_per_pct_per_tb": vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2, "macs": len(vals)}
 
 
-def projection(first, latest, bytes_per_day, fleet=None, capacity_bytes=None):
+def projection(span, latest, bytes_per_day, fleet=None, capacity_bytes=None):
     """{"state": "not enough data" | "ok" | "no writes", "tb_per_pct", "days_to_100", "basis": "own" | "fleet" | None, "why"}.
-    A Mac whose own wear has not moved uses `fleet` (from fleet_estimate) scaled by its `capacity_bytes`: basis "fleet"."""
+    `span` is wear_span's pair and `latest` the newest sample. A Mac without its own span uses `fleet` (from fleet_estimate)
+    scaled by its `capacity_bytes`: basis "fleet"."""
     out = {"state": "not enough data", "tb_per_pct": None, "days_to_100": None, "basis": None, "why": None}
-    if not first or not latest:
+    if not latest:
         return out
-    per_pct = _per_pct(first, latest)
+    per_pct = _per_pct(*span) if span else None
     if per_pct is not None:
         out["basis"] = "own"
     elif latest.get("percentage_used") is None:
         return out
     elif not fleet:
-        out["why"] = "no Mac's wear has moved yet"
+        out["why"] = "no Mac's wear has moved two whole percents yet"
         return out
     elif not capacity_bytes or capacity_bytes < MIN_CAPACITY:
         out["why"] = "this Mac's drive size is not known yet"
@@ -165,8 +183,9 @@ def overview(db, machine_id, now):
     first, latest = first_and_latest(db, machine_id)
     rate = (out["gb_per_day_30"] or 0) * 1e9
     cap = capacity(db, machine_id)
-    own = _per_pct(first, latest) is not None
-    proj = projection(first, latest, rate, None if own else fleet_estimate(db), cap)
+    span = wear_span(db, machine_id)
+    own = _per_pct(*span) is not None
+    proj = projection(span, latest, rate, None if own else fleet_estimate(db), cap)
     health = None
     if latest:
         health = {k: latest[k] for k in S.HEALTH if k not in ("bytes_written_life",)}
