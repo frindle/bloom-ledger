@@ -115,7 +115,7 @@
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 
   function alertText(a) {
-    const who = a.machine_id;
+    const who = a.name || a.machine_id;
     if (a.alert === "machine-silent") return `${who} has sent nothing for ${ago(a.age_s)}.`;
     if (a.alert === "ring-snapshot-stale") return a.age_s == null ? `${who} has never sent a ring snapshot.`
       : `${who}'s last ring snapshot is ${ago(a.age_s)} old. Run the archive before the ring rolls off.`;
@@ -153,7 +153,7 @@
     let saved = null;
     try { saved = sessionStorage.getItem(KEY); } catch (e) { saved = null; }
     if (!ids.includes(current)) current = ids.includes(saved) ? saved : ids[0] || null;
-    sel.replaceChildren(...ids.map(id => el("option", { value: id, text: id })));
+    sel.replaceChildren(...summary.machines.map(m => el("option", { value: m.id, text: m.name || m.id })));
     if (current) sel.value = current;
     document.getElementById("empty").hidden = ids.length > 0;
   }

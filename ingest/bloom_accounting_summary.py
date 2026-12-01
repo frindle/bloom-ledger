@@ -22,6 +22,10 @@ def build(db, today, period, machine=None):
     rows = RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, machine, settings)
     t = RP.totals(rows)
     entries = [e for e in AE.all_entries(db, start, end) if machine is None or e["machine_id"] in (None, machine)]
+    import bloom_machine_profiles as MPR
+    names = MPR.names(db)
+    for e in entries:   # the table shows the name set in Settings
+        e["machine_name"] = names.get(e["machine_id"], e["machine_id"]) if e["machine_id"] else None
     not_set = []
     not_set.extend(k for k in RATE_KEYS if settings.get(k) is None)
     leased = machine is None or machine == settings.get("m5_machine_id")

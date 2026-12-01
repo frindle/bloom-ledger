@@ -10,7 +10,7 @@ import time
 
 import bloom_accounting_owner as OWN
 
-TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors")
+TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors")
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS power_minutes (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, wh REAL, interval_s REAL,"
@@ -30,9 +30,13 @@ _DDL = (
     " sbx_gpu_ms INTEGER, own_cpu_ms INTEGER, own_cpu_mj INTEGER, own_gpu_ms INTEGER, sys_gpu_ms INTEGER,"
     " cpu_mj INTEGER, gpu_mj INTEGER, dbk_local INTEGER, PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, micro_usd INTEGER NOT NULL,"
-    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT)",
+    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT, owner_method TEXT)",
+    "CREATE TABLE IF NOT EXISTS sandbox_attempts (machine_id TEXT NOT NULL, attempt_id TEXT NOT NULL, seen_ts INTEGER, bytes INTEGER,"
+    " PRIMARY KEY (machine_id, attempt_id))",
+    "CREATE INDEX IF NOT EXISTS sandbox_attempts_id ON sandbox_attempts (attempt_id)",
     "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
     "CREATE INDEX IF NOT EXISTS earnings_ts ON earnings (ts)",
+    "CREATE INDEX IF NOT EXISTS earnings_job ON earnings (job_id)",
     # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
     "CREATE TABLE IF NOT EXISTS dbk_machines (dbk_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS account_totals (at TEXT PRIMARY KEY, count INTEGER, total_micro_usd INTEGER,"
@@ -61,6 +65,8 @@ def create_schema(db):
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
         db.execute("ALTER TABLE power_minutes ADD COLUMN sandbox_jobs INTEGER NOT NULL DEFAULT 0")
+    if "owner_method" not in [r[1] for r in db.execute("PRAGMA table_info(earnings)")]:   # how a Sandbox payment was placed
+        db.execute("ALTER TABLE earnings ADD COLUMN owner_method TEXT")
     for t in ("power_minutes", "net_bridge"):      # net_scope (2026-11-19): NULL on rows stored before = all traffic incl. LAN
         if "net_scope" not in [r[1] for r in db.execute(f"PRAGMA table_info({t})")]:
             db.execute(f"ALTER TABLE {t} ADD COLUMN net_scope TEXT")
@@ -76,6 +82,7 @@ def reset(db):
 _ROUTES = (
     (re.compile(r"^power/power-log-\d{4}-\d{2}\.csv\Z"), "power"),
     (re.compile(r"^power/sandbox-jobs-[a-z]*-?\d{4}-\d{2}\.csv\Z"), "sandbox"),
+    (re.compile(r"^sandbox-attempts/receipts\.csv\Z"), "attempts"),
     (re.compile(r"^power/net-bytes-\d{4}-\d{2}\.csv\Z"), "net"),
     (re.compile(r"^power/usage-\d{4}-\d{2}\.csv\Z"), "usage"),
     (re.compile(r"^earnings-archive/totals\.jsonl\Z"), "totals"),
@@ -393,6 +400,32 @@ def store_sandbox(db, machine_id, payload):
     return span
 
 
+SANDBOX_JOB_PREFIX = "sandbox:sbx_"
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+def store_attempts(db, machine_id, payload):
+    """Receipt rows (seen_utc,attempt_id,bytes) from a Mac's Sandbox agent log -> sandbox_attempts (this Mac served the run).
+    Returns the span (lo, hi) of the Sandbox payments those runs were paid by, or (None, None): the caller places them."""
+    span = [None, None]
+    for ln in payload.splitlines():
+        a = ln.strip().split(",")
+        if len(a) != 3 or not _UUID.match(a[1].lower()):
+            continue
+        try:
+            seen = int(dt.datetime.fromisoformat(a[0].replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            seen = None
+        nbytes = int(a[2]) if a[2].isdigit() else None
+        db.execute("INSERT OR IGNORE INTO sandbox_attempts (machine_id, attempt_id, seen_ts, bytes) VALUES (?, ?, ?, ?)",
+                   (machine_id, a[1].lower(), seen, nbytes))
+        r = db.execute("SELECT ts FROM earnings WHERE job_id = ?", (SANDBOX_JOB_PREFIX + a[1].lower(),)).fetchone()
+        if r:
+            _widen(span, r[0])
+    db.commit()
+    return span
+
+
 def apply_sandbox_bridge(db, scope=None):
     where, args = _scope_sql(scope)
     db.execute("UPDATE power_minutes SET sandbox_jobs = (SELECT b.jobs FROM sandbox_bridge b WHERE b.machine_id = power_minutes.machine_id"
@@ -541,6 +574,11 @@ def _index_new(db, root, turns, on_change):
                 apply_net_bridge(db, scope)
                 apply_usage_bridge(db, scope)
                 on_change("power", machine_id, got[0], got[1])
+        elif kind == "attempts":
+            got = store_attempts(db, machine_id, text)
+            if got[0] is not None:   # the payments these runs earned are placed (exactly) below, whatever placed them before
+                _widen(span, got[0])
+                _widen(span, got[1])
         elif kind in ("sandbox", "net", "usage"):
             got = {"sandbox": store_sandbox, "net": store_net, "usage": store_usage}[kind](db, machine_id, text)
             if got[0] is not None:
