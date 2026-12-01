@@ -1,6 +1,8 @@
 """Client self-update (stdlib only). The logic behind bloom-update.py, kept importable so it can be tested without a Mac.
 
-An hourly check, only while Darkbloom has no request in flight:
+An hourly check, while Darkbloom has no request in flight. A Mac that has been busy at every check for BUSY_MAX_S
+(a Studio serving around the clock is never idle on the hour) updates anyway: step 4 restarts only the ledger's own jobs,
+never Darkbloom, so the only cost is a few seconds without power samples.
   1. GET <ledger>/v1/client/manifest (version + SHA-256 per file), then each changed file from /v1/client/files/<name>.
      The machine token goes in the Authorization header only: never in a URL, never printed or logged.
   2. The files are staged in client.stage (a copy of the current client, so local files such as control.json stay) and every
@@ -29,6 +31,7 @@ PROTECTED = ("install.json", "control.json", "ledger.json")    # the installer's
 STATE_FILE = "update-state.json"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
 STATE_STALE_S = 120.0
+BUSY_MAX_S = 6 * 3600.0     # busy at every hourly check for this long: update anyway
 MAX_FILE = 8 * 1024 * 1024
 TIMEOUT_S = 30
 
@@ -216,11 +219,29 @@ def write_state(app, d):
     os.replace(tmp, p)
 
 
+def busy_ok(app, idle_now, now=None):
+    """True when this check may go on: Darkbloom is idle, or it has been busy at every check for BUSY_MAX_S. The first busy
+    check is remembered in update-state.json (busy_since); an idle check forgets it."""
+    now = time.time() if now is None else now
+    st = read_state(app)
+    since = st.get("busy_since")
+    if idle_now:
+        if since is not None:
+            st.pop("busy_since", None)
+            write_state(app, st)
+        return True
+    if not isinstance(since, (int, float)) or since > now:
+        st["busy_since"] = now
+        write_state(app, st)
+        return False
+    return now - since >= BUSY_MAX_S
+
+
 def run(app, home, agents_dir, fetch_manifest, download, healthy, restart, report, idle, python="python3", force=False):
     """One update check. Returns "idle-wait", "current", "updated", "failed" or "skipped". Never raises."""
     app = Path(app)
     client = app / "client"
-    if not idle():
+    if not busy_ok(app, idle()):
         return "idle-wait"
     try:
         version, files = parse_manifest(fetch_manifest())
