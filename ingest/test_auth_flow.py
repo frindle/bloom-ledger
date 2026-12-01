@@ -144,7 +144,7 @@ def _migrated(web):
     import bloom_migrate as MIG
     web.db.execute("CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT, ts INTEGER, micro_usd INTEGER, kind TEXT, model TEXT,"
                    " job_id TEXT, completion_tokens INTEGER, source_machine TEXT)")
-    web.db.execute("INSERT INTO earnings VALUES ('L1', 1791900000, 5, 'inference', 'm', 'j', 0, 'm1')")
+    web.db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine) VALUES ('L1', 1791900000, 5, 'inference', 'm', 'j', 0, 'm1')")
     MIG.run(web.db, lambda m: None)
 
 

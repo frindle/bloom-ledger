@@ -5,6 +5,7 @@ import datetime as dt
 from zoneinfo import ZoneInfo
 
 import bloom_accounting_rates as RT
+import bloom_accounting_index as IX
 import bloom_accounting_writeoff as WO
 from bloom_accounting_index import NET_COLUMNS, USAGE_COLUMNS
 
@@ -101,7 +102,7 @@ def day_rows(db, day_tz, start, end, machine=None, settings=None, cost=None):
 
     Days are cut in `day_tz` (normally UTC); each minute's price is read in rate_zone(settings), the local clock.
 
-    `machine` (optional) limits to earnings whose source_machine matches. A stream's power cost is the cost of the
+    `machine` (optional) limits to earnings that machine earned (IX.EARN_MACHINE_SQL: its owner, else its uploader). A stream's power cost is the cost of the
     minutes that stream was working; idle and other-work minutes stay in the day's total cost only.
     `cost` (optional) is minute_costs(settings), shared by calls over the same minutes with the same settings."""
     lo, hi = ts_bounds(day_tz, start, end)
@@ -109,7 +110,7 @@ def day_rows(db, day_tz, start, end, machine=None, settings=None, cost=None):
     sql = "SELECT ts, micro_usd, completion_tokens, kind FROM earnings WHERE ts >= ? AND ts < ?"
     args = [lo, hi]
     if machine:
-        sql += " AND source_machine = ?"
+        sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
         args.append(machine)
     days = {}
     zone = ZoneInfo(day_tz)
@@ -174,7 +175,7 @@ def day_detail(db, day_tz, date, machine=None, settings=None):
     sql = "SELECT ts, micro_usd, completion_tokens, kind, model, job_id FROM earnings WHERE ts >= ? AND ts < ?"
     args = [lo, hi]
     if machine:
-        sql += " AND source_machine = ?"
+        sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
         args.append(machine)
     hours = [{"hour": h, "wh": 0.0, "cost_micro": 0 if settings else None, "earned_micro": 0, "gpu_micro": 0,
               "sandbox_micro": 0, "gpu": 0, "sandbox": 0, "other": 0, "idle": 0, "gap": 0} for h in range(24)]

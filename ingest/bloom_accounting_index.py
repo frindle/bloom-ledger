@@ -7,7 +7,9 @@ import os
 import json
 import re
 
-TABLES = ("power_minutes", "sandbox_bridge", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors")
+import bloom_accounting_owner as OWN
+
+TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors")
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS power_minutes (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, wh REAL, interval_s REAL,"
@@ -27,7 +29,10 @@ _DDL = (
     " sbx_gpu_ms INTEGER, own_cpu_ms INTEGER, own_cpu_mj INTEGER, own_gpu_ms INTEGER, sys_gpu_ms INTEGER,"
     " cpu_mj INTEGER, gpu_mj INTEGER, dbk_local INTEGER, PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, micro_usd INTEGER NOT NULL,"
-    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT)",
+    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT)",
+    "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
+    # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
+    "CREATE TABLE IF NOT EXISTS dbk_machines (dbk_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS account_totals (at TEXT PRIMARY KEY, count INTEGER, total_micro_usd INTEGER,"
     " available_micro_usd INTEGER, withdrawable_micro_usd INTEGER)",
     "CREATE TABLE IF NOT EXISTS acct_cursor (machine_id TEXT NOT NULL, sha256 TEXT NOT NULL,"
@@ -37,7 +42,10 @@ _DDL = (
 )
 
 
-INDEX_VERSION = "6"  # bump to rebuild every derived table from the stored raw objects on next start
+INDEX_VERSION = "7"  # bump to rebuild every derived table from the stored raw objects on next start
+
+# The machine an earnings row belongs to: who earned it (bloom_accounting_owner) when known, else who uploaded it.
+EARN_MACHINE_SQL = "COALESCE(earnings.owner_machine, earnings.source_machine)"
 
 
 def create_schema(db):
@@ -105,8 +113,9 @@ def parse_earnings_line(line):
     jid = e.get("job_id")
     kind = "base" if e.get("model") == "base_reward" or str(jid).startswith("floor:") else ("sandbox" if (isinstance(e.get("model"), str) and e.get("model").startswith("sandbox:")) or str(jid).startswith("sandbox:") else "job")
     ctok = e.get("completion_tokens")
+    ids = {k: (e.get(k)[:128] if isinstance(e.get(k), str) and e.get(k) else None) for k in ("provider_id", "provider_key")}
     return {"ledger_id": lid, "ts": ts, "micro_usd": amt, "kind": kind, "model": e.get("model"), "job_id": jid,
-            "completion_tokens": ctok if isinstance(ctok, int) and not isinstance(ctok, bool) else 0}
+            "completion_tokens": ctok if isinstance(ctok, int) and not isinstance(ctok, bool) else 0, **ids}
 
 
 def ingest_from_ts():
@@ -139,7 +148,7 @@ def resolve_since(db, since_ts=None):
         return 0
 
 
-def store_earnings(db, machine_id, sha, payload, since_ts=None):
+def store_earnings(db, machine_id, sha, payload, since_ts=None, span=None):
     """Parse an earnings JSONL payload into the earnings table; returns (stored, bad)."""
     since_ts = resolve_since(db, since_ts)
     stored = bad = 0
@@ -151,10 +160,11 @@ def store_earnings(db, machine_id, sha, payload, since_ts=None):
             bad += 1
         elif row["ts"] >= since_ts:
             cur = db.execute("INSERT OR IGNORE INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens,"
-                             " source_machine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                             " source_machine, provider_id, provider_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (row["ledger_id"], row["ts"], row["micro_usd"], row["kind"], row["model"], row["job_id"],
-                              row["completion_tokens"], machine_id))
+                              row["completion_tokens"], machine_id, row["provider_id"], row["provider_key"]))
             stored += cur.rowcount
+            _widen(span, row["ts"])
     if bad:
         db.execute("INSERT OR REPLACE INTO acct_parse_errors (machine_id, sha256, n) VALUES (?, ?, ?)", (machine_id, sha, bad))
     db.commit()
@@ -303,12 +313,20 @@ def parse_power_line(line, columns):
                 "dbk_state": r.get("dbk_state", ""), "other_work": other_work_flag(ts, r),
                 "tokens_delta": int(float(r.get("tokens_delta") or 0)),
                 "sandbox_jobs": max(0, int(float(r.get("sandbox_jobs") or 0))), "active_frac": active_frac(r),
+                "dbk_id": (r.get("machine_id") or "").strip()[:64] or None,
                 **{c: net_bytes(r, c) for c in NET_COLUMNS}}
     except (KeyError, ValueError):
         return None
 
 
-def store_power(db, machine_id, sha, path, offset, payload, since_ts=None):
+def _widen(span, ts):
+    """Grow span [lo, hi] (a list, or None to skip) to cover ts."""
+    if span is not None:
+        span[0] = ts if span[0] is None else min(span[0], ts)
+        span[1] = ts if span[1] is None else max(span[1], ts)
+
+
+def store_power(db, machine_id, sha, path, offset, payload, since_ts=None, span=None):
     """Parse a power CSV increment into power_minutes; returns (stored, bad). Header comes from the offset-0 object."""
     db.execute("CREATE TABLE IF NOT EXISTS acct_headers (machine_id TEXT NOT NULL, path TEXT NOT NULL, header TEXT NOT NULL,"
                " PRIMARY KEY (machine_id, path))")
@@ -321,6 +339,7 @@ def store_power(db, machine_id, sha, path, offset, payload, since_ts=None):
     hdr = db.execute("SELECT header FROM acct_headers WHERE machine_id = ? AND path = ?", (machine_id, path)).fetchone()
     cols = power_columns(hdr[0]) if hdr else LEGACY_POWER_COLUMNS
     stored = bad = 0
+    dbk_ids = set()
     for ln in lines:
         r = parse_power_line(ln, cols)
         if r is None:
@@ -332,6 +351,10 @@ def store_power(db, machine_id, sha, path, offset, payload, since_ts=None):
                              (machine_id, r["ts"], r["wh"], r["interval_s"], r["power_ok"], r["dbk_state"],
                               r["other_work"], r["tokens_delta"], r["sandbox_jobs"], r["active_frac"], *[r[c] for c in NET_COLUMNS]))
             stored += cur.rowcount
+            _widen(span, r["ts"])
+            if r["dbk_id"] and r["dbk_id"] not in dbk_ids:
+                dbk_ids.add(r["dbk_id"])
+                db.execute("INSERT OR REPLACE INTO dbk_machines (dbk_id, machine_id) VALUES (?, ?)", (r["dbk_id"], machine_id))
     if bad:
         db.execute("INSERT OR REPLACE INTO acct_parse_errors (machine_id, sha256, n) VALUES (?, ?, ?)", (machine_id, sha, bad))
     db.commit()
@@ -418,6 +441,7 @@ def apply_usage_bridge(db):
 def index_new(db, root):
     """Parse every not-yet-parsed `log` object into the derived tables; returns the number of objects handled."""
     n = 0
+    span = [None, None]
     rows = db.execute("SELECT machine_id, sha256 FROM objects WHERE kind = 'log' ORDER BY received_at, rowid").fetchall()
     for machine_id, sha in rows:
         if is_parsed(db, machine_id, sha):
@@ -434,11 +458,11 @@ def index_new(db, root):
         text = body.decode("utf-8", "replace")
         kind = route(path)
         if kind == "earnings":
-            store_earnings(db, machine_id, sha, text)
+            store_earnings(db, machine_id, sha, text, span=span)
         elif kind == "totals":
             store_totals(db, text)
         elif kind == "power":
-            store_power(db, machine_id, sha, path, offset, text)
+            store_power(db, machine_id, sha, path, offset, text, span=span)
             apply_sandbox_bridge(db)
             apply_net_bridge(db)
             apply_usage_bridge(db)
@@ -450,4 +474,8 @@ def index_new(db, root):
             store_usage(db, machine_id, text)
         mark_parsed(db, machine_id, sha)
         n += 1
+    if span[0] is not None:
+        # New jobs or new busy minutes can change who earned anything near them; a connection spans hours, so re-decide
+        # every connection with an entry within a day of what came in.
+        OWN.attribute(db, span[0] - 86400, span[1] + 86400)
     return n
