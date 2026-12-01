@@ -4,6 +4,9 @@
 #   curl -fsSL http://<ledger>:8787/install.sh | sh -s -- --pair <code>
 # Options:
 #   --pair CODE     pair this Mac (the code from Settings; single use, 30 minutes). Without it you are asked.
+#   --upgrade       refresh this Mac's client with the token it already holds (Keychain + ledger.json): no pairing code.
+#                   For a Mac installed before the self-updater existed. Refused, before anything is changed, unless the
+#                   ledger accepts the stored token. Keeps the earnings option from install.json when --earnings is not given
 #   --server URL    the ledger's address, when you downloaded this file by hand instead of from the ledger
 #   --bloomgauge / --no-bloomgauge   answer the optional BloomGauge question up front (default: asked once, or skipped)
 #   --earnings      also archive this Mac's Darkbloom earnings (one Mac per Darkbloom account is enough)
@@ -28,13 +31,14 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update"
-CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --upgrade) UPGRADE=1; shift ;;
     --pair) [ $# -ge 2 ] || die "--pair needs the code from Settings"; CODE="$2"; shift 2 ;;
     --server) [ $# -ge 2 ] || die "--server needs the ledger address, like http://192.168.1.20:8787"; SERVER="$2"; shift 2 ;;
     --bloomgauge) BG=yes; shift ;;
@@ -102,7 +106,7 @@ if [ -z "$BASE" ]; then
   case "$BASE" in http://*|https://*) ;; *) die "no ledger address. Rerun with --server http://<ledger>:8787 --pair <code>, or copy the command from the ledger's Setup page" ;; esac
 fi
 BASE=${BASE%/}
-if [ -z "$CODE" ]; then ask CODE "Pairing code (from the ledger's Setup page):"; fi
+if [ "$UPGRADE" = 1 ]; then CODE=""; elif [ -z "$CODE" ]; then ask CODE "Pairing code (from the ledger's Setup page):"; fi
 # The shipper talks to a private address or a hostname, never a public IP literal. Checked before pairing so a code is never used up.
 BASE_HOST=${BASE#*://}; BASE_HOST=${BASE_HOST%%/*}; BASE_HOST=${BASE_HOST%%:*}
 acceptable_host "$BASE_HOST" || die "'$BASE_HOST' is not a private address or a hostname: use the ledger's LAN address or name, e.g. curl -fsSL http://192.168.1.20:8787/install.sh | sh -s -- --pair <code> (Settings > Add a machine shows the exact command)"
@@ -112,7 +116,7 @@ case "$BASE" in
       case "$BASE_HOST" in localhost|*.local) ;; *) die "'$BASE_HOST' over plain http: the token would cross the network unencrypted. Use https://, a private IP address, or a .local name" ;; esac
     fi ;;
 esac
-printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9_-]{12,64}$' || die "pass --pair <code> from Settings > Add a machine"
+[ "$UPGRADE" = 1 ] || printf '%s' "$CODE" | grep -Eq '^[A-Za-z0-9_-]{12,64}$' || die "pass --pair <code> from Settings > Add a machine"
 
 curl -fsS -m 10 -o /dev/null "$BASE/v1/hello" || die "can't reach the ledger at $BASE: check the address, that the Mac is on the same network (or VPN), and that the server is running"
 URL=${BASE%/}
@@ -155,6 +159,35 @@ if [ -z "$PY" ]; then
   PY="$APP/python/bin/python3"
 fi
 
+MID=""
+if [ "$UPGRADE" = 1 ]; then
+  # The token this Mac already holds proves it is paired: the ledger must accept it before any file is touched. It is read from
+  # the Keychain inside Python and sent in the Authorization header only, never in an argument, a URL or the output.
+  [ "$EARNINGS" = 1 ] || ! grep -q '"earnings": *true' "$APP/install.json" 2>/dev/null || EARNINGS=1
+  MID=$("$PY" - "$DBK/ledger.json" "$URL" <<'PYEOF'
+import json, re, subprocess, sys, urllib.request
+cfg_path, url = sys.argv[1], sys.argv[2]
+try:
+    mid = json.load(open(cfg_path)).get("machine_id")
+except (OSError, ValueError, AttributeError):
+    mid = None
+if not (isinstance(mid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", mid)):
+    sys.exit("bloom-ledger: --upgrade needs a Mac that is already paired (no machine id in ledger.json): use --pair <code>")
+r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "bloom-ledger-ingest", "-a", mid, "-w"],
+                   text=True, capture_output=True)
+token = r.stdout.strip()
+if r.returncode != 0 or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{16,512}", token):
+    sys.exit("bloom-ledger: --upgrade found no saved token in the login Keychain: use --pair <code>")
+req = urllib.request.Request(url + "/v1/client/manifest", headers={"Authorization": "Bearer " + token})
+try:
+    urllib.request.urlopen(req, timeout=15).read(1)
+except Exception:
+    sys.exit("bloom-ledger: the ledger did not accept this Mac's saved token: use --pair <code> from Settings")
+print(mid)
+PYEOF
+  ) || exit 1
+fi
+
 say "downloading the client from $BASE"
 curl -fsSL "$BASE/client.tar.gz" -o "$TMP/client.tar.gz" || die "client download failed"
 tar -xzf "$TMP/client.tar.gz" -C "$TMP"
@@ -174,6 +207,7 @@ if [ "$AUTO_SWITCH" = 1 ]; then
   say "automatic model switching is allowed on this Mac (turn it on per Mac in the ledger; it stays off until you do)"
 fi
 
+if [ "$UPGRADE" != 1 ]; then
 say "pairing"
 curl -fsS -X POST -H 'Content-Type: application/json' --data "{\"code\":\"$CODE\"}" "$BASE/v1/pair" -o "$TMP/pair.json" \
   || die "pairing failed: the code may be used or expired (make a new one with New token in Settings)"
@@ -207,6 +241,7 @@ print(mid)
 PYEOF
 ) || exit 1
 rm -f "$TMP/pair.json"
+fi
 
 # macmon (power sensor reader, no root). One in Homebrew's folders is used as it is; otherwise the pinned release
 # binary (checked by SHA-256) goes into $APP/bin, where the sampler and the doctor also look. Homebrew is not needed.
