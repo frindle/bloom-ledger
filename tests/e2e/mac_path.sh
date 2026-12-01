@@ -55,7 +55,7 @@ curl -fsSL "$BASE/install.sh" -o "$WORK/install.sh" && ok "install.sh is served"
 grep -q '@@LEDGER_BASE@@' "$WORK/install.sh" && bad "install.sh has its address filled in" || ok "install.sh has its address filled in"
 sh "$WORK/install.sh" --pair "$CODE" 2>&1 | tee "$WORK/client-install.txt"
 [ "${PIPESTATUS[0]}" = 0 ] && ok "install.sh exit 0" || bad "install.sh exit 0"
-for j in power archive ship manifest find now; do
+for j in power archive ship manifest find now update; do
   launchctl print "gui/$UIDN/dev.bloom-ledger.$j" >/dev/null 2>&1 && ok "client job $j loaded" || bad "client job $j loaded"
 done
 security find-generic-password -s bloom-ledger-ingest -a mac-ci >/dev/null 2>&1 && ok "token is in the Keychain" || bad "token is in the Keychain"
@@ -84,7 +84,7 @@ must "client doctor passes after reinstall" "$APP/python/bin/python3" "$APP/clie
 step "7 uninstall the client"
 mkdir -p "$APP/old-launchagents" && echo keep > "$APP/old-launchagents/com.example.bloom-power-log.plist"
 must "install.sh --uninstall" sh "$WORK/install.sh" --uninstall
-for j in power archive ship manifest find now earnings; do
+for j in power archive ship manifest find now earnings update; do
   launchctl print "gui/$UIDN/dev.bloom-ledger.$j" >/dev/null 2>&1 && bad "client job $j gone" || ok "client job $j gone"
 done
 # every dev.bloom-ledger.* plist except the server's own (the old glob [!s]* also skipped the ship job's)

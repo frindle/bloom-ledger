@@ -7,6 +7,7 @@ import sqlite3
 
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
+import bloom_client_update as CU
 
 STALE_S = 180
 MAX_BODY = 16384
@@ -123,6 +124,10 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
         local = LW.local_state(db, now, ids, day0, fresh)
     except sqlite3.OperationalError:   # no minutes table yet
         local = {}
+    try:
+        client = CU.status_for(db, ids)
+    except sqlite3.OperationalError:
+        client = {}
     out = []
     for mid in ids:
         at, snap = got.get(mid, (None, None))
@@ -142,5 +147,5 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
                 notes = []
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
-                    "today": money.get(mid), "local_work": local.get(mid), "notices": notes})
+                    "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid)})
     return {"at": now, "stale_after_s": STALE_S, "machines": out}

@@ -249,6 +249,12 @@ def now_js():
     for (const n of ns) box.appendChild(el("span", "unotice-i" + (n.level === "alert" ? " bad" : ""), n.text));
     return box;
   }
+  // This Mac's client version, whether it is current, and "updating" or "update failed: why" (self-update).
+  function clientLine(m) {
+    const c = m.client;
+    if (!c || !c.text) return null;
+    return el("span", "usub uclient" + (c.state === "failed" ? " bad" : ""), c.text);
+  }
   function sub(text) { return text ? el("span", "usub", text) : null; }
   function trace(st) {
     const rows = ((st && st.trace) || []).filter(r => r[0] != null);
@@ -389,7 +395,7 @@ def now_js():
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
     const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
     btn.append(who,
-      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m)]),
+      cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m), clientLine(m)]),
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
@@ -1160,6 +1166,7 @@ def style_block():
         '  .usub { display: block; color: var(--muted); font-size: var(--small); line-height: 1.4; text-wrap: pretty; }\n'
         '  .umodel { display: block; font-weight: 650; } .umodel.quiet { font-weight: 400; color: var(--muted); }\n'
         '  .uact { display: flex; align-items: baseline; gap: .4rem; } .uact.bad { color: var(--missing); font-weight: 600; }\n'
+        '  .uclient { display: block; } .uclient.bad { color: var(--waiting); font-weight: 600; }\n'
         '  .unotice { display: block; } .unotice-i { display: block; color: var(--waiting); margin-top: 2px; } .unotice-i.bad { font-weight: 600; }\n'
         '  .ulocal { color: var(--ink); } .ulocal-t { font-weight: 600; color: var(--waiting); }\n'
         '  .light { flex: none; width: .55rem; height: .55rem; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--muted); }\n'

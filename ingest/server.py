@@ -27,6 +27,7 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -66,6 +67,7 @@ import bloom_integrations as IG  # noqa: E402
 import decimal  # noqa: E402
 import bloom_doctor as DOC  # noqa: E402
 import bloom_alerts as AL  # noqa: E402
+import bloom_client_update as CU  # noqa: E402
 import bloom_daily_push as DP  # noqa: E402
 import bloom_digest as DG  # noqa: E402
 import bloom_ingest as I  # noqa: E402
@@ -246,6 +248,19 @@ class Handler(BaseHTTPRequestHandler):
                 data = ST.build(self.server.db, ROOT, now, ids, self.server_version, AU.auth_mode(self.server.db), ACF.ACCOUNTING_TZ,
                                 MIG.export_api_enabled(self.server.db), rate_timezone=rate_tz)
             self.reply(200, data)
+            return True
+        if path == "/v1/client/manifest" or path.startswith("/v1/client/files/"):
+            mid = I.token_machine(self.headers, I.load_tokens(TOKENS_PATH, MACHINES_PATH))   # the header only, never the URL
+            if mid is None:
+                self.reply(401, {"error": "unknown token"})
+            elif path == "/v1/client/manifest":
+                self.reply(200, CU.manifest())
+            else:
+                data = CU.file_bytes(urllib.parse.unquote(path[len("/v1/client/files/"):]))
+                if data is None:
+                    self.reply(404, {"error": "not found"})
+                else:
+                    self.send_bytes("application/octet-stream", data)
             return True
         if path == "/v1/whoami":
             auth = self.headers.get("Authorization", "")
@@ -609,6 +624,23 @@ class Handler(BaseHTTPRequestHandler):
                         IFX.queue_status(self.server.db, mid, int(time.time()))
                     except Exception as e:  # noqa: BLE001 - the optional Influx copy must never fail a status post
                         log(f"influx status point skipped {type(e).__name__}")
+            self.reply(code, obj)
+        elif self.path == "/v1/client/report":
+            try:
+                n = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                n = -1
+            if n < 0 or n > CU.MAX_BODY:
+                self.reply(413 if n > CU.MAX_BODY else 411, {"error": "bad length"})
+                self.close_connection = True
+                return
+            body = self.rfile.read(n)
+            mid = I.token_machine(self.headers, I.load_tokens(TOKENS_PATH, MACHINES_PATH))
+            if mid is None:
+                self.reply(401, {"error": "unknown token"})
+                return
+            with DB_LOCK:
+                code, obj = CU.report(self.server.db, mid, body, time.time())
             self.reply(code, obj)
         elif self.path == "/v1/fleet/control":
             denied = self.write_denied()
