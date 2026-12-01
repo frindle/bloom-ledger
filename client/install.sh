@@ -7,6 +7,9 @@
 #   --server URL    the ledger's address, when you downloaded this file by hand instead of from the ledger
 #   --bloomgauge / --no-bloomgauge   answer the optional BloomGauge question up front (default: asked once, or skipped)
 #   --earnings      also archive this Mac's Darkbloom earnings (one Mac per Darkbloom account is enough)
+#   --auto-switch   let the ledger switch this Mac's Darkbloom model (writes control.json next to the client). Off unless
+#                   given, and still needs the per-Mac switch in the ledger. Switches only with `darkbloom switch --model`,
+#                   only when idle, at most once per 30 minutes (no daily cap). Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -25,7 +28,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now"
-CODE="" SERVER="" BG="" EARNINGS=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -37,6 +40,7 @@ while [ $# -gt 0 ]; do
     --bloomgauge) BG=yes; shift ;;
     --no-bloomgauge) BG=no; shift ;;
     --earnings) EARNINGS=1; shift ;;
+    --auto-switch) AUTO_SWITCH=1; shift ;;
     --replace-old) REPLACE_OLD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-data) DELETE_DATA=1; shift ;;
@@ -161,6 +165,10 @@ mv "$TMP/bloom-ledger-client" "$APP/client.new"
 rm -rf "$APP/client"
 mv "$APP/client.new" "$APP/client"
 BIN="$APP/client"
+if [ "$AUTO_SWITCH" = 1 ]; then
+  printf '%s\n' '{"auto_switch": true}' > "$BIN/control.json"
+  say "automatic model switching is allowed on this Mac (turn it on per Mac in the ledger; it stays off until you do)"
+fi
 
 say "pairing"
 curl -fsS -X POST -H 'Content-Type: application/json' --data "{\"code\":\"$CODE\"}" "$BASE/v1/pair" -o "$TMP/pair.json" \
