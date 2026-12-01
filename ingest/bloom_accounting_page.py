@@ -129,7 +129,7 @@ def live_js():
     if (sb && !sb.error) return [sb.hosts.map(h => (h.name || "host") + ": " + (h.online ? h.mode || "online" : "offline") +
       ", " + (h.running || 0) + " running").join("; "), sb.hosts.some(h => !h.online)];
     const jobs = mac.filter(m => m.sandbox_jobs != null);
-    if (jobs.length) return [jobs.map(m => m.machine_id + ": " + m.sandbox_jobs + " running (from the Mac)").join("; "), false];
+    if (jobs.length) return [jobs.map(m => (m.name || m.machine_id) + ": " + m.sandbox_jobs + " running (from the Mac)").join("; "), false];
     return [(sb && sb.error) || "unknown", true];
   }
   async function tick() {
@@ -143,7 +143,7 @@ def live_js():
     dl.replaceChildren();
     const [dbt, dbBad] = darkbloom(d.darkbloom); line("Darkbloom", dbt, dbBad);
     const [sbt, sbBad] = sandbox(d.sandbox, mac); line("Sandbox", sbt, sbBad);
-    if (mac.length) for (const m of mac) line(mac.length > 1 ? "Power, " + m.machine_id : "Power",
+    if (mac.length) for (const m of mac) line(mac.length > 1 ? "Power, " + (m.name || m.machine_id) : "Power",
       (m.watts == null ? "not measured" : m.watts + " W") + ", " + ago(m.age_s) + (m.stale ? " (the Mac has stopped reporting)" : ""), m.stale);
     else line("Power", "no reports from the Mac yet", true);
     const keyless = d.darkbloom && d.darkbloom.error === "no API key saved";
@@ -524,7 +524,7 @@ def script_js():
         tr.appendChild(el("td", e.kind));
         tr.appendChild(el("td", e.category));
         tr.appendChild(el("td", "$" + (e.amount_cents / 100).toFixed(2), "num"));
-        tr.appendChild(el("td", e.machine_id !== null ? e.machine_id : "All"));
+        tr.appendChild(el("td", e.machine_id !== null ? (e.machine_name || e.machine_id) : "All"));
         tr.appendChild(el("td", e.note || ""));
         tr.appendChild(el("td", e.vendor || ""));
         tr.appendChild(el("td", e.purpose || ""));
@@ -817,9 +817,9 @@ def script_js():
       } else {
         for (const a of alerts) {
           let txt;
-          if (a.alert === "machine-silent") txt = a.machine_id + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
-          else if (a.alert === "ring-snapshot-stale") txt = a.machine_id + " has an old ring snapshot.";
-          else txt = a.machine_id + ": " + a.alert;
+          if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
+          else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
+          else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
         }
       }
@@ -843,7 +843,7 @@ def script_js():
       for (const m of machines) {
         const opt = document.createElement("option");
         opt.setAttribute("value", m.id);
-        opt.textContent = m.id;
+        opt.textContent = m.name || m.id;
         sel.appendChild(opt);
       }
       sel.value = selected;

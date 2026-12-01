@@ -23,9 +23,9 @@ def test_machine_silent_and_ring_stale(tmp_path):
                             ("mac-b", "log", NOW - 1800), ("mac-b", "usage", NOW - 10)])
     got = AL.evaluate_alerts(db, NOW)
     assert got == [
-        {"alert": "machine-silent", "machine_id": "mac-a", "age_s": 1801},
-        {"alert": "ring-snapshot-stale", "machine_id": "mac-a", "age_s": 43201},
-        {"alert": "ring-snapshot-stale", "machine_id": "mac-b", "age_s": None},
+        {"alert": "machine-silent", "machine_id": "mac-a", "name": "mac-a", "age_s": 1801},
+        {"alert": "ring-snapshot-stale", "machine_id": "mac-a", "name": "mac-a", "age_s": 43201},
+        {"alert": "ring-snapshot-stale", "machine_id": "mac-b", "name": "mac-b", "age_s": None},
     ], "exactly 1800 s is not silent; a machine with no archive-run ever is stale with age None"
 
 

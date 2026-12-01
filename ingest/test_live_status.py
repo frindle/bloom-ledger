@@ -78,7 +78,7 @@ def test_live_summarises_darkbloom_sandbox_and_power(tmp_path):
     (m,) = res["darkbloom"]["machines"]
     assert m["online"] and m["routing"] == "eligible" and m["decode_tps"] == 41.3 and m["pending"] == 2
     assert res["sandbox"]["hosts"][0]["running"] == 1
-    assert res["mac"] == [{"machine_id": "mac-a", "ts": 960, "age_s": 40, "stale": False, "watts": 150.0,
+    assert res["mac"] == [{"machine_id": "mac-a", "name": "mac-a", "ts": 960, "age_s": 40, "stale": False, "watts": 150.0,
                            "darkbloom_state": "serving", "sandbox_jobs": 1}]
     assert all(k == KEY for _, k in calls) and len(calls) == 2
     LV.live(tmp_path, [], 1010, get)
