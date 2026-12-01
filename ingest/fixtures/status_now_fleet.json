@@ -1,0 +1,1413 @@
+{
+ "at": 1796094437,
+ "stale_after_s": 180,
+ "machines": [
+  {
+   "machine_id": "studio-a",
+   "name": "Studio A",
+   "chip": "Mac Studio M5 Ultra 256GB",
+   "received_at": 1796094429,
+   "age_s": 8,
+   "stale": false,
+   "status": {
+    "v": 1,
+    "sent_at": "2026-12-01T03:07:09Z",
+    "darkbloom": {
+     "state": "serving",
+     "state_file": "ok",
+     "state_age_s": 2,
+     "inference_active": true,
+     "load_transition_active": false,
+     "version": "0.10.19",
+     "started_at": "2026-11-30T21:36:39Z",
+     "uptime_s": 19830,
+     "warm_models": [
+      "gemma-4-26b-qat-4bit"
+     ],
+     "serving": [
+      "gemma-4-26b-qat-4bit"
+     ],
+     "advertised": [
+      "gemma-4-26b-qat-4bit"
+     ],
+     "enabled_at_start": [
+      "gemma-4-26b-qat-4bit"
+     ],
+     "models": [
+      {
+       "model": "gemma-4-26b-qat-4bit",
+       "running": 3,
+       "state": "busy",
+       "waiting": 1
+      }
+     ],
+     "coordinator": {
+      "connected": true,
+      "since": "2026-12-01T01:25:06Z",
+      "last_request_at": "2026-12-01T03:06:58Z"
+     },
+     "lifecycle": "serving",
+     "model_switch": "switched",
+     "slots": [
+      {
+       "model": "gemma-4-26b-qat-4bit",
+       "state": null
+      }
+     ]
+    },
+    "memory": {
+     "total_gb": 256,
+     "gpu_active_gb": 24.1,
+     "free_for_load_gb": 180.2
+    },
+    "sampler": {
+     "ts": "2026-12-01T03:07:05Z",
+     "watts": 212.4,
+     "gpu_pct": 78.0,
+     "state": "serving",
+     "other_procs": [],
+     "sandbox_jobs": 0
+    },
+    "trace": [
+     [
+      142.3,
+      0.8,
+      0
+     ],
+     [
+      159.8,
+      0.8,
+      0
+     ],
+     [
+      175.3,
+      0.8,
+      0
+     ],
+     [
+      187.2,
+      0.8,
+      0
+     ],
+     [
+      194.1,
+      0.8,
+      0
+     ],
+     [
+      195.4,
+      0.8,
+      0
+     ],
+     [
+      190.8,
+      0.8,
+      0
+     ],
+     [
+      66.9,
+      0.24,
+      0
+     ],
+     [
+      62.6,
+      0.24,
+      0
+     ],
+     [
+      57.6,
+      0.24,
+      0
+     ],
+     [
+      52.2,
+      0.24,
+      0
+     ],
+     [
+      47.3,
+      0.24,
+      0
+     ],
+     [
+      43.2,
+      0.24,
+      0
+     ],
+     [
+      40.4,
+      0.24,
+      0
+     ],
+     [
+      89.1,
+      0.8,
+      0
+     ],
+     [
+      91.2,
+      0.8,
+      0
+     ],
+     [
+      99.0,
+      0.8,
+      0
+     ],
+     [
+      111.5,
+      0.8,
+      0
+     ],
+     [
+      127.4,
+      0.8,
+      0
+     ],
+     [
+      145.0,
+      0.8,
+      0
+     ],
+     [
+      162.3,
+      0.8,
+      0
+     ],
+     [
+      65.8,
+      0.24,
+      0
+     ],
+     [
+      69.2,
+      0.24,
+      0
+     ],
+     [
+      71.0,
+      0.24,
+      0
+     ],
+     [
+      71.1,
+      0.24,
+      0
+     ],
+     [
+      69.5,
+      0.24,
+      0
+     ],
+     [
+      66.3,
+      0.24,
+      0
+     ],
+     [
+      61.9,
+      0.24,
+      0
+     ],
+     [
+      147.2,
+      0.8,
+      0
+     ],
+     [
+      129.6,
+      0.8,
+      0
+     ],
+     [
+      113.3,
+      0.8,
+      0
+     ],
+     [
+      100.3,
+      0.8,
+      0
+     ],
+     [
+      91.9,
+      0.8,
+      0
+     ],
+     [
+      89.0,
+      0.8,
+      0
+     ],
+     [
+      92.1,
+      0.8,
+      0
+     ],
+     [
+      42.8,
+      0.24,
+      0
+     ],
+     [
+      46.7,
+      0.24,
+      0
+     ],
+     [
+      51.6,
+      0.24,
+      0
+     ],
+     [
+      56.9,
+      0.24,
+      0
+     ],
+     [
+      62.0,
+      0.24,
+      0
+     ],
+     [
+      66.4,
+      0.24,
+      0
+     ],
+     [
+      69.5,
+      0.24,
+      0
+     ],
+     [
+      195.1,
+      0.8,
+      0
+     ],
+     [
+      194.6,
+      0.8,
+      0
+     ],
+     [
+      188.3,
+      0.8,
+      0
+     ],
+     [
+      177.0,
+      0.8,
+      0
+     ],
+     [
+      161.8,
+      0.8,
+      0
+     ],
+     [
+      144.5,
+      0.8,
+      0
+     ],
+     [
+      127.0,
+      0.8,
+      0
+     ],
+     [
+      45.9,
+      0.24,
+      0
+     ],
+     [
+      42.2,
+      0.24,
+      0
+     ],
+     [
+      39.9,
+      0.24,
+      0
+     ],
+     [
+      39.3,
+      0.24,
+      0
+     ],
+     [
+      40.5,
+      0.24,
+      0
+     ],
+     [
+      43.3,
+      0.24,
+      0
+     ],
+     [
+      47.4,
+      0.24,
+      0
+     ],
+     [
+      132.6,
+      0.8,
+      0
+     ],
+     [
+      150.3,
+      0.8,
+      0
+     ],
+     [
+      167.1,
+      0.8,
+      0
+     ],
+     [
+      181.2,
+      0.8,
+      0
+     ]
+    ],
+    "host": {
+     "uptime_s": 23830,
+     "macos": "27.2.1",
+     "bloomgauge": false,
+     "chip": "Apple M5 Ultra",
+     "memory_gb": 256
+    },
+    "control": {
+     "enabled": true,
+     "state": "idle",
+     "waiting_for": null,
+     "target": null,
+     "last": {
+      "at": "2026-11-30T19:12:00Z",
+      "outcome": "switched",
+      "models": [
+       "gemma-4-26b-qat-4bit"
+      ],
+      "seconds": 188
+     },
+     "on_disk": [
+      "gemma-4-26b-qat-4bit",
+      "EigenLabs/Qwen3.8-27B-4bit-mtp",
+      "qwen3.5-35b-a3b"
+     ],
+     "slots": 2
+    }
+   },
+   "today": {
+    "earned_micro": 3120000,
+    "gpu_micro": 3120000,
+    "sandbox_micro": 0,
+    "cost_micro": 410000,
+    "net_micro": 2710000
+   },
+   "advice": {
+    "current": [
+     "gemma-4-26b-qat-4bit"
+    ],
+    "recommended": [
+     "gemma-4-26b-qat-4bit"
+    ],
+    "match": true,
+    "names": {
+     "qwen3.5-35b-a3b": "Qwen 3.5 35B",
+     "gemma-4-26b-qat-4bit": "Gemma 4 26B",
+     "qwen3.6-35b-a3b-vl-mtp-mxfp8": "Qwen 3.6 35B VL",
+     "EigenLabs/Qwen3.8-27B-4bit-mtp": "Qwen 3.8 27B",
+     "gpt-oss-20b": "GPT-OSS 20B"
+    },
+    "why": "Gemma 4 26B is the best-paying model for M5 Ultra Macs this week, and this Mac earns above the network median on it.",
+    "gain_micro_per_day": 0,
+    "basis": "blend",
+    "candidates": [
+     {
+      "model": "gemma-4-26b-qat-4bit",
+      "micro_per_day": 4780000,
+      "basis": "blend",
+      "fits": true,
+      "on_disk": true
+     },
+     {
+      "model": "EigenLabs/Qwen3.8-27B-4bit-mtp",
+      "micro_per_day": 1690000,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     },
+     {
+      "model": "qwen3.5-35b-a3b",
+      "micro_per_day": 160000,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     }
+    ],
+    "control": "auto",
+    "eta": {
+     "state": "ok",
+     "text": "Serving the recommended model",
+     "seconds": null
+    }
+   },
+   "use": {
+    "window_h": 24,
+    "minutes": 1438,
+    "busy_frac": 0.64,
+    "sandbox_frac": 0.0,
+    "sandbox_jobs_now": 0,
+    "earned_micro_per_day": 4780000,
+    "tokens_per_h": 1840000,
+    "peer": {
+     "chip": "Apple M5 Ultra",
+     "model": "gemma-4-26b-qat-4bit",
+     "median_micro_per_day": 4465440,
+     "machines": 108
+    },
+    "vs_peer": 1.07,
+    "vs_family": 1.0
+   }
+  },
+  {
+   "machine_id": "studio-b",
+   "name": "Studio B",
+   "chip": "Mac Studio M5 Ultra 256GB (leased)",
+   "received_at": 1796094431,
+   "age_s": 6,
+   "stale": false,
+   "status": {
+    "v": 1,
+    "sent_at": "2026-12-01T03:07:09Z",
+    "darkbloom": {
+     "state": "idle",
+     "state_file": "ok",
+     "state_age_s": 2,
+     "inference_active": false,
+     "load_transition_active": false,
+     "version": "0.10.19",
+     "started_at": "2026-11-30T21:36:39Z",
+     "uptime_s": 19830,
+     "warm_models": [
+      "qwen3.5-35b-a3b"
+     ],
+     "serving": [
+      "qwen3.5-35b-a3b"
+     ],
+     "advertised": [
+      "qwen3.5-35b-a3b"
+     ],
+     "enabled_at_start": [
+      "qwen3.5-35b-a3b"
+     ],
+     "models": [
+      {
+       "model": "qwen3.5-35b-a3b",
+       "running": 0,
+       "state": "idle",
+       "waiting": 0
+      }
+     ],
+     "coordinator": {
+      "connected": true,
+      "since": "2026-12-01T01:25:06Z",
+      "last_request_at": "2026-12-01T03:06:58Z"
+     },
+     "lifecycle": "serving",
+     "model_switch": "switched",
+     "slots": [
+      {
+       "model": "qwen3.5-35b-a3b",
+       "state": null
+      }
+     ]
+    },
+    "memory": {
+     "total_gb": 256,
+     "gpu_active_gb": 22.0,
+     "free_for_load_gb": 190.0
+    },
+    "sampler": {
+     "ts": "2026-12-01T03:07:05Z",
+     "watts": 34.0,
+     "gpu_pct": 12.0,
+     "state": "idle",
+     "other_procs": [],
+     "sandbox_jobs": 3
+    },
+    "trace": [
+     [
+      27.4,
+      0.15,
+      0
+     ],
+     [
+      28.4,
+      0.15,
+      0
+     ],
+     [
+      29.3,
+      0.15,
+      0
+     ],
+     [
+      30.0,
+      0.15,
+      0
+     ],
+     [
+      30.4,
+      0.15,
+      0
+     ],
+     [
+      30.5,
+      0.15,
+      0
+     ],
+     [
+      30.2,
+      0.15,
+      0
+     ],
+     [
+      22.9,
+      0.04,
+      0
+     ],
+     [
+      22.6,
+      0.04,
+      0
+     ],
+     [
+      22.3,
+      0.04,
+      0
+     ],
+     [
+      22.0,
+      0.04,
+      0
+     ],
+     [
+      21.7,
+      0.04,
+      0
+     ],
+     [
+      21.5,
+      0.04,
+      0
+     ],
+     [
+      21.3,
+      0.04,
+      0
+     ],
+     [
+      24.2,
+      0.15,
+      0
+     ],
+     [
+      24.3,
+      0.15,
+      0
+     ],
+     [
+      24.8,
+      0.15,
+      0
+     ],
+     [
+      25.5,
+      0.15,
+      0
+     ],
+     [
+      26.5,
+      0.15,
+      0
+     ],
+     [
+      27.5,
+      0.15,
+      0
+     ],
+     [
+      28.5,
+      0.15,
+      0
+     ],
+     [
+      22.8,
+      0.04,
+      0
+     ],
+     [
+      23.0,
+      0.04,
+      0
+     ],
+     [
+      23.1,
+      0.04,
+      0
+     ],
+     [
+      23.1,
+      0.04,
+      0
+     ],
+     [
+      23.0,
+      0.04,
+      0
+     ],
+     [
+      22.9,
+      0.04,
+      0
+     ],
+     [
+      22.6,
+      0.04,
+      0
+     ],
+     [
+      27.6,
+      0.15,
+      0
+     ],
+     [
+      26.6,
+      0.15,
+      0
+     ],
+     [
+      25.6,
+      0.15,
+      0
+     ],
+     [
+      24.9,
+      0.15,
+      0
+     ],
+     [
+      24.4,
+      0.15,
+      0
+     ],
+     [
+      24.2,
+      0.15,
+      0
+     ],
+     [
+      24.4,
+      0.15,
+      0
+     ],
+     [
+      21.5,
+      0.04,
+      0
+     ],
+     [
+      21.7,
+      0.04,
+      0
+     ],
+     [
+      22.0,
+      0.04,
+      0
+     ],
+     [
+      22.3,
+      0.04,
+      0
+     ],
+     [
+      22.6,
+      0.04,
+      0
+     ],
+     [
+      22.9,
+      0.04,
+      0
+     ],
+     [
+      23.0,
+      0.04,
+      3
+     ],
+     [
+      30.5,
+      0.15,
+      3
+     ],
+     [
+      30.4,
+      0.15,
+      3
+     ],
+     [
+      30.1,
+      0.15,
+      3
+     ],
+     [
+      29.4,
+      0.15,
+      3
+     ],
+     [
+      28.5,
+      0.15,
+      3
+     ],
+     [
+      27.5,
+      0.15,
+      3
+     ],
+     [
+      26.4,
+      0.15,
+      3
+     ],
+     [
+      21.7,
+      0.04,
+      3
+     ],
+     [
+      21.4,
+      0.04,
+      3
+     ],
+     [
+      21.3,
+      0.04,
+      3
+     ],
+     [
+      21.3,
+      0.04,
+      3
+     ],
+     [
+      21.3,
+      0.04,
+      3
+     ],
+     [
+      21.5,
+      0.04,
+      3
+     ],
+     [
+      21.7,
+      0.04,
+      3
+     ],
+     [
+      26.8,
+      0.15,
+      3
+     ],
+     [
+      27.8,
+      0.15,
+      3
+     ],
+     [
+      28.8,
+      0.15,
+      3
+     ],
+     [
+      29.6,
+      0.15,
+      3
+     ]
+    ],
+    "host": {
+     "uptime_s": 23830,
+     "macos": "27.2.1",
+     "bloomgauge": false,
+     "chip": "Apple M5 Ultra",
+     "memory_gb": 256
+    },
+    "control": {
+     "enabled": true,
+     "state": "dwell",
+     "waiting_for": "minimum time on the current model",
+     "target": [
+      "gemma-4-26b-qat-4bit"
+     ],
+     "last": {
+      "at": "2026-12-01T02:52:00Z",
+      "outcome": "switched",
+      "models": [
+       "qwen3.5-35b-a3b"
+      ],
+      "seconds": 201
+     },
+     "on_disk": [
+      "gemma-4-26b-qat-4bit",
+      "qwen3.5-35b-a3b"
+     ],
+     "slots": 2
+    }
+   },
+   "today": {
+    "earned_micro": 640000,
+    "gpu_micro": 220000,
+    "sandbox_micro": 420000,
+    "cost_micro": 120000,
+    "net_micro": 520000
+   },
+   "advice": {
+    "current": [
+     "qwen3.5-35b-a3b"
+    ],
+    "recommended": [
+     "gemma-4-26b-qat-4bit"
+    ],
+    "match": false,
+    "names": {
+     "qwen3.5-35b-a3b": "Qwen 3.5 35B",
+     "gemma-4-26b-qat-4bit": "Gemma 4 26B",
+     "qwen3.6-35b-a3b-vl-mtp-mxfp8": "Qwen 3.6 35B VL",
+     "EigenLabs/Qwen3.8-27B-4bit-mtp": "Qwen 3.8 27B",
+     "gpt-oss-20b": "GPT-OSS 20B"
+    },
+    "why": "Gemma 4 26B pays M5 Ultra Macs a median $4.47 a day (108 Macs this week). Qwen 3.5 35B pays $0.16.",
+    "gain_micro_per_day": 4310000,
+    "basis": "network",
+    "candidates": [
+     {
+      "model": "gemma-4-26b-qat-4bit",
+      "micro_per_day": 4465440,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     },
+     {
+      "model": "qwen3.5-35b-a3b",
+      "micro_per_day": 160000,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     }
+    ],
+    "control": "auto",
+    "eta": {
+     "state": "dwell",
+     "text": "Switches in about 14 minutes",
+     "seconds": 840
+    }
+   },
+   "use": {
+    "window_h": 24,
+    "minutes": 1402,
+    "busy_frac": 0.11,
+    "sandbox_frac": 0.41,
+    "sandbox_jobs_now": 3,
+    "earned_micro_per_day": 1210000,
+    "tokens_per_h": 210000,
+    "peer": {
+     "chip": "Apple M5 Ultra",
+     "model": "qwen3.5-35b-a3b",
+     "median_micro_per_day": 160000,
+     "machines": 45
+    },
+    "vs_peer": null,
+    "vs_family": 0.25
+   }
+  },
+  {
+   "machine_id": "office-max",
+   "name": "Office Max",
+   "chip": "Mac Studio M4 Max 64GB",
+   "received_at": 1796094425,
+   "age_s": 12,
+   "stale": false,
+   "status": {
+    "v": 1,
+    "sent_at": "2026-12-01T03:07:09Z",
+    "darkbloom": {
+     "state": "idle",
+     "state_file": "ok",
+     "state_age_s": 2,
+     "inference_active": false,
+     "load_transition_active": false,
+     "version": "0.10.19",
+     "started_at": "2026-11-30T21:36:39Z",
+     "uptime_s": 19830,
+     "warm_models": [
+      "qwen3.5-35b-a3b"
+     ],
+     "serving": [
+      "qwen3.5-35b-a3b"
+     ],
+     "advertised": [
+      "qwen3.5-35b-a3b"
+     ],
+     "enabled_at_start": [
+      "qwen3.5-35b-a3b"
+     ],
+     "models": [
+      {
+       "model": "qwen3.5-35b-a3b",
+       "running": 0,
+       "state": "idle",
+       "waiting": 0
+      }
+     ],
+     "coordinator": {
+      "connected": true,
+      "since": "2026-12-01T01:25:06Z",
+      "last_request_at": "2026-12-01T03:06:58Z"
+     },
+     "lifecycle": "serving",
+     "model_switch": "switched",
+     "slots": [
+      {
+       "model": "qwen3.5-35b-a3b",
+       "state": null
+      }
+     ]
+    },
+    "memory": {
+     "total_gb": 64,
+     "gpu_active_gb": 19.1,
+     "free_for_load_gb": 33.7
+    },
+    "sampler": {
+     "ts": "2026-12-01T03:07:05Z",
+     "watts": 6.7,
+     "gpu_pct": 21.2,
+     "state": "idle",
+     "other_procs": [],
+     "sandbox_jobs": 0
+    },
+    "trace": [
+     [
+      7.9,
+      0.05,
+      0
+     ],
+     [
+      8.2,
+      0.05,
+      0
+     ],
+     [
+      8.4,
+      0.05,
+      0
+     ],
+     [
+      8.6,
+      0.05,
+      0
+     ],
+     [
+      8.7,
+      0.05,
+      0
+     ],
+     [
+      8.7,
+      0.05,
+      0
+     ],
+     [
+      8.6,
+      0.05,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.6,
+      0.01,
+      0
+     ],
+     [
+      6.5,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.3,
+      0.01,
+      0
+     ],
+     [
+      7.1,
+      0.05,
+      0
+     ],
+     [
+      7.1,
+      0.05,
+      0
+     ],
+     [
+      7.2,
+      0.05,
+      0
+     ],
+     [
+      7.4,
+      0.05,
+      0
+     ],
+     [
+      7.7,
+      0.05,
+      0
+     ],
+     [
+      7.9,
+      0.05,
+      0
+     ],
+     [
+      8.2,
+      0.05,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.8,
+      0.01,
+      0
+     ],
+     [
+      6.8,
+      0.01,
+      0
+     ],
+     [
+      6.8,
+      0.01,
+      0
+     ],
+     [
+      6.8,
+      0.01,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      8.0,
+      0.05,
+      0
+     ],
+     [
+      7.7,
+      0.05,
+      0
+     ],
+     [
+      7.4,
+      0.05,
+      0
+     ],
+     [
+      7.3,
+      0.05,
+      0
+     ],
+     [
+      7.1,
+      0.05,
+      0
+     ],
+     [
+      7.1,
+      0.05,
+      0
+     ],
+     [
+      7.1,
+      0.05,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.5,
+      0.01,
+      0
+     ],
+     [
+      6.6,
+      0.01,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.7,
+      0.01,
+      0
+     ],
+     [
+      6.8,
+      0.01,
+      0
+     ],
+     [
+      8.7,
+      0.05,
+      0
+     ],
+     [
+      8.7,
+      0.05,
+      0
+     ],
+     [
+      8.6,
+      0.05,
+      0
+     ],
+     [
+      8.4,
+      0.05,
+      0
+     ],
+     [
+      8.2,
+      0.05,
+      0
+     ],
+     [
+      7.9,
+      0.05,
+      0
+     ],
+     [
+      7.7,
+      0.05,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.3,
+      0.01,
+      0
+     ],
+     [
+      6.3,
+      0.01,
+      0
+     ],
+     [
+      6.3,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      6.4,
+      0.01,
+      0
+     ],
+     [
+      7.7,
+      0.05,
+      0
+     ],
+     [
+      8.0,
+      0.05,
+      0
+     ],
+     [
+      8.3,
+      0.05,
+      0
+     ],
+     [
+      8.5,
+      0.05,
+      0
+     ]
+    ],
+    "host": {
+     "uptime_s": 23830,
+     "macos": "27.2.1",
+     "bloomgauge": false,
+     "chip": "Apple M4 Max",
+     "memory_gb": 64
+    }
+   },
+   "today": {
+    "earned_micro": 20000,
+    "gpu_micro": 20000,
+    "sandbox_micro": 0,
+    "cost_micro": 30000,
+    "net_micro": -10000
+   },
+   "advice": {
+    "current": [
+     "qwen3.5-35b-a3b"
+    ],
+    "recommended": [
+     "qwen3.6-35b-a3b-vl-mtp-mxfp8"
+    ],
+    "match": false,
+    "names": {
+     "qwen3.5-35b-a3b": "Qwen 3.5 35B",
+     "gemma-4-26b-qat-4bit": "Gemma 4 26B",
+     "qwen3.6-35b-a3b-vl-mtp-mxfp8": "Qwen 3.6 35B VL",
+     "EigenLabs/Qwen3.8-27B-4bit-mtp": "Qwen 3.8 27B",
+     "gpt-oss-20b": "GPT-OSS 20B"
+    },
+    "why": "Qwen 3.6 35B VL pays M4 Max Macs a median $0.16 a day (57 Macs). Qwen 3.5 35B pays $0.01.",
+    "gain_micro_per_day": 150000,
+    "basis": "network",
+    "candidates": [
+     {
+      "model": "qwen3.6-35b-a3b-vl-mtp-mxfp8",
+      "micro_per_day": 160000,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     },
+     {
+      "model": "gpt-oss-20b",
+      "micro_per_day": 90000,
+      "basis": "network",
+      "fits": true,
+      "on_disk": true
+     },
+     {
+      "model": "qwen3.5-35b-a3b",
+      "micro_per_day": 10000,
+      "basis": "blend",
+      "fits": true,
+      "on_disk": true
+     }
+    ],
+    "control": "unavailable",
+    "eta": {
+     "state": "off",
+     "text": "Automatic switching is not set up on this Mac. Run the installer with --auto-switch to allow it.",
+     "seconds": null
+    }
+   },
+   "use": {
+    "window_h": 24,
+    "minutes": 1440,
+    "busy_frac": 0.03,
+    "sandbox_frac": 0.0,
+    "sandbox_jobs_now": 0,
+    "earned_micro_per_day": 12000,
+    "tokens_per_h": 9000,
+    "peer": {
+     "chip": "Apple M4 Max",
+     "model": "qwen3.5-35b-a3b",
+     "median_micro_per_day": 10000,
+     "machines": 43
+    },
+    "vs_peer": 1.2,
+    "vs_family": 1.0
+   }
+  }
+ ],
+ "fleet": {
+  "network": {
+   "ok": true,
+   "as_of": 1796094259,
+   "error": null
+  },
+  "families": [
+   {
+    "chip": "Apple M5 Ultra",
+    "machines": [
+     "studio-a",
+     "studio-b"
+    ],
+    "spread": 0.75,
+    "note": "Studio B earned 75% less per day than Studio A this week. It is on a different model; switching it to Gemma 4 26B should close most of the gap."
+   },
+   {
+    "chip": "Apple M4 Max",
+    "machines": [
+     "office-max"
+    ],
+    "spread": null,
+    "note": null
+   }
+  ]
+ }
+}
