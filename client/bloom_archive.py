@@ -12,6 +12,7 @@ See the bloom-ledger README."""
 import hashlib
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 
@@ -26,6 +27,14 @@ MAX_INCREMENT = 8 * 1024 * 1024   # bytes of one log read per run; the rest foll
 LOG_GLOBS = ("provider.log", "power/power-log-*.csv", "power/sandbox-jobs-*.csv", "power/net-bytes-*.csv", "power/usage-*.csv", "earnings-archive/*.jsonl")
 LIFECYCLE_DIRNAME = "lifecycle"
 RING_FILENAME = "usage-history.json"
+
+# Exact Sandbox attribution: the Sandbox agent logs `receipt_asserted attempt_id=<uuid> bytes=N` for every run it served.
+# Only those lines leave the Mac, as "<first seen UTC>,<attempt id>,<bytes>" under a virtual log path.
+SANDBOX_ATTEMPTS_PATH = "sandbox-attempts/receipts.csv"
+SANDBOX_AGENT_LOG = "~/DarkbloomSandbox/agent/agent.log"
+SANDBOX_AGENT_LOG_LEGACY = "/Volumes/NVMe-Models/DarkbloomSandbox/agent/agent.log"
+SANDBOX_AGENT_LOG_OLD_INSTALL = "sandbox-agent.log"     # under the Darkbloom home: what an older add-on install wrote
+RECEIPT_RE = re.compile(rb"\breceipt_asserted\s+attempt_id=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})(?:\s+bytes=(\d+))?")
 
 
 def canonical(obj):
@@ -68,6 +77,35 @@ def log_paths(home):
             if p.is_file():
                 out.add(p.relative_to(home).as_posix())
     return sorted(out)
+
+
+def agent_log_paths(home, env=None):
+    """Existing Sandbox agent logs, each file once: $BLOOM_SANDBOX_AGENT_LOG, the agent.log beside the status file the sampler
+    finds, ~/DarkbloomSandbox/agent/agent.log, the legacy volume path, and the older install's <home>/sandbox-agent.log."""
+    env = os.environ if env is None else env
+    cands = [Path(env["BLOOM_SANDBOX_AGENT_LOG"])] if env.get("BLOOM_SANDBOX_AGENT_LOG") else []
+    cands += [c.parent / "agent.log" for c in P.sandbox_status_candidates(env)]
+    cands += [Path(os.path.expanduser(SANDBOX_AGENT_LOG)), Path(SANDBOX_AGENT_LOG_LEGACY), Path(home) / SANDBOX_AGENT_LOG_OLD_INSTALL]
+    out, seen = [], set()
+    for c in cands:
+        try:
+            real = c.resolve()
+            if real.is_file() and real not in seen:
+                seen.add(real)
+                out.append(c)
+        except OSError:
+            continue
+    return out
+
+
+def receipt_rows(data, seen_utc):
+    """CSV rows (bytes, newline-terminated) for the receipt_asserted lines of one agent-log increment. Nothing else is kept."""
+    rows = []
+    for ln in data.splitlines():
+        m = RECEIPT_RE.search(ln)
+        if m:
+            rows.append(("%s,%s,%s\n" % (seen_utc, m.group(1).decode().lower(), (m.group(2) or b"").decode())).encode())
+    return b"".join(rows)
 
 
 def new_usage_records(entries, seen):
@@ -155,8 +193,9 @@ def spool_put(spool, kind, meta, payload):
     return (final, "written")
 
 
-def archive_once(home, spool, state, now, machine_id):
-    """One archive pass over `home` into `spool`; updates `state` in place. Returns {kind: objects written}."""
+def archive_once(home, spool, state, now, machine_id, agent_logs=None):
+    """One archive pass over `home` into `spool`; updates `state` in place. Returns {kind: objects written}.
+    agent_logs: Sandbox agent log paths to read receipt lines from (default: agent_log_paths(home))."""
     counts = {k: 0 for k in KINDS}
 
     def put(kind, meta, payload):
@@ -179,6 +218,14 @@ def archive_once(home, spool, state, now, machine_id):
         if data:
             put("log", {"path": rel, "offset": start, "bytes": len(data)}, data)
         offsets[rel] = new_st
+
+    for path in agent_log_paths(home) if agent_logs is None else agent_logs:
+        key = "agent:" + str(path)
+        data, new_st, start = read_increment(path, offsets.get(key) or {})
+        rows = receipt_rows(data, P.utc_iso(now)) if data else b""
+        if rows:
+            put("log", {"path": SANDBOX_ATTEMPTS_PATH, "offset": start, "bytes": len(rows)}, rows)
+        offsets[key] = new_st
 
     done = state.setdefault("lifecycle", {})
     for name, raw, digest in lifecycle_changes(home, done):
