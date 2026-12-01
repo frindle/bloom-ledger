@@ -46,7 +46,7 @@ def test_seed_from_profiles_when_no_records():
 
 def test_routes_serve_page_and_data_and_accept_a_large_list(web):
     status, ctype, body = web("GET", "/settings/depreciation")
-    assert status == 200 and ctype.startswith("text/html") and b"Save depreciation records" in body
+    assert status == 200 and ctype.startswith("text/html") and b"Save machine records" in body
     many = [dict(M4, id="m%d" % i, display_name="Mac %d" % i, manual_schedule_cents={str(2026 + y): 1000 for y in range(5)},
                  depreciation_method="manual") for i in range(30)]
     payload = json.dumps({"key": "machines", "value": many, "effective_from": "2026-03-01"}).encode()
