@@ -4,7 +4,18 @@ a projection of when the wear reaches 100%, and the warnings that say a Mac may 
 Wear projection: TB written per 1% of wear = (lifetime bytes written now - at the first sample) / (percentage used now - at the
 first sample). It is only offered once percentage_used has moved past its first sample ("not enough data" before). Days to
 100% = remaining percent x that figure / the 30-day write rate. Warnings: critical_warning other than 0, any media errors,
-available spare within 5 points of its threshold, 80% or more used, or a projected 100% inside 3 years."""
+available spare within 5 points of its threshold, 80% or more used, or a projected 100% inside 3 years.
+
+Fleet estimate: a Mac whose own wear has not moved borrows the measured TB per 1% of wear from the Macs whose wear has, scaled
+by drive capacity (TB per 1% per TB of capacity; the median over those Macs). The projection then carries basis "fleet" and
+the page and the warning call it an estimate. With no Mac whose wear has moved (or an unknown drive size) there is no forecast.
+
+Forecast: days to 100% and its date at the 30-day write rate, wear at the end of 3 years and, when BLOOM_SSD_LEASE_END names the
+Mac ("machine_id=YYYY-MM-DD,machine_id=YYYY-MM-DD"; unreadable parts are ignored), at the lease end. Also the write rate today,
+over 7 days and over 30 days."""
+import datetime as dt
+import os
+
 import bloom_ssd_store as S
 
 SPARE_MARGIN = 5
@@ -19,24 +30,70 @@ def _row(r):
 
 def first_and_latest(db, machine_id):
     """(first sample with a wear figure, latest sample with one) as dicts, or (None, None)."""
-    db.execute(S.SCHEMA)
+    S.ensure(db)
     q = "SELECT %s FROM ssd_samples WHERE machine_id = ? AND percentage_used IS NOT NULL ORDER BY sampled_at %s LIMIT 1"
     return (_row(db.execute(q % (COLS, "ASC"), (machine_id,)).fetchone()),
             _row(db.execute(q % (COLS, "DESC"), (machine_id,)).fetchone()))
 
 
-def projection(first, latest, bytes_per_day):
-    """{"state": "not enough data" | "ok" | "no writes", "tb_per_pct", "days_to_100"}."""
-    out = {"state": "not enough data", "tb_per_pct": None, "days_to_100": None}
+MIN_CAPACITY = 10 ** 11     # under 100 GB is not a believable drive size for scaling
+
+
+def _per_pct(first, latest):
+    """Bytes written per 1% of wear between two samples, or None while the wear has not moved."""
+    if not first or not latest or first.get("percentage_used") is None or latest.get("percentage_used") is None:
+        return None
+    moved = latest["percentage_used"] - first["percentage_used"]
+    if latest.get("bytes_written_life") is None or first.get("bytes_written_life") is None:
+        return None
+    wrote = latest["bytes_written_life"] - first["bytes_written_life"]
+    return wrote / moved if moved > 0 and wrote > 0 else None
+
+
+def capacity(db, machine_id):
+    """The Mac's drive capacity in bytes from its newest sample that reports one, or None."""
+    S.ensure(db)
+    r = db.execute("SELECT capacity_bytes FROM ssd_samples WHERE machine_id = ? AND capacity_bytes IS NOT NULL"
+                   " ORDER BY sampled_at DESC LIMIT 1", (machine_id,)).fetchone()
+    return r[0] if r and r[0] >= MIN_CAPACITY else None
+
+
+def fleet_estimate(db):
+    """{"bytes_per_pct_per_tb", "macs"}: the median measured bytes per 1% of wear per TB of drive capacity over every Mac whose
+    wear has moved and whose capacity is known, or None when there is none."""
+    S.ensure(db)
+    vals = []
+    for (mid,) in db.execute("SELECT DISTINCT machine_id FROM ssd_samples").fetchall():
+        per, cap = _per_pct(*first_and_latest(db, mid)), capacity(db, mid)
+        if per and cap:
+            vals.append(per / (cap / 1e12))
+    if not vals:
+        return None
+    vals.sort()
+    mid = len(vals) // 2
+    return {"bytes_per_pct_per_tb": vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2, "macs": len(vals)}
+
+
+def projection(first, latest, bytes_per_day, fleet=None, capacity_bytes=None):
+    """{"state": "not enough data" | "ok" | "no writes", "tb_per_pct", "days_to_100", "basis": "own" | "fleet" | None, "why"}.
+    A Mac whose own wear has not moved uses `fleet` (from fleet_estimate) scaled by its `capacity_bytes`: basis "fleet"."""
+    out = {"state": "not enough data", "tb_per_pct": None, "days_to_100": None, "basis": None, "why": None}
     if not first or not latest:
         return out
-    moved = latest["percentage_used"] - first["percentage_used"]
-    wrote = None
-    if latest.get("bytes_written_life") is not None and first.get("bytes_written_life") is not None:
-        wrote = latest["bytes_written_life"] - first["bytes_written_life"]
-    if moved <= 0 or wrote is None or wrote <= 0:
+    per_pct = _per_pct(first, latest)
+    if per_pct is not None:
+        out["basis"] = "own"
+    elif latest.get("percentage_used") is None:
         return out
-    per_pct = wrote / moved
+    elif not fleet:
+        out["why"] = "no Mac's wear has moved yet"
+        return out
+    elif not capacity_bytes or capacity_bytes < MIN_CAPACITY:
+        out["why"] = "this Mac's drive size is not known yet"
+        return out
+    else:
+        per_pct = fleet["bytes_per_pct_per_tb"] * capacity_bytes / 1e12
+        out["basis"] = "fleet"
     out.update(state="ok", tb_per_pct=round(per_pct / 1e12, 1))
     if not bytes_per_day or bytes_per_day <= 0:
         out["state"] = "no writes"
@@ -60,7 +117,41 @@ def warnings(latest, proj):
     if (latest.get("percentage_used") or 0) >= WEAR_WARN:
         out.append("SSD %d%% worn" % latest["percentage_used"])
     if proj and proj.get("days_to_100") is not None and proj["days_to_100"] < HORIZON_DAYS:
-        out.append("SSD projected 100%% worn in %d days" % proj["days_to_100"])
+        out.append("SSD projected 100%% worn in %d days%s" % (proj["days_to_100"], " (estimate from other Macs' wear)" if proj.get("basis") == "fleet" else ""))
+    return out
+
+
+def lease_ends(env=None):
+    """{machine_id: date} from BLOOM_SSD_LEASE_END ("machine_id=YYYY-MM-DD,..."); a part that is not readable is ignored."""
+    out = {}
+    for part in str(os.environ.get("BLOOM_SSD_LEASE_END", "") if env is None else env).split(","):
+        mid, _, day = part.partition("=")
+        try:
+            out[mid.strip()] = dt.date.fromisoformat(day.strip())
+        except ValueError:
+            continue
+    out.pop("", None)
+    return out
+
+
+def forecast(proj, latest, bytes_per_day, now, lease_end=None, rates=None):
+    """What the page shows: {"basis", "days_to_100", "date_100", "wear_3y", "lease_end": {"date", "wear"} | None, "rates"}.
+    Dates are UTC. Wear at a future day = percent used now + written until then / bytes per 1%, never above 100."""
+    out = {"basis": proj.get("basis"), "days_to_100": proj.get("days_to_100"), "date_100": None, "wear_3y": None,
+           "lease_end": None, "rates": rates or {}}
+    today = dt.datetime.fromtimestamp(now, dt.timezone.utc).date()
+    if proj.get("state") not in ("ok", "no writes") or not latest or proj.get("tb_per_pct") is None:
+        return out
+    per_pct = proj["tb_per_pct"] * 1e12
+    rate = bytes_per_day if bytes_per_day and bytes_per_day > 0 else 0
+
+    def wear_in(days):
+        return round(min(100.0, (latest["percentage_used"] or 0) + rate * days / per_pct), 1)
+    if proj.get("days_to_100") is not None:
+        out["date_100"] = (today + dt.timedelta(days=proj["days_to_100"])).isoformat()
+    out["wear_3y"] = wear_in(HORIZON_DAYS)
+    if lease_end and lease_end > today:
+        out["lease_end"] = {"date": lease_end.isoformat(), "wear": wear_in((lease_end - today).days)}
     return out
 
 
@@ -73,10 +164,14 @@ def overview(db, machine_id, now):
     out = S.summary(series)
     first, latest = first_and_latest(db, machine_id)
     rate = (out["gb_per_day_30"] or 0) * 1e9
-    proj = projection(first, latest, rate)
+    cap = capacity(db, machine_id)
+    own = _per_pct(first, latest) is not None
+    proj = projection(first, latest, rate, None if own else fleet_estimate(db), cap)
     health = None
     if latest:
         health = {k: latest[k] for k in S.HEALTH if k not in ("bytes_written_life",)}
         out["lifetime_bytes"] = latest["bytes_written_life"] if latest["bytes_written_life"] is not None else out["lifetime_bytes"]
-    out.update(health=health, projection=proj, warnings=warnings(latest, proj))
+    rates = {"today_gb": out["gb_today"], "gb_per_day_7": out["gb_per_day_7"], "gb_per_day_30": out["gb_per_day_30"]}
+    out.update(health=health, projection=proj, warnings=warnings(latest, proj),
+               forecast=forecast(proj, latest, rate, now, lease_ends().get(machine_id), rates))
     return out

@@ -66,7 +66,7 @@ def test_smartctl_json_gives_the_health_fields_in_bytes_and_skips_power_on_hours
     h = C.parse_smart_json(SMART_JSON)
     assert h == {"percentage_used": 3, "available_spare": 100, "available_spare_threshold": 99, "critical_warning": 0,
                  "media_errors": 0, "unsafe_shutdowns": 21, "bytes_written_life": 122460938 * 512000,
-                 "bytes_read_life": 183000000 * 512000}
+                 "bytes_read_life": 183000000 * 512000, "capacity_bytes": None}
     assert abs(h["bytes_written_life"] / 1e12 - 62.7) < 0.05          # the 62.7 TB the drive reports
 
 

@@ -10,7 +10,7 @@ The counter only counts since the last boot, so the snapshot carries the boot ti
 handles the reset. Wear and health come from `smartctl -j -a disk0` (the text form when the JSON does not parse), found
 where macmon is: $APP/bin, Homebrew's folders, then PATH. It needs no root. It is skipped quietly when smartctl is absent and
 nothing is ever installed. Apple's SSDs make smartctl say "Error Information Log failed"; that is not a health failure and the
-exit status is ignored. power_on_hours is not read (Apple's value is not real uptime)."""
+exit status is ignored. The drive's capacity (user_capacity.bytes, else nvme_total_capacity) is sent too, so the ledger can scale one Mac's measured wear to another's size. power_on_hours is not read (Apple's value is not real uptime)."""
 import json
 import os
 import plistlib
@@ -20,6 +20,7 @@ import subprocess
 
 MAX_COUNTER = 10 ** 18
 UNIT_BYTES = 512000
+MAX_CAPACITY = 10 ** 15   # 1 PB: anything bigger is not a drive size
 
 
 def _run(cmd, timeout=10):
@@ -76,12 +77,13 @@ def write_counter(raw, internal):
 
 SMART_PATHS = ("/opt/homebrew/bin/smartctl", "/usr/local/bin/smartctl")
 HEALTH_KEYS = ("percentage_used", "available_spare", "available_spare_threshold", "critical_warning", "media_errors",
-               "unsafe_shutdowns", "bytes_written_life", "bytes_read_life")
+               "unsafe_shutdowns", "bytes_written_life", "bytes_read_life", "capacity_bytes")
 # power_on_hours is left out on purpose: Apple's value does not match real uptime.
 _TEXT = (("percentage_used", r"Percentage Used:\s*([0-9,]+)"), ("available_spare", r"Available Spare:\s*([0-9,]+)"),
          ("available_spare_threshold", r"Available Spare Threshold:\s*([0-9,]+)"),
          ("critical_warning", r"Critical Warning:\s*(?:0x)?([0-9A-Fa-f]+)"),
          ("media_errors", r"Media and Data Integrity Errors:\s*([0-9,]+)"), ("unsafe_shutdowns", r"Unsafe Shutdowns:\s*([0-9,]+)"),
+         ("capacity_bytes", r"(?:Total NVM Capacity|Namespace 1 Size/Capacity):\s*([0-9,]+)"),
          ("units_written", r"Data Units Written:\s*([0-9,]+)"), ("units_read", r"Data Units Read:\s*([0-9,]+)"))
 
 
@@ -113,7 +115,11 @@ def parse_smart_json(raw):
     if not isinstance(log, dict):
         return None
     cw = log.get("critical_warning")
-    return _health({"percentage_used": log.get("percentage_used"), "available_spare": log.get("available_spare"),
+    cap = d.get("user_capacity")
+    cap = cap.get("bytes") if isinstance(cap, dict) else None
+    if cap is None:
+        cap = d.get("nvme_total_capacity")
+    return _health({"capacity_bytes": cap, "percentage_used": log.get("percentage_used"), "available_spare": log.get("available_spare"),
                     "available_spare_threshold": log.get("available_spare_threshold"), "critical_warning": cw,
                     "media_errors": log.get("media_errors"), "unsafe_shutdowns": log.get("unsafe_shutdowns"),
                     "units_written": log.get("data_units_written"), "units_read": log.get("data_units_read")})
@@ -136,6 +142,7 @@ def _health(g):
            "available_spare_threshold": _count(g.get("available_spare_threshold"), 100),
            "critical_warning": _count(g.get("critical_warning"), 255), "media_errors": _count(g.get("media_errors")),
            "unsafe_shutdowns": _count(g.get("unsafe_shutdowns"))}
+    out["capacity_bytes"] = _count(g.get("capacity_bytes"), MAX_CAPACITY)
     for k, src in (("bytes_written_life", "units_written"), ("bytes_read_life", "units_read")):
         u = _count(g.get(src), MAX_COUNTER // UNIT_BYTES)
         out[k] = None if u is None else u * UNIT_BYTES

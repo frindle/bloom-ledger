@@ -12,10 +12,21 @@ Nothing is ever negative and no sample is counted twice. Days are UTC."""
 import datetime as dt
 
 HEALTH = ("percentage_used", "available_spare", "available_spare_threshold", "critical_warning", "media_errors",
-          "unsafe_shutdowns", "bytes_written_life", "bytes_read_life")
+          "unsafe_shutdowns", "bytes_written_life", "bytes_read_life", "capacity_bytes")
 SCHEMA = ("CREATE TABLE IF NOT EXISTS ssd_samples (machine_id TEXT NOT NULL, sampled_at REAL NOT NULL, boot INTEGER NOT NULL,"
           " bytes_written INTEGER NOT NULL, " + ", ".join(h + " INTEGER" for h in HEALTH) + ", PRIMARY KEY (machine_id, sampled_at))")
-LIMITS = {"percentage_used": 255, "available_spare": 100, "available_spare_threshold": 100, "critical_warning": 255}
+LIMITS = {"percentage_used": 255, "available_spare": 100, "available_spare_threshold": 100, "critical_warning": 255, "capacity_bytes": 10 ** 15}
+
+
+def ensure(db):
+    """Create the table, and add any health column an older database lacks (existing rows get NULL there)."""
+    db.execute(SCHEMA)
+    have = {r[1] for r in db.execute("PRAGMA table_info(ssd_samples)")}
+    for h in HEALTH:
+        if h not in have:
+            db.execute("ALTER TABLE ssd_samples ADD COLUMN %s INTEGER" % h)
+
+
 MIN_GAP_S = 240           # keep at most one sample per 4 minutes per Mac (the Mac posts every minute)
 KEEP_DAYS = 400
 BOOT_TOLERANCE_S = 120    # kern.boottime moves by a few seconds when the clock is corrected: not a reboot
@@ -48,7 +59,7 @@ def record(db, machine_id, ssd, now):
     c = clean(ssd, now)
     if c is None:
         return None
-    db.execute(SCHEMA)
+    ensure(db)
     last = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? ORDER BY sampled_at DESC LIMIT 1",
                       (machine_id,)).fetchone()
     if last and now - last[0] < MIN_GAP_S:
@@ -101,7 +112,7 @@ def per_day(rows):
 def series(db, machine_id, now, days=90):
     """{"days": [{"day", "bytes"}] oldest first for the last `days` UTC days (0 for a day with no writes seen),
     "lifetime_bytes", "last_sample_at"}; None when this Mac never sent a sample."""
-    db.execute(SCHEMA)
+    ensure(db)
     start = (int(now) // DAY - days) * DAY
     rows = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ?"
                       " ORDER BY sampled_at", (machine_id, start - DAY)).fetchall()
@@ -128,7 +139,7 @@ def summary(s):
     def avg(n):
         w = [d["bytes"] for d in days[max(first, len(days) - n):]] if first is not None else []
         return round(sum(w) / len(w) / 1e9, 2) if w else None
-    return {"gb_per_day_30": avg(30), "gb_per_day_90": avg(90), "lifetime_bytes": s["lifetime_bytes"],
+    return {"gb_today": round(s["days"][-1]["bytes"] / 1e9, 2), "gb_per_day_7": avg(7), "gb_per_day_30": avg(30), "gb_per_day_90": avg(90), "lifetime_bytes": s["lifetime_bytes"],
             "last_sample_at": s["last_sample_at"]}
 
 
