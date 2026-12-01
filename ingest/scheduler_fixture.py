@@ -35,7 +35,7 @@ def tick(tmp_path, monkeypatch):
 
     def run(fail=False):
         if fail:
-            def boom(db_, root_):
+            def boom(db_, root_, **kw):
                 raise RuntimeError("boom")
             monkeypatch.setattr(A, "index_new", boom)
         S.scheduler(db, OneTick())

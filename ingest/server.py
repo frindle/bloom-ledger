@@ -690,9 +690,12 @@ def scheduler(db, stop):
                     if "conflict" in res.values():
                         break
                 AX.create_schema(db)
-                n = AX.index_new(db, ROOT)
-                if n:
-                    log(f"accounting indexed {n} objects")
+            # Not under one long hold: index_new takes DB_LOCK in short turns, so a full rebuild (an INDEX_VERSION bump
+            # re-reads every stored object) never stops the pages and /healthz from answering.
+            n = AX.index_new(db, ROOT, lock=DB_LOCK)
+            if n:
+                log(f"accounting indexed {n} objects")
+            with DB_LOCK:
                 alerts = AL.evaluate_alerts(db, now)
             if now - last_spend >= SPD.EVERY_S:
                 last_spend = now
