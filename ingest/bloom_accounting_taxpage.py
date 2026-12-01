@@ -3,6 +3,9 @@
 Bookkeeping, not tax advice."""
 
 
+import bloom_accounting_usagepage as UP
+
+
 def tax_page_script():
     """JavaScript (no <script> tags) for the /tax page: reads #year and #view, fetches the report, fills #rows and the #csv and #json links."""
     return """
@@ -55,6 +58,8 @@ th, td { padding: .25rem .6rem; text-align: right; } th:first-child, td:first-ch
 <a id="csv" href="#">CSV</a> <a id="json" href="#">JSON</a> <a id="packet" href="#">Year-end packet</a> <button id="print" type="button">Print</button></p>
 <table id="months"><thead><tr><th>Month</th><th>Income</th><th>Business share</th><th>Power</th><th>Depreciation</th><th>Lease</th><th>Expenses</th><th>Net</th></tr></thead>
 <tbody id="rows"></tbody></table>
+%s
+<script>%s</script>
 <script>%s</script>
 </body></html>
-""" % (year, year, years, tax_page_script())
+""" % (year, year, years, UP.SECTION, tax_page_script(), UP.usage_script())

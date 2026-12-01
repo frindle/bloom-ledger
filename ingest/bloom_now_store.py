@@ -3,7 +3,9 @@
 The body is re-filtered against the same allowlist the Mac builds from, so an unknown or oversized field never reaches the
 table or the page, whatever a client sends. GET /v1/status/now lists every known machine with its age and whether it is stale."""
 import json
+import sqlite3
 
+import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 
 STALE_S = 180
@@ -106,6 +108,21 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
     got = {m: (at, snap) for m, at, snap in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now")}
     ids = sorted(set(known) or set(got))
     money = earned_today(db, ids, today, settings) if today else {}
+    fresh = {}
+    for mid in ids:
+        at, snap = got.get(mid, (None, None))
+        if at is not None and now - at <= STALE_S and snap:
+            try:
+                sa = (json.loads(snap) or {}).get("sampler")
+            except ValueError:
+                sa = None
+            if isinstance(sa, dict):
+                fresh[mid] = sa.get("other_procs") or []
+    day0 = int(now) // 86400 * 86400
+    try:
+        local = LW.local_state(db, now, ids, day0, fresh)
+    except sqlite3.OperationalError:   # no minutes table yet
+        local = {}
     out = []
     for mid in ids:
         at, snap = got.get(mid, (None, None))
@@ -117,5 +134,5 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
         prof = (profiles or {}).get(mid) or {}
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
-                    "today": money.get(mid)})
+                    "today": money.get(mid), "local_work": local.get(mid)})
     return {"at": now, "stale_after_s": STALE_S, "machines": out}

@@ -134,7 +134,9 @@ record in force on December 31 of that year.</p>
 var METHODS = [["macrs5","MACRS 200% declining balance"],["macrs_150db","MACRS 150% declining balance"],["ads","ADS straight line"],
   ["straight_line","Straight line (any life, salvage)"],["section179","Section 179, full cost"],["de_minimis","De minimis safe harbor ($2,500)"],
   ["manual","Manual schedule"]];
-var CLASSES = ["3-year","5-year","7-year"], DATA = null;
+var CLASSES = ["3-year","5-year","7-year"], DATA = null, USAGE = {};
+var UNTAGGED = [["unclassified","Unclassified (not business use)"],["business","Business"],["personal","Personal"]];
+var UNTAGGED_HINT = "Your own work on this Mac that no local-work log interval covers. Only business counts toward the suggested business use.";
 var DEDICATED = ["dedicated","Dedicated: 100%, less the time my own work ran"];
 var OWNED_USE = [["auto_paid_hours","Mixed use: only its paid Darkbloom and Sandbox time"], DEDICATED];
 var LEASED_USE = [["leased_100","Leased: 100%"], DEDICATED];
@@ -160,6 +162,27 @@ function select(name, opts, value, blank) {
   return s;
 }
 function yearMap(obj, fmt) { return Object.keys(obj || {}).sort().map(function (y) { return y + ": " + fmt(obj[y]); }).join("\n"); }
+function pctText(bp) { return (bp / 100).toFixed(2) + "%"; }
+// What the measured minutes suggest for a year's business use, with a button that fills the Business use by year box. Nothing is saved
+// until the form is saved.
+function suggestBlock(m, box) {
+  var wrap = el("div", {"class": "hint"}), any = false;
+  Object.keys(USAGE).sort().forEach(function (y) {
+    var row = (USAGE[y].machines || []).filter(function (x) { return x.machine_id === m.id; })[0];
+    if (!row || !row.suggested) { return; }
+    any = true;
+    var s = row.suggested, b = el("button", {type: "button", text: "Fill in " + pctText(s.total_bp)});
+    b.addEventListener("click", function () {
+      var ta = box.querySelector("[name=business_use_bp]"), lines = ta.value.split("\n").filter(function (l) { return l.trim() && l.indexOf(y) !== 0; });
+      lines.push(y + ": " + (s.total_bp / 100)); lines.sort(); ta.value = lines.join("\n");
+    });
+    wrap.appendChild(el("p", {text: y + ": suggested business use " + pctText(s.total_bp) + " = Darkbloom and Sandbox " + pctText(s.darkbloom_bp) +
+      " + other business " + pctText(s.other_business_bp) + ", from " + row.year.measured + " measured minutes. Saved: " +
+      (row.current_bp == null ? "not set" : pctText(row.current_bp)) + ". "}, [b]));
+  });
+  if (any) { wrap.appendChild(el("p", {text: "The other-business share of depreciation belongs to that business's return, not the Darkbloom return. Confirm with your CPA."})); }
+  return any ? wrap : null;
+}
 function scheduleTable(sc) {
   var t = el("table", {}, [el("tr", {}, ["Year","Depreciation","Business share","Business amount","Basis left"].map(function (h) { return el("th", {text: h}); }))]);
   sc.years.forEach(function (r) {
@@ -175,6 +198,7 @@ function machineCard(m, a) {
   var bonusHint = a && a.bonus_in_force_bp != null ? "Rate in force for this date: " + a.bonus_in_force_bp / 100 + "%. 0 elects out." : "0 elects out.";
   var bonus = m.bonus_bp;
   form.appendChild(field("Business use", select("business_mode", OWNED_USE, useMode(m, OWNED_USE)), USE_HINT));
+  form.appendChild(field("Untagged local work counts as", select("untagged_local_work", UNTAGGED, m.untagged_local_work || "unclassified"), UNTAGGED_HINT));
   form.appendChild(field("Method", select("depreciation_method", METHODS, m.depreciation_method || "macrs5")));
   form.appendChild(field("Recovery class", select("class", CLASSES, m["class"], "5-year (default)")));
   form.appendChild(field("Convention", select("convention", [["half_year","Half-year"],["mid_quarter","Mid-quarter"]], m.convention, "Half-year (default)")));
@@ -201,7 +225,9 @@ function machineCard(m, a) {
   var card = el("section", {"class": "machine" + (a && a.basis_cents != null ? "" : " nobasis"), "data-id": m.id}, [
     el("h2", {text: m.display_name || m.id}),
     el("p", {"class": "basis", text: a && a.basis_cents != null ? "Depreciable basis " + money(a.basis_cents) + ", " + a.federal.method_label : "No basis yet"}),
-    form, more, stSet]);
+    form, more]);
+  var sg = suggestBlock(m, more); if (sg) { card.appendChild(sg); }
+  card.appendChild(stSet);
   if (a && a.federal) { card.appendChild(el("h3", {text: "Federal schedule"})); card.appendChild(scheduleTable(a.federal)); }
   if (a && a.state) { card.appendChild(el("h3", {text: a.state.name + " schedule, " + a.state.method_label})); card.appendChild(scheduleTable(a.state)); }
   if (a && a.disposal) {
@@ -215,14 +241,17 @@ function machineCard(m, a) {
 function leaseCard(m) {
   var form = el("div", {"class": "grid"});
   form.appendChild(field("Business use", select("business_mode", LEASED_USE, useMode(m, LEASED_USE)), USE_HINT));
+  form.appendChild(field("Untagged local work counts as", select("untagged_local_work", UNTAGGED, m.untagged_local_work || "unclassified"), UNTAGGED_HINT));
   var by = el("textarea", {name: "business_use_bp", placeholder: "2026: 95"});
   by.value = yearMap(m.business_use_bp, function (v) { return v / 100; });
   form.appendChild(field("Business use by year (%)", by, "Blank years follow Business use."));
-  return el("section", {"class": "machine lease", "data-id": m.id}, [
+  var lease = el("section", {"class": "machine lease", "data-id": m.id}, [
     el("h2", {text: m.display_name || m.id}),
     el("p", {"class": "basis", text: "Leased" + (m.lease_monthly_cents ? " at " + money(m.lease_monthly_cents) + " a month" : "") +
       (m.lease_start ? " from " + m.lease_start : "") + ". Lease payments are deducted at the business share, not depreciated."}),
     form]);
+  var sg = suggestBlock(m, form); if (sg) { lease.appendChild(sg); }
+  return lease;
 }
 function cents(v, what) {
   v = String(v).trim().replace(/[$,]/g, ""); if (v === "") { return null; }
@@ -251,6 +280,7 @@ function collect() {
     if (!card) { return m; }
     var name = m.display_name || m.id, o = Object.assign({}, m), q = function (n) { return card.querySelector("[name=" + n + "]"); };
     o.business_mode = q("business_mode").value;
+    setOrDrop(o, "untagged_local_work", q("untagged_local_work").value === "unclassified" ? null : q("untagged_local_work").value);
     if (m.ownership !== "owned") { setOrDrop(o, "business_use_bp", years(q("business_use_bp").value, bp, name + " business use")); return o; }
     o.depreciation_method = q("depreciation_method").value; o.in_service = q("in_service").value.trim();
     setOrDrop(o, "class", q("class").value); setOrDrop(o, "convention", q("convention").value);
@@ -290,7 +320,16 @@ function render(d) {
   owned.forEach(function (m) { box.appendChild(machineCard(m, byId[m.id])); });
   d.machines.filter(function (m) { return m.ownership === "leased"; }).forEach(function (m) { box.appendChild(leaseCard(m)); });
 }
-function load() { return fetch("/v1/accounting/depreciation").then(function (r) { return r.json(); }).then(render); }
+function loadUsage(y) {
+  return fetch("/v1/accounting/usage?year=" + y).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
+}
+function load() {
+  var y = new Date().getUTCFullYear();
+  return Promise.all([loadUsage(y - 1), loadUsage(y)]).then(function (u) {
+    USAGE = {}; u.forEach(function (d) { if (d) { USAGE[String(d.year)] = d; } });
+    return fetch("/v1/accounting/depreciation").then(function (r) { return r.json(); }).then(render);
+  });
+}
 document.getElementById("dep-form").addEventListener("submit", function (ev) {
   ev.preventDefault();
   var status = document.getElementById("status"); status.className = "";

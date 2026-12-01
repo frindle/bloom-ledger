@@ -37,6 +37,34 @@ SANDBOX_AGENT_LOG_OLD_INSTALL = "sandbox-agent.log"     # under the Darkbloom ho
 RECEIPT_RE = re.compile(rb"\breceipt_asserted\s+attempt_id=([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})(?:\s+bytes=(\d+))?")
 
 
+# Optional local-work log: $BLOOM_LOCAL_WORK_LOG is a JSONL file, one {"start","end","purpose","label"} interval per line
+# (epoch seconds; purpose "business" or "personal"). Only well-formed lines leave the Mac, under a virtual log path.
+LOCAL_WORK_PATH = "local-work/log.jsonl"
+LOCAL_WORK_ENV = "BLOOM_LOCAL_WORK_LOG"
+LOCAL_WORK_PURPOSES = ("business", "personal")
+
+
+def local_work_rows(data):
+    """The well-formed interval lines of one local-work log increment (bytes, newline-terminated, label cut to 80 chars);
+    anything else is dropped."""
+    out = []
+    for ln in data.splitlines():
+        try:
+            r = json.loads(ln.decode("utf-8"))
+            start, end, purpose = r["start"], r["end"], r["purpose"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if (purpose not in LOCAL_WORK_PURPOSES or isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, (int, float)) or not isinstance(end, (int, float)) or not 0 < start < end):
+            continue
+        label = r.get("label")
+        rec = {"start": start, "end": end, "purpose": purpose}
+        if isinstance(label, str) and label.strip():
+            rec["label"] = label.strip()[:80]
+        out.append((canonical(rec) + "\n").encode("utf-8"))
+    return b"".join(out)
+
+
 def canonical(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
@@ -193,7 +221,7 @@ def spool_put(spool, kind, meta, payload):
     return (final, "written")
 
 
-def archive_once(home, spool, state, now, machine_id, agent_logs=None):
+def archive_once(home, spool, state, now, machine_id, agent_logs=None, local_work_log=None):
     """One archive pass over `home` into `spool`; updates `state` in place. Returns {kind: objects written}.
     agent_logs: Sandbox agent log paths to read receipt lines from (default: agent_log_paths(home))."""
     counts = {k: 0 for k in KINDS}
@@ -226,6 +254,14 @@ def archive_once(home, spool, state, now, machine_id, agent_logs=None):
         if rows:
             put("log", {"path": SANDBOX_ATTEMPTS_PATH, "offset": start, "bytes": len(rows)}, rows)
         offsets[key] = new_st
+
+    lw = os.environ.get(LOCAL_WORK_ENV, "").strip() if local_work_log is None else str(local_work_log)
+    if lw:
+        data, new_st, start = read_increment(os.path.expanduser(lw), offsets.get("local-work") or {})
+        rows = local_work_rows(data) if data else b""
+        if rows:
+            put("log", {"path": LOCAL_WORK_PATH, "offset": start, "bytes": len(rows)}, rows)
+        offsets["local-work"] = new_st
 
     done = state.setdefault("lifecycle", {})
     for name, raw, digest in lifecycle_changes(home, done):

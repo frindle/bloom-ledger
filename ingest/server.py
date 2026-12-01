@@ -491,6 +491,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_html(SF.settings_form_page())
         elif self.path == "/settings/depreciation":
             self.send_html(DPG.page())
+        elif self.path.split("?", 1)[0] == "/v1/accounting/usage":
+            try:
+                year = int(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("year", [ACF.utc_today()[:4]])[0])
+                if not 2000 <= year <= 2100:
+                    raise ValueError
+            except ValueError:
+                self.reply(400, {"error": "bad request"})
+                return
+            import bloom_accounting_localwork as LWK
+            with DB_LOCK:
+                AX.create_schema(self.server.db)
+                self.reply(200, LWK.usage_data(self.server.db, year, ACF.effective_settings(self.server.db, "%d-12-31" % year)["values"],
+                                               MPR.names(self.server.db)))
         elif self.path == "/v1/accounting/depreciation":
             import bloom_machine_profiles as MP
             with DB_LOCK:
