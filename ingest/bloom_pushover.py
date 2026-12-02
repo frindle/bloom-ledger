@@ -144,7 +144,7 @@ def push_new_alerts(root, prev_keys, alerts, env_token="", env_user="", now=None
                 continue
             with _lock:
                 if len(_recent(_alert_times, now)) >= ALERT_CAP:
-                    log("alert push cap reached; dropped")
+                    log("alert push failed: cap of %d an hour reached, dropped" % ALERT_CAP)   # "failed" so the error digest sees it
                     continue
                 _alert_times.append(now)
             title, body = alert_message(a)
