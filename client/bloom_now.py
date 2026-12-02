@@ -2,10 +2,13 @@
 
 The snapshot is built from an explicit allowlist of fields read from Darkbloom's daemon-state.json, the sampler's newest
 power-log row and sandbox-jobs sidecar, and a few host facts. Nothing else is copied: no whole files, no keys, no
-attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files. Every read tolerates a
+attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files (the only commands are the
+Sandbox usage check and its read-only direct-egress status, and only when the add-on lists direct-egress, plus three read-only
+system lookups for how this Mac can be reached: scutil --get LocalHostName, ifconfig and netstat). Every read tolerates a
 missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
 latest one per machine."""
 import csv
+import ipaddress
 import json
 import os
 import re
@@ -247,6 +250,272 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
             "disks_online": None if not disks else all(x == "online" for x in disks)}
 
 
+PROVIDER_KEYS = {
+    "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
+    "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",
+    "backend.startup_preload": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
+    "coordinator.private_only": "bool", "local.mode": "str", "local.bind": "bind",
+}
+AGENT_KEYS = {
+    "workers.linux_arm64.slots": "num", "workers.macos_arm64.slots": "num", "storage.max_bytes": "num",
+    "provider_hold.mode": "str", "agent_sessions.enabled": "bool",
+}
+STATUS_KEYS = {"workspaces.max_bytes": "num"}
+MAX_EGRESS = 12
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+_SECTION = re.compile(r"^\[\s*([A-Za-z0-9_.\- ]+?)\s*\]$")
+_KEYLINE = re.compile(r"^([A-Za-z0-9_.\-]+)\s*=\s*(.*)$")
+_NUMBER = re.compile(r"[+-]?\d+(_\d+)*(\.\d+(_\d+)*)?([eE][+-]?\d+)?")
+_EGRESS_FIELD = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+def _toml_value(raw):
+    """bool, int, float or str from the text after `=` (a trailing comment is dropped); None for anything else."""
+    raw = raw.strip()
+    if raw[:1] in ('"', "'"):
+        q = raw[0]
+        end = raw.find(q, 1)
+        if end < 0 or raw[:3] == q * 3 or (q == '"' and "\\" in raw[1:end]):
+            return None
+        rest = raw[end + 1:].strip()
+        return raw[1:end] if rest == "" or rest.startswith("#") else None
+    raw = raw.split("#", 1)[0].strip()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if _NUMBER.fullmatch(raw):
+        clean = raw.replace("_", "")
+        try:
+            return float(clean) if re.search(r"[.eE]", clean) else int(clean)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_toml_flat(text, wanted):
+    """{"section.key": value} for the keys in `wanted` only, from a minimal line parser: [a.b] headers and key = scalar
+    lines. Arrays, inline tables, multi-line strings and everything else are ignored."""
+    out, section, multi = {}, "", None
+    for line in text.splitlines():
+        line = line.strip()
+        if multi:
+            if multi in line:
+                multi = None
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[["):
+            section = None
+            continue
+        if line.startswith("["):
+            m = _SECTION.match(line.split("#", 1)[0].strip())
+            section = m.group(1).replace(" ", "") if m else None
+            continue
+        m = _KEYLINE.match(line)
+        if not m:
+            continue
+        val = m.group(2).strip()
+        for q in ('"""', "'''"):
+            if val.startswith(q) and q not in val[3:]:
+                multi = q
+        if section is None or multi:
+            continue
+        key = (section + "." if section else "") + m.group(1)
+        if key in wanted:
+            v = _toml_value(val)
+            if v is not None:
+                out[key] = v
+    return out
+
+
+def _loopback(v):
+    """True when a bind address (with or without a port) is this Mac only."""
+    h = v.strip().lower()
+    if h.startswith("["):
+        h = h[1:].split("]", 1)[0]
+    elif h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h in LOOPBACK
+
+
+def _setting(v, kind):
+    if kind == "bool":
+        return v if isinstance(v, bool) else None
+    if kind == "num":
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) >= 1e15:
+            return None
+        return v
+    if kind == "str":
+        return _s(v, 40)
+    if kind == "bind":
+        return None if not isinstance(v, str) else ("loopback" if _loopback(v) else "other")
+    return None
+
+
+def _read_json(path):
+    try:
+        d = json.loads(Path(path).read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dig(d, dotted):
+    for part in dotted.split("."):
+        if not isinstance(d, dict):
+            return None
+        d = d.get(part)
+    return d
+
+
+def _egress(d, out):
+    """Bool and number fields, one level deep, of the first top-level object whose key mentions egress."""
+    for k, sub in d.items():
+        if isinstance(k, str) and "egress" in k.lower() and isinstance(sub, dict):
+            for name, v in sub.items():
+                if len(out) >= MAX_EGRESS:
+                    return
+                kind = "bool" if isinstance(v, bool) else "num"
+                if isinstance(name, str) and _EGRESS_FIELD.match(name) and _setting(v, kind) is not None:
+                    out.setdefault("egress." + name, v)
+            return
+
+
+def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None, home=None):
+    """{"provider": {...}, "sandbox": {...}}: a small allowlist of this Mac's Darkbloom and Sandbox settings as flat dotted
+    keys. Reads files (provider.toml, the Sandbox agent.json and status.json); a missing file or field is left out,
+    never null. Never raises. Addresses, names, paths, URLs, hashes and model lists are not copied.
+    With `home` given, and only when `darkbloom-sandbox` with no arguments lists direct-egress, it also runs the read-only
+    `darkbloom-sandbox direct-egress status --json` (5 s timeout, cached 10 min) and copies its bool and number fields.
+    provider.toml: `provider_toml`, else $BLOOM_PROVIDER_TOML, else ~/.config/darkbloom/provider.toml."""
+    prov, sbx = {}, {}
+    env = os.environ if env is None else env
+    try:
+        path = provider_toml or env.get("BLOOM_PROVIDER_TOML") or Path.home() / ".config" / "darkbloom" / "provider.toml"
+        got = parse_toml_flat(Path(path).read_text(errors="replace"), PROVIDER_KEYS)
+        for k, kind in PROVIDER_KEYS.items():
+            v = _setting(got.get(k), kind) if k in got else None
+            if v is not None:
+                prov[k] = v
+    except Exception:  # noqa: BLE001 - settings must never stop the status post
+        pass
+    try:
+        spath, _ = P.resolve_sandbox_status(env, plist)
+        if spath is not None:
+            agent, status = _read_json(spath.parent / "agent.json"), _read_json(spath)
+            for d, keys in ((agent, AGENT_KEYS), (status, STATUS_KEYS)):
+                for k, kind in keys.items():
+                    v = _setting(_dig(d, k), kind)
+                    if v is not None:
+                        sbx[k] = v
+            eg = {}
+            _egress(agent, eg)
+            _egress(status, eg)
+            sbx.update(eg)
+    except Exception:  # noqa: BLE001
+        pass
+    if home is not None:   # a newer Sandbox can print its direct-egress settings; only when its usage text lists direct-egress
+        try:
+            import bloom_restore as R
+            for k, v in R.egress_fields(home, time.time(), plist).items():
+                if k in sbx or len([x for x in sbx if x.startswith("egress.")]) < MAX_EGRESS:
+                    sbx[k] = v
+        except Exception:  # noqa: BLE001
+            pass
+    return {"provider": prov, "sandbox": sbx}
+
+
+def _settings_safe(home=None):
+    try:
+        return settings_part(home=home)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+REACH_KEEP_S = 600             # how long a reach answer is reused (each run is a new process, so it is kept in a small file)
+REACH_NAME = "ledger-reach.json"
+HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}\Z")
+IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\Z")
+_PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")        # the address range VPN devices usually get
+_IFACE = re.compile(r"^([a-z]+\d+):\s+flags=\d+<([^>]*)>")
+_INET = re.compile(r"^\s+inet (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s")
+
+
+def _ipv4(text, nets):
+    """The address when it is a plain dotted-quad inside one of `nets`, else None."""
+    m = IPV4_RE.match(text or "")
+    if not m or any(int(g) > 255 for g in m.groups()):
+        return None
+    ip = ipaddress.ip_address(text)
+    return text if any(ip in n for n in nets) else None
+
+
+def _interfaces(text):
+    """[(name, flags, status, [ipv4 strings])] from `ifconfig` output, in the order printed."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = _IFACE.match(line)
+        if m:
+            cur = [m.group(1), m.group(2).split(","), "", []]
+            out.append(cur)
+        elif cur is not None:
+            s = line.strip()
+            if s.startswith("status:"):
+                cur[2] = s[7:].strip()
+            else:
+                m = _INET.match(line)
+                if m:
+                    cur[3].append(m.group(1))
+    return out
+
+
+def _reach_now(run):
+    """{"local_name", "lan_ip", "vpn_ip", "screen_sharing"}: only what was found. No root, nothing is changed."""
+    out = {}
+    rc, name = run(["/usr/sbin/scutil", "--get", "LocalHostName"])
+    if rc == 0 and HOST_RE.match(name):
+        out["local_name"] = name + ".local"
+    rc, text = run(["/sbin/ifconfig"])
+    if rc == 0:
+        for nm, flags, status, addrs in _interfaces(text):
+            if nm.startswith("en") and status == "active" and "lan_ip" not in out:
+                ip = next((a for a in (_ipv4(x, _PRIVATE) for x in addrs) if a), None)
+                if ip:
+                    out["lan_ip"] = ip
+            elif nm.startswith("utun") and "UP" in flags and "RUNNING" in flags and "vpn_ip" not in out:
+                ip = next((a for a in (_ipv4(x, _PRIVATE + [_CGNAT]) for x in addrs) if a), None)
+                if ip:
+                    out["vpn_ip"] = ip
+    rc, text = run(["/usr/sbin/netstat", "-an", "-p", "tcp"])
+    if rc == 0:
+        out["screen_sharing"] = any(len(f) >= 6 and f[0].startswith("tcp") and f[-1] == "LISTEN" and f[3].rsplit(".", 1)[-1] == "5900"
+                                    for f in (ln.split() for ln in text.splitlines()))
+    return out
+
+
+def reach_part(home, now, run=_run):
+    """How this Mac can be reached, so the owner never types an address; cached for REACH_KEEP_S. Never raises. The values
+    stay on this Mac and in the ledger snapshot: they are never logged or printed here."""
+    path = Path(home) / REACH_NAME
+    try:
+        c = json.loads(path.read_text())
+        if isinstance(c, dict) and isinstance(c.get("at"), (int, float)) and 0 <= now - c["at"] < REACH_KEEP_S and isinstance(c.get("reach"), dict):
+            return c["reach"]
+    except (OSError, ValueError):
+        pass
+    try:
+        reach = _reach_now(run)
+    except Exception:  # noqa: BLE001 - this must never stop the status post
+        return {}
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "reach": reach}, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return reach
+
+
 def host_part(now, run=_run):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
@@ -269,7 +538,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "trace": trace_part(home, now), "host": host_part(now, run),
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
             "ssd": _ssd_part(ssd)}
 
 

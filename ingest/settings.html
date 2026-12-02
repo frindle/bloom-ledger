@@ -83,6 +83,19 @@
   fieldset { border: 1px solid var(--rule); border-radius: 6px; margin: .75rem 0 0; padding: .75rem 1rem 1rem; }
   legend { font-weight: 600; padding: 0 .3rem; }
   ul.wo-summary { margin: .6rem 0 0; padding-left: 1.2rem; color: var(--muted); }
+  #pins details { border: 1px solid var(--rule); border-radius: 6px; padding: .5rem .9rem; margin-top: .6rem; }
+  #pins summary { cursor: pointer; font-weight: 600; }
+  #pins table { margin-top: .6rem; }
+  #pins td code { overflow-wrap: anywhere; }
+  #pins .dot { font-weight: 600; white-space: nowrap; }
+  #pins .dot.matches { color: var(--sealed); } #pins .dot.differs { color: var(--missing); } #pins .dot.missing { color: var(--waiting); }
+  #pins .dot.unchecked { color: var(--muted); font-weight: 400; }
+  #panel .mac-panel { border-top: 1px solid var(--rule); padding: .4rem 0 .8rem; }
+  #panel .action { display: inline-block; margin: 0 .75rem .4rem 0; }
+  #panel input[type=number] { width: 6rem; margin-right: .3rem; }
+  #pins .fix { display: flex; gap: .5rem; align-items: flex-start; margin: .25rem 0 .5rem; }
+  #pins .fix code { flex: 1; font-family: var(--mono); border: 1px solid var(--rule); border-radius: 4px; padding: .3rem .5rem; user-select: all; }
+  #pins .row-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -116,6 +129,20 @@
 </table>
 </div>
 <p class="note" id="rename-note" style="margin-top:.6rem">A machine id cannot be renamed because its history is write-once and hash-chained. To use a new id, add a machine and remove the old one. Removing a machine revokes its token and hides it here; its history is kept.</p>
+</section>
+
+<section aria-labelledby="pins-heading">
+<h2 id="pins-heading">Settings check</h2>
+<p class="note">Each Mac reports a short list of its Darkbloom and Sandbox settings. Keep the ones you want and the ledger raises an alert when a Mac no longer matches. By default the ledger only reads settings and shows the command for you to run on the Mac. A Mac installed with --auto-restore can also put a few of them back itself (see the switch under each Mac): it then runs Darkbloom's own command for that setting, and nothing else.</p>
+<div id="pins"></div>
+<p class="error" id="pins-error" role="alert" hidden></p>
+</section>
+
+<section aria-labelledby="panel-heading">
+<h2 id="panel-heading">Control panel</h2>
+<p class="note">One block per Mac: how to open its screen, and (only on a Mac you allowed it on) the everyday Darkbloom and Sandbox actions.</p>
+<div id="panel"></div>
+<p class="error" id="panel-error" role="alert" hidden></p>
 </section>
 
 <section aria-labelledby="add-heading">
@@ -645,8 +672,251 @@
     } catch (err) { showError(woError, "Can't reach the ledger."); }
   });
 
+  // Settings check: one collapsed section per Mac. The server works out each row's status and fix command.
+  const pinsBox = document.getElementById("pins");
+  const pinsError = document.getElementById("pins-error");
+  const openPins = new Set();
+  const STATUS_TEXT = { matches: "Matches", differs: "Differs", missing: "Missing", unchecked: "Not checked" };
+
+  function showValue(v, reported) {
+    if (!reported && v == null) return "not reported";
+    return typeof v === "boolean" ? (v ? "On" : "Off") : String(v);
+  }
+
+  async function pinAction(path, body) {
+    showError(pinsError, "");
+    try {
+      const res = await post(path, body);
+      if (!res.ok) showError(pinsError, res.body && res.body.error ? "Couldn't do that: " + res.body.error + "." : explain(res));
+    } catch (e) { showError(pinsError, "Can't reach the ledger."); }
+    fetchPins();
+  }
+
+  function renderPins(data) {
+    renderPanel(data.panel || {});
+    pinsBox.replaceChildren();
+    const macs = data.machines || [];
+    if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; pinsBox.appendChild(p); return; }
+    for (const m of macs) {
+      const det = document.createElement("details");
+      det.dataset.id = m.id; det.open = openPins.has(m.id);
+      det.addEventListener("toggle", () => { if (det.open) openPins.add(m.id); else openPins.delete(m.id); });
+      const sum = document.createElement("summary");
+      const bad = m.rows.filter(r => r.status === "differs" || r.status === "missing").length;
+      sum.textContent = "Settings for " + (m.name === m.id ? m.id : m.name + " (" + m.id + ")") + (bad ? " - " + bad + (bad === 1 ? " differs" : " differ") : "");
+      det.appendChild(sum);
+      const rs = m.restore || {};
+      const rp = document.createElement("p"); rp.className = "note";
+      if (rs.mac_allows) {
+        const on = rs.mode === "on";
+        rp.textContent = "Automatic restore is " + (on ? "on" : "off") + " for this Mac. ";
+        rp.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/restore", { id: m.id, mode: on ? "off" : "on" })));
+      } else rp.textContent = "Automatic restore is not set up on this Mac. To allow it, run the installer on this Mac again with --auto-restore.";
+      det.appendChild(rp);
+      if (rs.last) {
+        const lp = document.createElement("p"); lp.className = "note";
+        lp.textContent = "Last restore: " + rs.last.key + ", " + rs.last.outcome + (rs.last.at ? " at " + rs.last.at : "") + (rs.last.seconds != null ? " (" + rs.last.seconds + " s)" : "") + ".";
+        det.appendChild(lp);
+      }
+      if (!m.reports || !m.rows.length) {
+        const p = document.createElement("p"); p.className = "note";
+        p.textContent = m.reports ? "This Mac reports no settings right now." : "This Mac's client doesn't report settings yet. Update the client.";
+        det.appendChild(p); pinsBox.appendChild(det); continue;
+      }
+      const keep = button("Keep these settings", "primary", () => pinAction("/v1/settings/pins/keep", { id: m.id }));
+      det.appendChild(keep);
+      const wrap = document.createElement("div"); wrap.className = "table-wrap";
+      const table = document.createElement("table");
+      const head = document.createElement("thead"), hr = document.createElement("tr");
+      for (const t of ["Setting", "This Mac", "Pinned value", "Status", ""]) { const th = document.createElement("th"); th.scope = "col"; th.textContent = t; hr.appendChild(th); }
+      head.appendChild(hr); table.appendChild(head);
+      const body = document.createElement("tbody");
+      for (const r of m.rows) {
+        const tr = document.createElement("tr");
+        const code = document.createElement("code"); code.textContent = r.key;
+        const dot = document.createElement("span"); dot.className = "dot " + r.status;
+        dot.textContent = "● " + STATUS_TEXT[r.status];
+        const acts = document.createElement("div"); acts.className = "row-actions";
+        if (r.reported) acts.appendChild(button("Use on all Macs", "", () => pinAction("/v1/settings/pins/all", { id: m.id, scope: r.scope, key: r.key })));
+        if (r.pinned) acts.appendChild(button("Stop checking", "", () => pinAction("/v1/settings/pins/remove", { id: m.id, scope: r.scope, key: r.key })));
+        tr.append(cell(code), cell(showValue(r.value, r.reported)), cell(r.pinned ? showValue(r.pinned_value, true) : "not checked"), cell(dot), cell(acts));
+        body.appendChild(tr);
+        if (r.status === "differs" || r.status === "missing") {
+          const ftr = document.createElement("tr"), ftd = cell(null);
+          ftd.setAttribute("colspan", "5");
+          if (r.fix) {
+            const box = document.createElement("div"); box.className = "fix";
+            const c = document.createElement("code"); c.textContent = r.fix;
+            box.append(c, button("Copy", "", () => { if (navigator.clipboard) navigator.clipboard.writeText(r.fix); }));
+            ftd.appendChild(document.createTextNode("To put it back, run this on the Mac:")); ftd.appendChild(box);
+          } else ftd.appendChild(document.createTextNode(r.hint ? "To fix it, " + r.hint + "." : "No command is known for this setting."));
+          ftr.appendChild(ftd); body.appendChild(ftr);
+        }
+      }
+      table.appendChild(body); wrap.appendChild(table); det.appendChild(wrap);
+      pinsBox.appendChild(det);
+    }
+    const note = document.createElement("p"); note.className = "note"; note.textContent = data.note || "";
+    pinsBox.appendChild(note);
+  }
+
+  async function fetchPins() {
+    try {
+      const resp = await fetch("/v1/settings/pins", { cache: "no-store" });
+      if (!resp.ok) throw new Error("HTTP error");
+      renderPins(await resp.json());
+    } catch (e) { showError(pinsError, "Can't load the settings check."); }
+  }
+
+  // Control panel: one block per Mac. The server works out the Screen Sharing links from what the Mac reports.
+  const panelBox = document.getElementById("panel");
+  const panelError = document.getElementById("panel-error");
+
+  let lastPanel = {};
+
+  function renderPanel(data) {
+    lastPanel = data;
+    panelBox.replaceChildren();
+    const macs = data.machines || [];
+    if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; panelBox.appendChild(p); return; }
+    for (const m of macs) {
+      const box = document.createElement("div"); box.className = "mac-panel"; box.dataset.id = m.id;
+      const h = document.createElement("h3"); h.textContent = m.name === m.id ? m.id : m.name + " (" + m.id + ")";
+      box.appendChild(h);
+      const sc = m.screen || {};
+      if (sc.state === "off") {
+        const p = document.createElement("p"); p.className = "note"; p.textContent = sc.text; box.appendChild(p);
+      } else if (sc.state === "links") {
+        const row = document.createElement("p");
+        for (const l of sc.links) { const a = document.createElement("a"); a.href = l.href; a.textContent = l.label; row.append(a, document.createTextNode(" ")); }
+        box.appendChild(row);
+        const n = document.createElement("p"); n.className = "note"; n.textContent = sc.text; box.appendChild(n);
+      } else {
+        const p = document.createElement("p"); p.className = "note";
+        p.textContent = m.reports ? "This Mac has not reported how to reach it yet. Update the client." : "This Mac has not reported yet."; box.appendChild(p);
+      }
+      const addr = field(m.screen_share || "", "Screen Sharing address for " + m.id, "text", "screen-" + m.id);
+      const err = document.createElement("div"); err.className = "error"; err.hidden = true;
+      const label = document.createElement("span"); label.className = "note"; label.textContent = "Use this address for the home link instead (optional): ";
+      const save = button("Save address", "", async () => {
+        showError(err, "");
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, screen_share: addr.value.trim() || null });
+          if (res.ok) fetchPins(); else showError(err, explain(res) || "Couldn't save that address.");
+        } catch (e) { showError(err, "Can't reach the ledger."); }
+      });
+      box.append(label, addr, save, err);
+      const cs = field(m.clamshell_url || "", "Clamshell address for " + m.id, "text", "clamshell-" + m.id);
+      cs.placeholder = "https://";
+      const csErr = document.createElement("div"); csErr.className = "error"; csErr.hidden = true;
+      const csLabel = document.createElement("span"); csLabel.className = "note"; csLabel.textContent = " Clamshell address (optional, https): ";
+      const csSave = button("Save Clamshell address", "", async () => {
+        showError(csErr, "");
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, clamshell_url: cs.value.trim() || null });
+          if (res.ok) fetchPins(); else showError(csErr, explain(res) || "Couldn't save that address.");
+        } catch (e) { showError(csErr, "Can't reach the ledger."); }
+      });
+      box.append(document.createElement("br"), csLabel, cs, csSave, csErr);
+      renderActions(box, m, data.actions || [], data.how || "");
+      panelBox.appendChild(box);
+    }
+    if (panelTimer) clearTimeout(panelTimer);
+    panelTimer = macs.some(m => m.remote && m.remote.waiting) ? setTimeout(fetchPins, 8000) : 0;   // look again while an action is waiting
+  }
+
+  let panelTimer = 0;
+  let confirming = null;         // {id, name}: the action whose inline "Run ...?" is open
+  const drafts = {};             // numbers typed into numbered actions, kept across redraws
+
+  function outcomeText(r) {
+    if (r.state === "expired") return "not picked up (it expired)";
+    const o = r.outcome || "";
+    if (o === "ok") return "done";
+    if (o === "failed") return "failed";
+    if (o === "rejected") return "rejected by the Mac";
+    return o.indexOf("skipped:") === 0 ? "skipped (" + o.slice(8) + ")" : "no result";
+  }
+
+  async function runAction(m, name, arg) {
+    showError(panelError, "");
+    confirming = null;
+    const body = { id: m.id, name: name };
+    if (arg != null) body.arg = arg;
+    try {
+      const res = await post("/v1/settings/remote/run", body);
+      if (!res.ok) showError(panelError, res.body && res.body.error ? "Couldn't do that: " + res.body.error + "." : explain(res));
+    } catch (e) { showError(panelError, "Can't reach the ledger."); }
+    fetchPins();
+  }
+
+  function renderActions(box, m, actions, how) {
+    const rm = m.remote || {};
+    const sw = document.createElement("p"); sw.className = "note";
+    if (!rm.mac_allows) {
+      sw.textContent = "Actions are not set up on this Mac. To allow them, run the installer on this Mac again with --remote-actions.";
+      box.appendChild(sw); return;
+    }
+    const on = rm.mode === "on";
+    sw.textContent = "Actions are " + (on ? "on" : "off") + " for this Mac. ";
+    sw.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/remote", { id: m.id, mode: on ? "off" : "on" })));
+    box.appendChild(sw);
+    if (!on) return;
+    const label = n => (actions.find(a => a.name === n) || {}).label || n;
+    if (rm.waiting) {
+      const p = document.createElement("p"); p.className = "note";
+      p.textContent = "Waiting for " + m.name + " to pick up: " + label(rm.waiting.name) + (rm.waiting.arg != null ? " (" + rm.waiting.arg + ")" : "") + ". This can take a minute.";
+      box.appendChild(p);
+    } else if (rm.last) {
+      const p = document.createElement("p"); p.className = "note";
+      p.textContent = "Last action: " + label(rm.last.name) + (rm.last.arg != null ? " (" + rm.last.arg + ")" : "") + ", " + outcomeText(rm.last) + (rm.last.seconds != null ? " (" + rm.last.seconds + " s)" : "") + ".";
+      box.appendChild(p);
+    }
+    const list = document.createElement("div"); list.className = "row-actions";
+    for (const a of actions) {
+      const key = m.id + "|" + a.name;
+      const wrap = document.createElement("span"); wrap.className = "action";
+      let num = null;
+      if (a.arg) {
+        num = document.createElement("input"); num.type = "number";
+        num.setAttribute("min", String(a.arg.min)); num.setAttribute("max", String(a.arg.max)); num.setAttribute("step", "1");
+        num.setAttribute("aria-label", a.label + " (" + a.arg.unit + ") on " + m.id);
+        num.value = drafts[key] == null ? "" : drafts[key];
+        num.addEventListener("input", () => { drafts[key] = num.value; });
+        wrap.appendChild(num);
+      }
+      const arg = () => {
+        if (!num) return null;
+        const v = num.value.trim();
+        const n = Number(v);
+        if (v === "" || !Number.isInteger(n) || n < a.arg.min || n > a.arg.max) { showError(panelError, a.label + ": enter a whole number from " + a.arg.min + " to " + a.arg.max + " (" + a.arg.unit + ")."); return undefined; }
+        return n;
+      };
+      if (confirming && confirming.id === m.id && confirming.name === a.name) {
+        const q = document.createElement("span");
+        q.textContent = "Run " + a.name + " on " + m.name + "? ";
+        wrap.append(q, button("Run", "primary", () => { const n = arg(); if (n !== undefined) runAction(m, a.name, n); }),
+                    button("Cancel", "", () => { confirming = null; renderPanel(lastPanel); }));
+      } else {
+        const b = button(a.label, "", () => {
+          const n = arg();
+          if (n === undefined) return;
+          showError(panelError, "");
+          if (a.confirm) { confirming = { id: m.id, name: a.name }; renderPanel(lastPanel); } else runAction(m, a.name, n);
+        });
+        b.title = a.runs || "";
+        if (rm.waiting) b.disabled = true;
+        wrap.appendChild(b);
+      }
+      list.appendChild(wrap);
+    }
+    box.appendChild(list);
+  }
+
   fetchSettings();
   setInterval(fetchSettings, 60000);
+  fetchPins();
+  setInterval(fetchPins, 60000);
 })();
 </script>
 </body>

@@ -9,7 +9,10 @@ Guards (all must hold):
   - the target is on disk and fits in memory
   - at least MIN_GAP_S since the last switch (there is no daily cap)
   - BACKOFF_S since the last failed switch
-State (switch history, remembered target) lives in <home>/ledger-control.json. Config is control.json next to the client."""
+State (switch history, remembered target) lives in <home>/ledger-control.json. Config is control.json next to the client.
+
+This module only switches models. Putting pinned settings back is a separate opt-in (control.json "auto_restore",
+bloom_restore.py); it shares this file's idle test and the switch history in ledger-control.json."""
 import json
 import os
 import re
@@ -83,15 +86,24 @@ def models_on_disk(home):
         return []
 
 
-def check(now, snap, target, st, on_disk):
-    """(ok, waiting_for): the first guard that does not hold, or (True, None)."""
-    dbk, mem = snap.get("darkbloom") or {}, snap.get("memory") or {}
+def idle(snap):
+    """(ok, why): the daemon state is fresh, no request is running or waiting and no model is loading. bloom_restore uses it too."""
+    dbk = snap.get("darkbloom") or {}
     if dbk.get("state_file") != "ok":
         return False, "Darkbloom state is not fresh"
     if dbk.get("load_transition_active") or dbk.get("state") == "loading":
         return False, "a model is loading"
     if dbk.get("inference_active") or any((m.get("running") or 0) + (m.get("waiting") or 0) > 0 for m in dbk.get("models") or []):
         return False, "requests in flight"
+    return True, None
+
+
+def check(now, snap, target, st, on_disk):
+    """(ok, waiting_for): the first guard that does not hold, or (True, None)."""
+    dbk, mem = snap.get("darkbloom") or {}, snap.get("memory") or {}
+    ok, why = idle(snap)
+    if not ok:
+        return False, why
     if set(target["models"]) == set(dbk.get("serving") or []):
         return False, "already serving the target"
     missing = [m for m in target["models"] if m not in on_disk]

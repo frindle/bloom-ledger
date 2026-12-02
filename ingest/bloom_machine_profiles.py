@@ -3,11 +3,29 @@
 Stored in the ledger's sqlite index db. A profile is never deleted; removing a machine only sets active to 0, so
 every historical row for that machine stays. Money is integer cents, dates are YYYY-MM-DD."""
 import datetime as dt
+import re
 
 import bloom_ingest
 
 ACQUISITIONS = ("leased", "purchased")
-FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents")
+FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents",
+          "screen_share", "clamshell_url")
+# screen_share: optional address that replaces the detected home address in the Screen Sharing link (a host name such as
+# mac-1.local, or a dotted-quad IPv4 such as 10.0.0.5). clamshell_url: optional https address of the Mac's Clamshell web
+# client (its tunnel hostname or LAN certificate name, such as https://mac-1.example.com). Both empty by default and kept out
+# of list_profiles; read them with reach_settings().
+HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,3}\Z")
+CLAMSHELL_RE = re.compile(r"^https://[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,6}(:\d{1,5})?(/[A-Za-z0-9._~/?=&%-]{0,120})?\Z")
+IPV4_RE = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
+
+
+def valid_address(v):
+    """True for a dotted-quad IPv4 or a plain host name; anything made only of digits and dots must be a real IPv4."""
+    if not isinstance(v, str):
+        return False
+    if re.fullmatch(r"[0-9.]+", v):
+        return bool(IPV4_RE.match(v))
+    return bool(HOST_RE.match(v))
 
 
 def create_table(db):
@@ -17,7 +35,8 @@ def create_table(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(machine_profiles)")]
     if "acquisition" not in cols:
         db.execute("ALTER TABLE machine_profiles ADD COLUMN acquisition TEXT")
-    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER")):
+    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER"), ("screen_share", "TEXT"),
+                     ("clamshell_url", "TEXT")):
         if col not in cols:
             db.execute("ALTER TABLE machine_profiles ADD COLUMN " + col + " " + typ)
     db.commit()
@@ -51,6 +70,14 @@ def validate_profile(fields):
             v = fields[ckey]
             if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
                 errors[ckey] = ckey + " must be a positive integer"
+    if "screen_share" in fields:
+        v = fields["screen_share"]
+        if v is not None and not valid_address(v):
+            errors["screen_share"] = "screen_share must be a host name like mac-1.local or an IPv4 address like 10.0.0.5"
+    if "clamshell_url" in fields:
+        v = fields["clamshell_url"]
+        if v is not None and not valid_clamshell_url(v):
+            errors["clamshell_url"] = "clamshell_url must be an https address like https://mac-1.example.com"
     if "acquisition" in fields:
         v = fields["acquisition"]
         if v is not None and v not in ACQUISITIONS:
@@ -93,6 +120,18 @@ def list_profiles(db):
         out[mid] = {"display_name": name, "model": model, "lease_start": start, "lease_monthly_cents": cents,
                     "acquisition": acq or "leased", "in_service": ins, "purchase_cents": pc, "active": bool(active)}
     return out
+
+
+def valid_clamshell_url(v):
+    return isinstance(v, str) and len(v) <= 200 and bool(CLAMSHELL_RE.match(v))
+
+
+def reach_settings(db):
+    """{machine_id: {"screen_share": address or None, "clamshell_url": https address or None}} for every profile."""
+    create_table(db)
+    return {mid: {"screen_share": a if isinstance(a, str) and valid_address(a) else None,
+                  "clamshell_url": u if valid_clamshell_url(u) else None}
+            for mid, a, u in db.execute("SELECT machine_id, screen_share, clamshell_url FROM machine_profiles")}
 
 
 def names(db):

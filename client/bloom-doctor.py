@@ -85,6 +85,29 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
     missing = [j for j in JOBS if not loaded("dev.bloom-ledger." + j)]
     add("FAIL" if missing else "PASS", "Background jobs loaded", ("not loaded: " + ", ".join(missing)) if missing else "%d of %d" % (len(JOBS), len(JOBS)),
         "Rerun the installer; it is safe to run again.")
+    try:   # counts only, never values
+        import bloom_now as N
+        st = N.settings_part(env)
+        add("INFO", "Settings reported to the ledger", "%d provider, %d sandbox" % (len(st["provider"]), len(st["sandbox"])),
+            "Nothing to do. Pin the ones you want kept on the ledger's Machines page.")
+    except Exception:  # noqa: BLE001 - the doctor never stops on this
+        add("INFO", "Settings reported to the ledger", "could not read")
+    try:
+        import bloom_restore as R
+        on = R.enabled(Path(__file__).resolve().parent)
+        add("INFO", "Auto-restore of pinned settings", "on" if on else "off",
+            "Off unless this Mac was installed with --auto-restore." if not on else
+            "Runs only the Darkbloom commands in bloom_restorable.py, and only when the ledger also has it on for this Mac.")
+    except Exception:  # noqa: BLE001
+        add("INFO", "Auto-restore of pinned settings", "could not read")
+    try:
+        import bloom_act as A
+        on = A.enabled(Path(__file__).resolve().parent)
+        add("INFO", "Remote actions (control panel)", "on" if on else "off",
+            "Off unless this Mac was installed with --remote-actions." if not on else
+            "Runs only the commands in bloom_actions.py, and only when the ledger also has it on for this Mac.")
+    except Exception:  # noqa: BLE001
+        add("INFO", "Remote actions (control panel)", "could not read")
     add("INFO", "BloomGauge (optional)", "switched on" if cfg.get("bloomgauge") else "optional: not set up", "Nothing to do. It is never required.")
     return out
 

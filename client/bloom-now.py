@@ -4,16 +4,19 @@
   bloom-now.py            build one snapshot and POST it to <ingest>/v1/status/now
   bloom-now.py --print    print the snapshot that would be sent (no token needed, nothing sent)
 
-Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom. Failures are silent: the next minute tries again."""
+Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom, except the three opt-ins in control.json: model switching (bloom_control.py), restoring
+pinned settings (bloom_restore.py) and the control-panel actions (bloom_act.py), each limited to the commands named there. Failures are silent: the next minute tries again."""
 import json
 import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bloom_act as A  # noqa: E402
 import bloom_control as C  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
 import bloom_now as N  # noqa: E402
+import bloom_restore as R  # noqa: E402
 import bloom_ship as S  # noqa: E402
 
 
@@ -25,6 +28,21 @@ def main(argv=None):
         snap["control"] = C.step(home, Path(__file__).resolve().parent, snap)
     except Exception:  # noqa: BLE001 - switching must never stop the status post
         snap["control"] = {"enabled": False, "state": "error"}
+    here = Path(__file__).resolve().parent
+    try:   # opt-in (control.json "auto_restore"): put pinned settings back with Darkbloom's own CLI, guarded
+        snap["control"]["auto_restore"] = R.enabled(here)
+        last = None if "--print" in argv else R.step(home, here, snap)   # --print never runs a command
+        if last:
+            snap["restore"] = last
+    except Exception:  # noqa: BLE001 - restoring must never stop the status post
+        pass
+    try:   # opt-in (control.json "remote_actions"): run the one control-panel action the ledger queued, guarded
+        snap["control"]["remote_actions"] = A.enabled(here)
+        done = None if "--print" in argv else A.step(home, here)   # --print never runs a command
+        if done:
+            snap["action"] = done
+    except Exception:  # noqa: BLE001 - actions must never stop the status post
+        pass
     if "--print" in argv:
         print(json.dumps(snap, indent=2, sort_keys=True))
         return 0
@@ -35,8 +53,18 @@ def main(argv=None):
     if not token:
         return 2
     res, reply = N.post_reply(url, token, snap, S.open_no_redirect)
-    if res == "ok" and C.enabled(Path(__file__).resolve().parent):
+    if res == "ok" and C.enabled(here):
         C.remember_target(home, (reply or {}).get("target"))
+    if res == "ok" and R.enabled(here):
+        try:
+            R.remember_target(home, (reply or {}).get("restore"))
+        except Exception:  # noqa: BLE001
+            pass
+    if res == "ok" and A.enabled(here):
+        try:
+            A.remember(home, (reply or {}).get("action"))
+        except Exception:  # noqa: BLE001
+            pass
     return 1 if res == "auth" else 0
 
 

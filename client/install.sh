@@ -14,6 +14,14 @@
 #   --auto-switch   let the ledger switch this Mac's Darkbloom model (writes control.json next to the client). Off unless
 #                   given, and still needs the per-Mac switch in the ledger. Switches only with `darkbloom switch --model`,
 #                   only when idle, at most once per 30 minutes (no daily cap). Rerunning without it turns it off again
+#   --auto-restore  let the ledger put this Mac's pinned Darkbloom settings back (writes control.json next to the client). Off
+#                   unless given, and still needs the per-Mac switch in the ledger. Runs only the Darkbloom CLI commands in
+#                   bloom_restorable.py (never start, stop, update or --force), at most one attempt per setting per 6 hours,
+#                   and settings that need a restart only when the Mac is idle. Rerunning without it turns it off again
+#   --remote-actions  let the ledger's control panel run everyday Darkbloom and Sandbox actions on this Mac (writes control.json
+#                   next to the client). Off unless given, and still needs the per-Mac switch in the ledger. Runs only the
+#                   commands in bloom_actions.py (restart, autopilot, idle, cache limit, auto-update, Sandbox pause / resume /
+#                   schedule off), one at a time, never start, stop, update or --force. Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -32,7 +40,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 REMOTE_ACTIONS=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -46,6 +54,8 @@ while [ $# -gt 0 ]; do
     --no-bloomgauge) BG=no; shift ;;
     --earnings) EARNINGS=1; shift ;;
     --auto-switch) AUTO_SWITCH=1; shift ;;
+    --auto-restore) AUTO_RESTORE=1; shift ;;
+    --remote-actions) REMOTE_ACTIONS=1; shift ;;
     --replace-old) REPLACE_OLD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-data) DELETE_DATA=1; shift ;;
@@ -208,12 +218,22 @@ rm -rf "$APP/client"
 mv "$APP/client.new" "$APP/client"
 BIN="$APP/client"
 # The options this install was given, kept for the self-updater: an update changes files only, never these or the jobs below.
-printf '{"earnings": %s, "auto_switch": %s, "replace_old": %s}\n' \
+printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %s}\n' \
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+  "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ]; then
+  printf '{"auto_switch": %s, "auto_restore": %s, "remote_actions": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+    "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+fi
+if [ "$REMOTE_ACTIONS" = 1 ]; then
+  say "control-panel actions are allowed on this Mac (turn them on per Mac in the ledger; they stay off until you do)"
+fi
 if [ "$AUTO_SWITCH" = 1 ]; then
-  printf '%s\n' '{"auto_switch": true}' > "$BIN/control.json"
   say "automatic model switching is allowed on this Mac (turn it on per Mac in the ledger; it stays off until you do)"
+fi
+if [ "$AUTO_RESTORE" = 1 ]; then
+  say "automatic restore of pinned settings is allowed on this Mac (turn it on per Mac in the ledger; it stays off until you do)"
 fi
 
 if [ "$UPGRADE" != 1 ]; then

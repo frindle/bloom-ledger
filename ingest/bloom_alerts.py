@@ -2,6 +2,8 @@
 (it rolls off after ~40 h)."""
 
 import bloom_accounting_localwork as LW
+import bloom_restorable as RB
+import bloom_settings_pins as SP
 
 SILENT_S = 30 * 60
 RING_S = 12 * 3600
@@ -36,8 +38,37 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
                                "process": r["name"], "minutes": r["minutes"], "text": LW.runaway_text(r)})
     except Exception:   # noqa: BLE001 - no minutes table yet
         pass
+    try:   # a pinned setting that no longer matches what the Mac reports (nothing is pinned by default)
+        auto = {}
+        for d in SP.drift(db, now, silent_s):
+            mid = d["machine_id"]
+            who = names.get(mid, mid)
+            actual = "missing" if d["actual"] is None else d["actual"]
+            if mid not in auto:
+                auto[mid] = SP.restore_on(db, mid)
+            act = RB.action_for(d["scope"], d["key"])
+            head = "%s: %s is %s, you pinned %s." % (who, d["key"], actual, d["expected"])
+            hint = RB.hint(d["scope"], d["key"])
+            fix = d["fix"]
+            if auto[mid] and act is not None and RB.valid(d["key"], d["expected"]):
+                tail = "It will be restored automatically when this Mac is idle."
+                fix = None   # nothing to run by hand yet; settings-restore-failed carries the command if it comes to that
+            elif hint:
+                tail = "To fix it, %s." % hint
+            else:
+                tail = SP.RESTART_NOTE
+            alerts.append({"alert": "settings-drift", "machine_id": mid, "name": who, "key": d["key"],
+                           "expected": d["expected"], "actual": d["actual"], "fix": fix, "text": head + " " + tail})
+            if act is not None and SP.failed_twice(db, mid, sorted(act["keys"])):
+                alerts.append({"alert": "settings-restore-failed", "machine_id": mid, "name": who, "key": d["key"],
+                               "expected": d["expected"], "actual": d["actual"], "fix": d["fix"],
+                               "text": "%s: putting %s back failed twice in a row."
+                                       % (who, d["key"]) + (" Run it on the Mac: " + d["fix"] if d["fix"] else " Change it on the Mac.")})
+    except Exception:   # noqa: BLE001 - no pins or snapshot table yet
+        pass
     return alerts
 
 
 def alert_key(a):
-    return f"{a['alert']}:{a['machine_id']}:{a.get('manifest', '')}{a.get('process', '')}:{a.get('level', '')}"
+    base = f"{a['alert']}:{a['machine_id']}:{a.get('manifest', '')}{a.get('process', '')}:{a.get('level', '')}"
+    return base + (":" + a["key"] if a.get("key") else "")

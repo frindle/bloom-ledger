@@ -3,8 +3,10 @@
 The body is re-filtered against the same allowlist the Mac builds from, so an unknown or oversized field never reaches the
 table or the page, whatever a client sends. GET /v1/status/now lists every known machine with its age and whether it is stale."""
 import json
+import re
 import sqlite3
 
+import bloom_actions as AC
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
@@ -31,16 +33,42 @@ SPEC = {
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
     },
-    "control": {"enabled": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+    "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
+    "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},
+    "action": {"id": "action_id", "name": "action_name", "outcome": "action_outcome", "at": STR, "seconds": NUM},
+    "control": {"enabled": BOOL, "auto_restore": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
     "sandbox": {"state": STR, "status_age_s": NUM, "mode": STR, "session": STR, "jobs_running": NUM, "version": STR,
                 "updating": BOOL, "disks_online": BOOL,
                 "slots": {"linux": {"free": NUM, "total": NUM}, "macos": {"free": NUM, "total": NUM}}},
+    "settings": "settings",
     "trace": "trace",
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL},
 }
+
+
+SETTING_KEY = re.compile(r"^[a-z0-9_.]{1,64}$")
+MAX_SETTING_KEYS = 40
+
+
+def _flat(v):
+    """A flat map of short key -> bool, number or short string; anything else is dropped."""
+    out = {}
+    for k, x in (v.items() if isinstance(v, dict) else ()):
+        if len(out) >= MAX_SETTING_KEYS:
+            break
+        if not isinstance(k, str) or not SETTING_KEY.match(k):
+            continue
+        if isinstance(x, bool) or (isinstance(x, (int, float)) and x == x and abs(x) < 1e15) or (isinstance(x, str) and len(x) <= 40):
+            out[k] = x
+    return out
+
+
+HOSTNAME = re.compile(r"^[A-Za-z0-9-]{1,63}\.local\Z")
+IPV4 = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
+_STRICT = {"local_name": HOSTNAME, "ipv4": IPV4}
 
 
 def _clean(v, spec):
@@ -48,6 +76,14 @@ def _clean(v, spec):
         return {k: _clean(v.get(k), s) for k, s in spec.items()} if isinstance(v, dict) else None
     if isinstance(spec, list):
         return [r for r in (_clean(x, spec[0]) for x in v[:16]) if r] if isinstance(v, list) else []
+    if spec in _STRICT:   # a name or address: exactly the expected shape, else dropped
+        return v if isinstance(v, str) and _STRICT[spec].match(v) else None
+    if spec in ("action_id", "action_name", "action_outcome"):
+        ok = (AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
+              else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
+        return v if ok else None
+    if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
+        return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if spec == STR:
         return v[:120] if isinstance(v, str) else None
     if spec == NUM:
@@ -88,7 +124,24 @@ def post(db, machine_id, body, now):
                "ON CONFLICT(machine_id) DO UPDATE SET received_at = excluded.received_at, snapshot = excluded.snapshot",
                (machine_id, now, json.dumps(snap, sort_keys=True)))
     db.commit()
-    return (200, {"ok": True})
+    reply = {"ok": True}
+    try:   # an auto-restore attempt the Mac reports, and the drifted settings it may put back (only when switched on for it)
+        import bloom_settings_pins as SP
+        SP.record_restore(db, machine_id, snap.get("restore"), now)
+        items = SP.restore_items(db, machine_id, now, STALE_S)
+        if items:
+            reply["restore"] = items
+    except Exception:   # noqa: BLE001 - never fail a status post over this
+        pass
+    try:   # the result of a control-panel action the Mac ran, and the one queued action it may run next (only when switched on)
+        import bloom_remote as RMT
+        RMT.record(db, machine_id, snap.get("action"), now)
+        act = RMT.reply_action(db, machine_id, now)
+        if act:
+            reply["action"] = act
+    except Exception:   # noqa: BLE001
+        pass
+    return (200, reply)
 
 
 def earned_today(db, ids, today, settings, day_tz="UTC"):
