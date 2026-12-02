@@ -87,16 +87,16 @@ def _same(a, b):
 
 
 def _already(snap, items):
-    """Items whose value this Mac already reports as wanted are dropped (the setting was fixed since the reply)."""
+    """Items of a table row whose values this Mac already reports as wanted are dropped (fixed since the reply). A row that
+    sets several keys together (the egress caps) is kept whole while any one of its keys still differs, so it can be built."""
     cur = snap.get("settings") if isinstance(snap.get("settings"), dict) else {}
-    out = []
+    differs = set()
     for it in items:
         a = RB.RESTORABLE[it["key"]]
         have = cur.get(a["scope"]) if isinstance(cur.get(a["scope"]), dict) else {}
-        if it["key"] in have and _same(have[it["key"]], it["expected"]):
-            continue
-        out.append(it)
-    return out
+        if not (it["key"] in have and _same(have[it["key"]], it["expected"])):
+            differs.add(a["id"])
+    return [it for it in items if RB.RESTORABLE[it["key"]]["id"] in differs]
 
 
 # ---- the Sandbox command line tool (usage check and read-only status) ----
