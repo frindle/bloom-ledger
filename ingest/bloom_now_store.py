@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 
+import bloom_actions as AC
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
@@ -33,7 +34,9 @@ SPEC = {
         "slots": [{"model": STR, "state": STR}],
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
-    "control": {"enabled": BOOL, "auto_restore": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+    "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},
+    "action": {"id": "action_id", "name": "action_name", "outcome": "action_outcome", "at": STR, "seconds": NUM},
+    "control": {"enabled": BOOL, "auto_restore": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
@@ -63,7 +66,18 @@ def _flat(v):
     return out
 
 
+HOSTNAME = re.compile(r"^[A-Za-z0-9-]{1,63}\.local\Z")
+IPV4 = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
+_STRICT = {"local_name": HOSTNAME, "ipv4": IPV4}
+
+
 def _clean(v, spec):
+    if spec in _STRICT:   # a name or address: exactly the expected shape, else dropped
+        return v if isinstance(v, str) and _STRICT[spec].match(v) else None
+    if spec in ("action_id", "action_name", "action_outcome"):
+        ok =(AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
+              else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
+        return v if ok else None
     if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
         return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if isinstance(spec, dict):

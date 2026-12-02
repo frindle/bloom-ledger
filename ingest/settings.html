@@ -135,6 +135,13 @@
 <p class="error" id="pins-error" role="alert" hidden></p>
 </section>
 
+<section aria-labelledby="panel-heading">
+<h2 id="panel-heading">Control panel</h2>
+<p class="note">One block per Mac: how to open its screen, and (only on a Mac you allowed it on) the everyday Darkbloom and Sandbox actions.</p>
+<div id="panel"></div>
+<p class="error" id="panel-error" role="alert" hidden></p>
+</section>
+
 <section aria-labelledby="add-heading">
 <h2 id="add-heading">Add a machine</h2>
 <form id="add-form" class="row-form">
@@ -683,6 +690,7 @@
   }
 
   function renderPins(data) {
+    renderPanel(data.panel || {});
     pinsBox.replaceChildren();
     const macs = data.machines || [];
     if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; pinsBox.appendChild(p); return; }
@@ -755,6 +763,45 @@
       if (!resp.ok) throw new Error("HTTP error");
       renderPins(await resp.json());
     } catch (e) { showError(pinsError, "Can't load the settings check."); }
+  }
+
+  // Control panel: one block per Mac. The server works out the Screen Sharing links from what the Mac reports.
+  const panelBox = document.getElementById("panel");
+  const panelError = document.getElementById("panel-error");
+
+  function renderPanel(data) {
+    panelBox.replaceChildren();
+    const macs = data.machines || [];
+    if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; panelBox.appendChild(p); return; }
+    for (const m of macs) {
+      const box = document.createElement("div"); box.className = "mac-panel"; box.dataset.id = m.id;
+      const h = document.createElement("h3"); h.textContent = m.name === m.id ? m.id : m.name + " (" + m.id + ")";
+      box.appendChild(h);
+      const sc = m.screen || {};
+      if (sc.state === "off") {
+        const p = document.createElement("p"); p.className = "note"; p.textContent = sc.text; box.appendChild(p);
+      } else if (sc.state === "links") {
+        const row = document.createElement("p");
+        for (const l of sc.links) { const a = document.createElement("a"); a.href = l.href; a.textContent = l.label; row.append(a, document.createTextNode(" ")); }
+        box.appendChild(row);
+        const n = document.createElement("p"); n.className = "note"; n.textContent = sc.text; box.appendChild(n);
+      } else {
+        const p = document.createElement("p"); p.className = "note";
+        p.textContent = m.reports ? "This Mac has not reported how to reach it yet. Update the client." : "This Mac has not reported yet."; box.appendChild(p);
+      }
+      const addr = field(m.screen_share || "", "Screen Sharing address for " + m.id, "text", "screen-" + m.id);
+      const err = document.createElement("div"); err.className = "error"; err.hidden = true;
+      const label = document.createElement("span"); label.className = "note"; label.textContent = "Use this address for the home link instead (optional): ";
+      const save = button("Save address", "", async () => {
+        showError(err, "");
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, screen_share: addr.value.trim() || null });
+          if (res.ok) fetchPins(); else showError(err, explain(res) || "Couldn't save that address.");
+        } catch (e) { showError(err, "Can't reach the ledger."); }
+      });
+      box.append(label, addr, save, err);
+      panelBox.appendChild(box);
+    }
   }
 
   fetchSettings();

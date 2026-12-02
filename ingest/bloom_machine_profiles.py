@@ -3,11 +3,26 @@
 Stored in the ledger's sqlite index db. A profile is never deleted; removing a machine only sets active to 0, so
 every historical row for that machine stays. Money is integer cents, dates are YYYY-MM-DD."""
 import datetime as dt
+import re
 
 import bloom_ingest
 
 ACQUISITIONS = ("leased", "purchased")
-FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents")
+FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents",
+          "screen_share")
+# screen_share: optional address that replaces the detected home address in the Screen Sharing link (a host name such as
+# mac-1.local, or a dotted-quad IPv4 such as 10.0.0.5). Empty by default. Kept out of list_profiles; read it with screen_shares().
+HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,3}\Z")
+IPV4_RE = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
+
+
+def valid_address(v):
+    """True for a dotted-quad IPv4 or a plain host name; anything made only of digits and dots must be a real IPv4."""
+    if not isinstance(v, str):
+        return False
+    if re.fullmatch(r"[0-9.]+", v):
+        return bool(IPV4_RE.match(v))
+    return bool(HOST_RE.match(v))
 
 
 def create_table(db):
@@ -17,7 +32,7 @@ def create_table(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(machine_profiles)")]
     if "acquisition" not in cols:
         db.execute("ALTER TABLE machine_profiles ADD COLUMN acquisition TEXT")
-    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER")):
+    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER"), ("screen_share", "TEXT")):
         if col not in cols:
             db.execute("ALTER TABLE machine_profiles ADD COLUMN " + col + " " + typ)
     db.commit()
@@ -51,6 +66,10 @@ def validate_profile(fields):
             v = fields[ckey]
             if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v <= 0):
                 errors[ckey] = ckey + " must be a positive integer"
+    if "screen_share" in fields:
+        v = fields["screen_share"]
+        if v is not None and not valid_address(v):
+            errors["screen_share"] = "screen_share must be a host name like mac-1.local or an IPv4 address like 10.0.0.5"
     if "acquisition" in fields:
         v = fields["acquisition"]
         if v is not None and v not in ACQUISITIONS:
@@ -93,6 +112,13 @@ def list_profiles(db):
         out[mid] = {"display_name": name, "model": model, "lease_start": start, "lease_monthly_cents": cents,
                     "acquisition": acq or "leased", "in_service": ins, "purchase_cents": pc, "active": bool(active)}
     return out
+
+
+def screen_shares(db):
+    """{machine_id: address} for the Macs that have a Screen Sharing address set."""
+    create_table(db)
+    return {mid: v for mid, v in db.execute("SELECT machine_id, screen_share FROM machine_profiles")
+            if isinstance(v, str) and valid_address(v)}
 
 
 def names(db):

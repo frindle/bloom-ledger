@@ -3,10 +3,12 @@
 The snapshot is built from an explicit allowlist of fields read from Darkbloom's daemon-state.json, the sampler's newest
 power-log row and sandbox-jobs sidecar, and a few host facts. Nothing else is copied: no whole files, no keys, no
 attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files (the only commands are the
-Sandbox usage check and its read-only direct-egress status, and only when the add-on lists direct-egress). Every read tolerates a
+Sandbox usage check and its read-only direct-egress status, and only when the add-on lists direct-egress, plus three read-only
+system lookups for how this Mac can be reached: scutil --get LocalHostName, ifconfig and netstat). Every read tolerates a
 missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
 latest one per machine."""
 import csv
+import ipaddress
 import json
 import os
 import re
@@ -429,6 +431,91 @@ def _settings_safe(home=None):
         return None
 
 
+REACH_KEEP_S = 600             # how long a reach answer is reused (each run is a new process, so it is kept in a small file)
+REACH_NAME = "ledger-reach.json"
+HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}\Z")
+IPV4_RE = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\Z")
+_PRIVATE = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")        # the address range VPN devices usually get
+_IFACE = re.compile(r"^([a-z]+\d+):\s+flags=\d+<([^>]*)>")
+_INET = re.compile(r"^\s+inet (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\s")
+
+
+def _ipv4(text, nets):
+    """The address when it is a plain dotted-quad inside one of `nets`, else None."""
+    m = IPV4_RE.match(text or "")
+    if not m or any(int(g) > 255 for g in m.groups()):
+        return None
+    ip = ipaddress.ip_address(text)
+    return text if any(ip in n for n in nets) else None
+
+
+def _interfaces(text):
+    """[(name, flags, status, [ipv4 strings])] from `ifconfig` output, in the order printed."""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = _IFACE.match(line)
+        if m:
+            cur = [m.group(1), m.group(2).split(","), "", []]
+            out.append(cur)
+        elif cur is not None:
+            s = line.strip()
+            if s.startswith("status:"):
+                cur[2] = s[7:].strip()
+            else:
+                m = _INET.match(line)
+                if m:
+                    cur[3].append(m.group(1))
+    return out
+
+
+def _reach_now(run):
+    """{"local_name", "lan_ip", "vpn_ip", "screen_sharing"}: only what was found. No root, nothing is changed."""
+    out = {}
+    rc, name = run(["/usr/sbin/scutil", "--get", "LocalHostName"])
+    if rc == 0 and HOST_RE.match(name):
+        out["local_name"] = name + ".local"
+    rc, text = run(["/sbin/ifconfig"])
+    if rc == 0:
+        for nm, flags, status, addrs in _interfaces(text):
+            if nm.startswith("en") and status == "active" and "lan_ip" not in out:
+                ip = next((a for a in (_ipv4(x, _PRIVATE) for x in addrs) if a), None)
+                if ip:
+                    out["lan_ip"] = ip
+            elif nm.startswith("utun") and "UP" in flags and "RUNNING" in flags and "vpn_ip" not in out:
+                ip = next((a for a in (_ipv4(x, _PRIVATE + [_CGNAT]) for x in addrs) if a), None)
+                if ip:
+                    out["vpn_ip"] = ip
+    rc, text = run(["/usr/sbin/netstat", "-an", "-p", "tcp"])
+    if rc == 0:
+        out["screen_sharing"] = any(len(f) >= 6 and f[0].startswith("tcp") and f[-1] == "LISTEN" and f[3].rsplit(".", 1)[-1] == "5900"
+                                    for f in (ln.split() for ln in text.splitlines()))
+    return out
+
+
+def reach_part(home, now, run=_run):
+    """How this Mac can be reached, so the owner never types an address; cached for REACH_KEEP_S. Never raises. The values
+    stay on this Mac and in the ledger snapshot: they are never logged or printed here."""
+    path = Path(home) / REACH_NAME
+    try:
+        c = json.loads(path.read_text())
+        if isinstance(c, dict) and isinstance(c.get("at"), (int, float)) and 0 <= now - c["at"] < REACH_KEEP_S and isinstance(c.get("reach"), dict):
+            return c["reach"]
+    except (OSError, ValueError):
+        pass
+    try:
+        reach = _reach_now(run)
+    except Exception:  # noqa: BLE001 - this must never stop the status post
+        return {}
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "reach": reach}, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return reach
+
+
 def host_part(now, run=_run):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
@@ -451,7 +538,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "trace": trace_part(home, now), "host": host_part(now, run),
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
             "ssd": _ssd_part(ssd)}
 
 
