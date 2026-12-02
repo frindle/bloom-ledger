@@ -100,6 +100,14 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
             "Runs only the Darkbloom commands in bloom_restorable.py, and only when the ledger also has it on for this Mac.")
     except Exception:  # noqa: BLE001
         add("INFO", "Auto-restore of pinned settings", "could not read")
+    try:
+        import bloom_act as A
+        on = A.enabled(Path(__file__).resolve().parent)
+        add("INFO", "Remote actions (control panel)", "on" if on else "off",
+            "Off unless this Mac was installed with --remote-actions." if not on else
+            "Runs only the commands in bloom_actions.py, and only when the ledger also has it on for this Mac.")
+    except Exception:  # noqa: BLE001
+        add("INFO", "Remote actions (control panel)", "could not read")
     add("INFO", "BloomGauge (optional)", "switched on" if cfg.get("bloomgauge") else "optional: not set up", "Nothing to do. It is never required.")
     return out
 
