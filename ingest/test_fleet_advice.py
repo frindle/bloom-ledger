@@ -25,7 +25,7 @@ def row(median, machines):
 
 def net(**over):
     d = {"ok": True, "as_of": NOW, "error": None,
-         "earnings": {"as_of": "2027-01-15T08:00:00Z", "window": "7d", "models": {
+         "earnings": {"as_of": "2027-01-15T08:00:00Z", "window": "7d", "chip_window": "24h", "models": {
              "big-payer": {ULTRA: row(4_000_000, 100), MAX: row(5_000, 9)},
              "near-tie": {ULTRA: row(3_900_000, 40)},
              "mid-payer": {ULTRA: row(3_400_000, 30)},
@@ -57,12 +57,23 @@ def test_recommends_the_best_paid_model_that_fits():
     a, target = ADV.advise(status(), None, net())
     assert a["current"] == ["small-payer"] and a["recommended"] == ["big-payer"] and a["match"] is False
     assert a["gain_micro_per_day"] == 3_850_000 and a["basis"] == "network" and a["control"] == "off"
-    assert "Big Payer pays M5 Ultra Macs a median $4.00 a day (100 Macs this week)" in a["why"] and "$0.15" in a["why"]
+    assert "Big Payer pays M5 Ultra Macs a median $4.00 a day (100 Macs in the last 24 hours)" in a["why"] and "$0.15" in a["why"]
     assert a["names"]["big-payer"] == "Big Payer" and a["eta"]["state"] == "off" and target is None
     by = {c["model"]: c for c in a["candidates"]}
     assert by["huge"]["fits"] is False and by["big-payer"]["fits"] is True and by["big-payer"]["on_disk"] is None
     assert "retired" not in by            # no longer offered by the network
     assert a["candidates"][0]["model"] == "thin" and a["recommended"] != ["thin"]   # two Macs is not evidence
+
+
+def test_the_text_names_the_period_the_per_chip_figures_cover():
+    """Darkbloom's per-chip medians cover by_chip_window (24 hours), not the feed's 7-day window."""
+    week = dict(net()["earnings"], chip_window=None)
+    assert "(100 Macs this week)" in ADV.advise(status(), None, net(earnings=week))[0]["why"]
+    assert "(100 Macs lately)" in ADV.advise(status(), None, net(earnings=dict(week, window="odd")))[0]["why"]
+    none = ADV.advise(status(serving=("thin",), local=[("thin", 10.0)]), None, net())[0]["why"]
+    assert none.startswith("No model has earnings from at least 3 M5 Ultra Macs in the last 24 hours")
+    picked = NET.pick_stats(FEEDS["/v1/stats"])
+    assert picked["window"] == "7d" and picked["chip_window"] == "24h"
 
 
 def test_each_chip_gets_its_own_answer():
@@ -139,7 +150,7 @@ def test_eta_follows_what_the_mac_reports():
 
 
 FEEDS = {
-    "/v1/stats": {"model_earnings": {"as_of": "2027-01-15T08:00:00Z", "window": "7d", "models": [
+    "/v1/stats": {"model_earnings": {"as_of": "2027-01-15T08:00:00Z", "window": "7d", "by_chip_window": "24h", "models": [
         {"id": "big-payer", "by_chip": [{"chip": ULTRA, "machines": 100, "median_micro_usd_per_machine_day": "4000000",
                                         "mean_micro_usd_per_machine_day": "4100000"}]},
         {"id": "small-payer", "by_chip": [{"chip": ULTRA, "machines": 20, "median_micro_usd_per_machine_day": "150000",

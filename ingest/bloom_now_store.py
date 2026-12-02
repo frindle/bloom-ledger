@@ -54,11 +54,16 @@ MAX_LOCAL_MODELS = 64
 
 
 def _local_models(v):
-    """[{"model", "need_gb"}] for the models on the Mac's disk (what the model advice may recommend); [] when not sent."""
+    """[{"model", "need_gb"}] for the models on the Mac's disk (what the model advice may recommend); [] when not sent.
+    A row also carries "load_s" when Darkbloom measured how long the model takes to load on that Mac (bloom_shadow)."""
     out = []
     for r in v[:MAX_LOCAL_MODELS] if isinstance(v, list) else []:
         if isinstance(r, dict) and isinstance(r.get("model"), str) and 0 < len(r["model"]) <= 120:
-            out.append({"model": r["model"], "need_gb": _clean(r.get("need_gb"), NUM)})
+            row = {"model": r["model"], "need_gb": _clean(r.get("need_gb"), NUM)}
+            load = _clean(r.get("load_s"), NUM)
+            if load is not None and 0 < load <= 3600:
+                row["load_s"] = load
+            out.append(row)
     return out
 
 
@@ -161,6 +166,12 @@ def post(db, machine_id, body, now):
         tgt = ADV.target(db, machine_id, snap, now)
         if tgt:
             reply["target"] = tgt
+    except Exception:   # noqa: BLE001
+        pass
+    try:   # shadow mode: what automatic switching would have done, kept for every Mac. Nothing of it goes in the reply.
+        import bloom_shadow as SH
+        if SH.enabled():
+            SH.record(db, machine_id, snap, now)
     except Exception:   # noqa: BLE001
         pass
     return (200, reply)

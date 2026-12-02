@@ -36,7 +36,7 @@ Set `BLOOM_NETWORK_FEEDS=0` to stop the ledger fetching Darkbloom's numbers; the
 
 | Signal | Source | Refresh |
 | --- | --- | --- |
-| What each chip earns on each model (median $ per Mac-day, 7 days) | `GET https://api.darkbloom.dev/v1/stats` → `model_earnings.models[].by_chip[]` | 15 min |
+| What each chip earns on each model (median $ per Mac-day; the per-chip figures cover `by_chip_window`, 24 hours) | `GET https://api.darkbloom.dev/v1/stats` → `model_earnings.models[].by_chip[]` | 15 min |
 | Demand right now (queued, no free provider, providers warm) | `GET /v1/models/capacity` | 1 min |
 | Model sizes and minimum memory | `GET /v1/models/catalog` → `total_size_bytes`, `min_ram_gb` | 6 h |
 | Busy share | `power_minutes` (`tokens_delta`, `sandbox_jobs`) | as shipped |
@@ -58,7 +58,7 @@ Each entry in `machines[]` keeps its existing fields (`machine_id`, `name`, `chi
     "recommended": ["gemma-4-26b-qat-4bit"],
     "match": false,
     "names": {"qwen3.5-35b-a3b": "Qwen 3.5 35B", "gemma-4-26b-qat-4bit": "Gemma 4 26B"},
-    "why": "Gemma 4 26B pays M5 Ultra Macs a median $4.47 a day (108 Macs this week). Qwen 3.5 35B pays $0.16.",
+    "why": "Gemma 4 26B pays M5 Ultra Macs a median $4.47 a day (108 Macs in the last 24 hours). Qwen 3.5 35B pays $0.16.",
     "gain_micro_per_day": 4310000,
     "basis": "network",
     "candidates": [
@@ -153,9 +153,65 @@ It switches with `darkbloom switch --model …`, which applies the selection wit
             "slots": 2}
 ```
 
+## Shadow mode: what automatic switching would have done
+
+Shadow mode is a dry run of automatic switching. It is on for every Mac, needs no opt-in and never switches anything:
+it sends no `target`, writes nothing to `fleet_control` and never touches a Mac's `control.json`. It only reads the
+status each Mac already posts. `BLOOM_SHADOW=0` turns it off.
+
+On every status post the ledger replays one step of the real decision for that Mac, as if it had been choosing the
+Mac's model since shadow started, and records:
+
+- the time;
+- the model the ledger would pick, and why (the median rate for the Mac's chip, whether it fits in memory, whether it
+  is on the Mac's disk);
+- the model the Mac is really serving (BloomGauge's choice, where BloomGauge runs);
+- the model the ledger's dry run would be serving by now, and whether that differs from the one served.
+
+The dry run uses the same code and the same limits as real switching: the tie band and minimum gain in "How the
+recommendation is chosen" apply to the model the ledger would have the Mac on, and a simulated switch waits for the
+Mac's next post, an idle Mac, a model that is on disk and fits, and 30 minutes since the last simulated switch. It
+assumes what it cannot know: that you opted the Mac in and set it to `auto`, that BloomGauge's Manager is off, that a
+switch never fails, and that the Mac is as busy as it really was.
+
+### The comparison
+
+`GET /v1/fleet/shadow` returns, per Mac and in total, for the last 24 hours, the last 7 days and since shadow started
+(`windows["24h" | "7d" | "all"]`):
+
+| Field | Meaning |
+| --- | --- |
+| `hours`, `agree_pct` | Time compared, and the share of it when the dry run was on the model the Mac served |
+| `rated_hours` | The part of `hours` the estimates cover: time when Darkbloom publishes a median for both sides' models on that chip |
+| `actual_micro` | What the ledger recorded for paid inference jobs in that time. Per Mac it is matched, not reported (`actual_estimated`) |
+| `served_est_micro` | Estimate: the models the Mac served, priced at Darkbloom's median for its chip |
+| `ledger_est_micro` | Estimate: the models the dry run chose, priced the same way |
+| `diff_micro`, `diff_pct` | `ledger_est_micro` minus `served_est_micro` |
+| `ledger_switches`, `served_switches` | Switches the dry run made, and switches the Mac really made |
+| `ledger_down_s`, `ledger_down_micro`, `served_down_s`, `served_down_micro` | The load time charged for those switches, already taken off the two estimates |
+| `assumed_switches` | Switches charged the assumed load time because no measurement was available |
+
+Each Mac also has `latest` (the newest record) and `recent` (the last few records, joined while the answer stays the
+same). The home page shows the same numbers under "Shadow vs BloomGauge".
+
+Both estimates use Darkbloom's public medians, the same numbers the recommendation uses, so they compare the choice of
+model and not what your Macs really earn. A Mac serving several models is priced at the sum of their medians. Read
+`diff_pct` as the size of the difference; `actual_micro` is the only figure that is real money.
+
+Switch downtime: a switch on either side is charged the time each newly loaded model takes to load, at that model's
+rate. The time is the one Darkbloom measured on that Mac (the client reads `autopilot_state.load_history` from
+`~/.darkbloom/daemon-state.json`, read only, and sends it as `load_s` with `status.local_models`). Where there is no
+measurement the charge is an assumed 60 seconds. The ledger has no switch history of its own to measure from, and the
+time Darkbloom's router takes to send requests to a newly loaded model is not counted.
+
+Time when a Mac was not reporting, Darkbloom was not running or no model was served counts for neither side. While
+Darkbloom's numbers are more than two hours old the dry run makes no switch, as real switching would not, and the
+estimates use the last numbers that loaded.
+
 ## Turning it on
 
-1. Update the ledger. Recommendations appear on the home page within a minute; nothing switches yet.
+1. Update the ledger. Recommendations appear on the home page within a minute; nothing switches yet. Shadow mode
+   starts on its own, so you can compare first and switch later.
 2. On each Mac that should switch on its own, run the installer again with `--upgrade --auto-switch`.
 3. If BloomGauge runs on that Mac, turn its Manager's automatic mode off there.
 4. On the home page, turn on "Automatic switching" for that Mac.

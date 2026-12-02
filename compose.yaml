@@ -25,6 +25,7 @@ services:
       BLOOM_ENABLE_EXPORT_API: ${BLOOM_ENABLE_EXPORT_API:-}
       BLOOM_BLOOMGAUGE: ${BLOOM_BLOOMGAUGE:-}
       BLOOM_NETWORK_FEEDS: ${BLOOM_NETWORK_FEEDS:-1}   # 0 = never fetch Darkbloom's public network numbers (no model advice)
+      BLOOM_SHADOW: ${BLOOM_SHADOW:-1}                   # 0 = stop the dry run of automatic switching (it never switches a Mac)
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       PUSHOVER_TOKEN: ${PUSHOVER_TOKEN:-}
       PUSHOVER_USER: ${PUSHOVER_USER:-}

@@ -29,7 +29,8 @@ def _int(v):
 
 
 def pick_stats(obj):
-    """{as_of, window, models: {model: {chip: {median, mean, machines}}}} from /v1/stats model_earnings."""
+    """{as_of, window, chip_window, models: {model: {chip: {median, mean, machines}}}} from /v1/stats model_earnings.
+    The per-chip medians cover chip_window (Darkbloom's by_chip_window), which is shorter than the feed's own window."""
     me = (obj or {}).get("model_earnings") or {}
     models = {}
     for m in me.get("models") or []:
@@ -44,7 +45,7 @@ def pick_stats(obj):
         models[mid] = chips
     if not models:
         raise ValueError("no model earnings in /v1/stats")
-    return {"as_of": me.get("as_of"), "window": me.get("window"), "models": models}
+    return {"as_of": me.get("as_of"), "window": me.get("window"), "chip_window": me.get("by_chip_window"), "models": models}
 
 
 def pick_capacity(obj):

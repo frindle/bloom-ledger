@@ -522,6 +522,7 @@ GAUGE_URL = "http://127.0.0.1:8765/api/optimizer/control"
 MODELS_KEEP_S = 900            # how long the list of models on disk is reused
 MODELS_NAME = "ledger-models.json"
 MAX_LOCAL_MODELS = 64
+MAX_LOAD_MS = 3600 * 1000
 
 
 def gauge_auto(url=GAUGE_URL, timeout=3):
@@ -553,6 +554,24 @@ def host_part(now, run=_run, gauge=None):
             "bloomgauge_auto": gauge() if running else None, "chip": _s(chip, 40) if rc3 == 0 and chip else None}
 
 
+def load_times(home):
+    """{model: seconds} Darkbloom measured the last time it loaded each model on this Mac (daemon-state.json
+    autopilot_state.load_history). Read only; {} when the file or the history is not there."""
+    try:
+        d = json.loads((Path(home) / "daemon-state.json").read_text())
+        hist = d["autopilot_state"]["load_history"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    out, at = {}, {}
+    for r in hist if isinstance(hist, list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get("model_id"), str):
+            continue
+        ms, when = _num(r.get("load_ms"), 1, MAX_LOAD_MS), _num(r.get("measured_at_ms"), 0, 1e14) or 0
+        if ms is not None and when >= at.get(r["model_id"], 0):
+            out[r["model_id"]], at[r["model_id"]] = round(ms / 1000.0, 1), when
+    return out
+
+
 def _local_models_now(home, run):
     binary = next((b for b in (str(Path(home) / "bin" / "darkbloom"), shutil.which("darkbloom")) if b and os.access(b, os.X_OK)), None)
     if not binary:
@@ -560,19 +579,24 @@ def _local_models_now(home, run):
     cmd = [binary, "models", "list", "--json", "--all"]   # read-only: lists what is on disk
     rc, out = run(cmd, timeout=30) if run is _run else run(cmd)
     rows = json.loads(out).get("models") if rc == 0 else None
+    loads = load_times(home)
     models = []
     for r in rows[:MAX_LOCAL_MODELS] if isinstance(rows, list) else []:
         if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]:
             g = r.get("estimated_memory_gb")
-            models.append({"model": r["id"][:MAX_NAME],
-                           "need_gb": round(g, 1) if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0 else None})
+            row = {"model": r["id"][:MAX_NAME],
+                   "need_gb": round(g, 1) if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0 else None}
+            if r["id"] in loads:
+                row["load_s"] = loads[r["id"]]
+            models.append(row)
     return models
 
 
 def local_models_part(home, now, run=_run):
     """[{"model", "need_gb"}]: the models on this Mac's disk and the memory Darkbloom estimates each needs, from
-    `darkbloom models list`. Kept for MODELS_KEEP_S (an empty answer too, so a CLI that does not answer is not asked every
-    minute). Never raises."""
+    `darkbloom models list`; a row also has "load_s" when Darkbloom measured how long the model took to load here (the
+    ledger's shadow mode charges that for a switch). Kept for MODELS_KEEP_S (an empty answer too, so a CLI that does not
+    answer is not asked every minute). Never raises."""
     path = Path(home) / MODELS_NAME
     try:
         c = json.loads(path.read_text())

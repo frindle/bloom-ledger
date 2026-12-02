@@ -139,6 +139,15 @@ def bloomgauge_block(status):
     return None
 
 
+PERIODS = {"24h": "in the last 24 hours", "7d": "this week", "30d": "in the last 30 days"}
+
+
+def period_text(earnings):
+    """The period Darkbloom's per-chip medians cover, in words: its by_chip_window, else the feed's window."""
+    e = earnings or {}
+    return PERIODS.get(e.get("chip_window") or e.get("window"), "lately")
+
+
 def _eta(match, mode, stale, status, blocked):
     def e(state, text=None):
         return {"state": state, "text": text, "seconds": None}
@@ -188,13 +197,13 @@ def advise(status, described, net, mode="off", stale=False):
         return done("This Mac's chip is not known yet. Update its client, or put the chip (for example \"M4 Max\") in its"
                     " description in Settings.")
     best, held = choose(cands, current, net.get("capacity"))
-    who = short_chip(chip) + " Macs"
+    who, span = short_chip(chip) + " Macs", period_text(net.get("earnings"))
     if best is None:
-        return done("No model has earnings from at least %d %s this week that also fits this Mac%s."
-                    % (MIN_PEERS, who, "" if local is None else " and is on its disk"))
+        return done("No model has earnings from at least %d %s %s that also fits this Mac%s."
+                    % (MIN_PEERS, who, span, "" if local is None else " and is on its disk"))
 
     def pays(c):
-        return "%s pays %s a median %s a day (%d Macs this week)" % (names[c["model"]], who, usd(c["micro_per_day"]), c["machines"])
+        return "%s pays %s a median %s a day (%d Macs %s)" % (names[c["model"]], who, usd(c["micro_per_day"]), c["machines"], span)
 
     if best["model"] in current:
         out["recommended"], out["match"] = list(current), True
@@ -211,7 +220,7 @@ def advise(status, described, net, mode="off", stale=False):
         out["gain_micro_per_day"] = best["micro_per_day"] - cur["micro_per_day"]
         why = "%s. %s pays %s." % (pays(best), names[cur["model"]], usd(cur["micro_per_day"]))
     elif current:
-        why = "%s. No %s reported earnings on %s this week." % (pays(best), who, " or ".join(names[m] for m in current))
+        why = "%s. No %s reported earnings on %s %s." % (pays(best), who, " or ".join(names[m] for m in current), span)
     else:
         why = pays(best) + ". This Mac is not serving a model now."
     blocked = bloomgauge_block(status) if mode == "auto" else None
@@ -219,6 +228,15 @@ def advise(status, described, net, mode="off", stale=False):
     if mode == "auto" and not stale and not blocked and best["need_gb"]:
         target = {"models": [best["model"]], "why": why[:200], "need_gb": best["need_gb"]}
     return done(why, target, blocked)
+
+
+def described_for(db, machine_id):
+    """The Mac's description from Settings (where the chip is read from when the Mac did not report one), or None."""
+    try:
+        import bloom_machine_profiles as MPR
+        return (MPR.list_profiles(db).get(machine_id) or {}).get("model")
+    except Exception:   # noqa: BLE001 - a missing description only means the chip must come from the Mac
+        return None
 
 
 def target(db, machine_id, status, now, described=None):
@@ -229,13 +247,7 @@ def target(db, machine_id, status, now, described=None):
     net = NET.snapshot(db, now)
     if not net["ok"]:
         return None
-    if described is None:
-        try:
-            import bloom_machine_profiles as MPR
-            described = (MPR.list_profiles(db).get(machine_id) or {}).get("model")
-        except Exception:   # noqa: BLE001 - a missing description only means the chip must come from the Mac
-            described = None
-    t = advise(status, described, net, "auto", False)[1]
+    t = advise(status, described_for(db, machine_id) if described is None else described, net, "auto", False)[1]
     if t:
         t["id"] = hashlib.sha256((machine_id + "|" + "|".join(t["models"])).encode()).hexdigest()[:16]
     return t
