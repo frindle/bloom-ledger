@@ -15,8 +15,8 @@ import bloom_actions as AC
 
 SCREEN_OFF = "Screen Sharing is off on this Mac. Turn it on in System Settings > General > Sharing."
 SCREEN_NOTE = ("Screen Sharing links open the Screen Sharing app on a Mac. Choose High Performance in the app for the smoothest "
-               "picture (both Macs need Apple silicon). Screens 5 links open the Screens 5 app on an iPhone, iPad or Mac. "
-               "Browsers can't run High Performance mode.")
+               "picture (both Macs need Apple silicon).")
+CLAMSHELL_NOTE = "The Clamshell link opens this Mac in Clamshell's web client in a browser, at home or away."
 
 
 def _snapshot(db, mid):
@@ -24,24 +24,29 @@ def _snapshot(db, mid):
     return SP._snapshot(db, mid)
 
 
-def screen_links(snap, override=None):
-    """{"state": "links" | "off" | "unknown", "links": [{"label", "href"}], "text"}: from the Mac's reported reach. `override`
-    (the profile's screen_share) replaces the detected home address when set."""
+def screen_links(snap, override=None, clamshell=None):
+    """{"state": "links" | "off" | "unknown", "links": [{"label", "href"}], "text"}: Screen Sharing links from the Mac's
+    reported reach (`override`, the profile's screen_share, replaces the detected home address) plus the Clamshell link
+    when the profile has the Mac's Clamshell https address."""
     reach = snap.get("reach") if isinstance(snap, dict) else None
-    sharing = reach.get("screen_sharing") if isinstance(reach, dict) else None
-    if sharing is False:
-        return {"state": "off", "links": [], "text": SCREEN_OFF}
-    if sharing is not True:
-        return {"state": "unknown", "links": [], "text": ""}
-    links = []
-    home = override or reach.get("lan_ip") or reach.get("local_name")
-    if home:
-        links.append({"label": "Screen Sharing (home)", "href": "vnc://" + home})
-        links.append({"label": "Screens 5 (home)", "href": "screens://" + home})
-    if reach.get("vpn_ip"):
-        links.append({"label": "Screen Sharing (away)", "href": "vnc://" + reach["vpn_ip"]})
-        links.append({"label": "Screens 5 (away)", "href": "screens://" + reach["vpn_ip"]})
-    return {"state": "links" if links else "unknown", "links": links, "text": SCREEN_NOTE if links else ""}
+    reach = reach if isinstance(reach, dict) else {}
+    sharing = reach.get("screen_sharing")
+    links, text = [], []
+    if sharing is True:
+        home = override or reach.get("lan_ip") or reach.get("local_name")
+        if home:
+            links.append({"label": "Screen Sharing (home)", "href": "vnc://" + home})
+        if reach.get("vpn_ip"):
+            links.append({"label": "Screen Sharing (away)", "href": "vnc://" + reach["vpn_ip"]})
+        if links:
+            text.append(SCREEN_NOTE)
+    elif sharing is False:
+        text.append(SCREEN_OFF)
+    if clamshell:
+        links.append({"label": "Clamshell", "href": clamshell})
+        text.append(CLAMSHELL_NOTE)
+    state = "links" if links else "off" if sharing is False else "unknown"
+    return {"state": state, "links": links, "text": " ".join(text)}
 
 
 MODE_TABLE = "CREATE TABLE IF NOT EXISTS remote_mode (machine_id TEXT PRIMARY KEY, mode TEXT NOT NULL, updated_at REAL NOT NULL)"
@@ -164,13 +169,15 @@ def set_mode(db, mid, new, now):
     return (200, {"id": mid, "remote": new})
 
 
-def view(db, now, ids, names, overrides):
+def view(db, now, ids, names, reach_settings):
     """What the control panel shows: per Mac its Screen Sharing links and remote-action state, plus the action catalog."""
     macs = []
     for mid in ids:
         snap = _snapshot(db, mid)
+        rs = reach_settings.get(mid) or {}
         macs.append({"id": mid, "name": names.get(mid) or mid, "reports": snap is not None,
-                     "screen": screen_links(snap, overrides.get(mid)), "screen_share": overrides.get(mid) or "",
+                     "screen": screen_links(snap, rs.get("screen_share"), rs.get("clamshell_url")),
+                     "screen_share": rs.get("screen_share") or "", "clamshell_url": rs.get("clamshell_url") or "",
                      "remote": {"mac_allows": mac_allows(snap), "mode": mode(db, mid), "waiting": waiting(db, mid, now),
                                 "last": last(db, mid)}})
     return {"machines": macs, "screen_note": SCREEN_NOTE, "actions": AC.catalog(), "how": HOW}

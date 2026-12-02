@@ -806,6 +806,18 @@
         } catch (e) { showError(err, "Can't reach the ledger."); }
       });
       box.append(label, addr, save, err);
+      const cs = field(m.clamshell_url || "", "Clamshell address for " + m.id, "text", "clamshell-" + m.id);
+      cs.placeholder = "https://";
+      const csErr = document.createElement("div"); csErr.className = "error"; csErr.hidden = true;
+      const csLabel = document.createElement("span"); csLabel.className = "note"; csLabel.textContent = " Clamshell address (optional, https): ";
+      const csSave = button("Save Clamshell address", "", async () => {
+        showError(csErr, "");
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, clamshell_url: cs.value.trim() || null });
+          if (res.ok) fetchPins(); else showError(csErr, explain(res) || "Couldn't save that address.");
+        } catch (e) { showError(csErr, "Can't reach the ledger."); }
+      });
+      box.append(document.createElement("br"), csLabel, cs, csSave, csErr);
       renderActions(box, m, data.actions || [], data.how || "");
       panelBox.appendChild(box);
     }

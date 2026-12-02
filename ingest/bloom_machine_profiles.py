@@ -9,10 +9,13 @@ import bloom_ingest
 
 ACQUISITIONS = ("leased", "purchased")
 FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents",
-          "screen_share")
+          "screen_share", "clamshell_url")
 # screen_share: optional address that replaces the detected home address in the Screen Sharing link (a host name such as
-# mac-1.local, or a dotted-quad IPv4 such as 10.0.0.5). Empty by default. Kept out of list_profiles; read it with screen_shares().
+# mac-1.local, or a dotted-quad IPv4 such as 10.0.0.5). clamshell_url: optional https address of the Mac's Clamshell web
+# client (its tunnel hostname or LAN certificate name, such as https://mac-1.example.com). Both empty by default and kept out
+# of list_profiles; read them with reach_settings().
 HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,3}\Z")
+CLAMSHELL_RE = re.compile(r"^https://[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,6}(:\d{1,5})?(/[A-Za-z0-9._~/?=&%-]{0,120})?\Z")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
 
 
@@ -32,7 +35,8 @@ def create_table(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(machine_profiles)")]
     if "acquisition" not in cols:
         db.execute("ALTER TABLE machine_profiles ADD COLUMN acquisition TEXT")
-    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER"), ("screen_share", "TEXT")):
+    for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER"), ("screen_share", "TEXT"),
+                     ("clamshell_url", "TEXT")):
         if col not in cols:
             db.execute("ALTER TABLE machine_profiles ADD COLUMN " + col + " " + typ)
     db.commit()
@@ -70,6 +74,10 @@ def validate_profile(fields):
         v = fields["screen_share"]
         if v is not None and not valid_address(v):
             errors["screen_share"] = "screen_share must be a host name like mac-1.local or an IPv4 address like 10.0.0.5"
+    if "clamshell_url" in fields:
+        v = fields["clamshell_url"]
+        if v is not None and not valid_clamshell_url(v):
+            errors["clamshell_url"] = "clamshell_url must be an https address like https://mac-1.example.com"
     if "acquisition" in fields:
         v = fields["acquisition"]
         if v is not None and v not in ACQUISITIONS:
@@ -114,11 +122,16 @@ def list_profiles(db):
     return out
 
 
-def screen_shares(db):
-    """{machine_id: address} for the Macs that have a Screen Sharing address set."""
+def valid_clamshell_url(v):
+    return isinstance(v, str) and len(v) <= 200 and bool(CLAMSHELL_RE.match(v))
+
+
+def reach_settings(db):
+    """{machine_id: {"screen_share": address or None, "clamshell_url": https address or None}} for every profile."""
     create_table(db)
-    return {mid: v for mid, v in db.execute("SELECT machine_id, screen_share FROM machine_profiles")
-            if isinstance(v, str) and valid_address(v)}
+    return {mid: {"screen_share": a if isinstance(a, str) and valid_address(a) else None,
+                  "clamshell_url": u if valid_clamshell_url(u) else None}
+            for mid, a, u in db.execute("SELECT machine_id, screen_share, clamshell_url FROM machine_profiles")}
 
 
 def names(db):

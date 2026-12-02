@@ -534,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
                 out = SPN.view(self.server.db, time.time(), ids, MPR.names(self.server.db))
-                out["panel"] = RMT.view(self.server.db, time.time(), ids, MPR.names(self.server.db), MPR.screen_shares(self.server.db))
+                out["panel"] = RMT.view(self.server.db, time.time(), ids, MPR.names(self.server.db), MPR.reach_settings(self.server.db))
                 self.reply(200, out)
         elif self.path == "/v1/settings/darkbloom-key":
             self.reply(200, LV.key_status(ROOT))
