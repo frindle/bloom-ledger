@@ -159,6 +159,24 @@ def earned_today(db, ids, today, settings, day_tz="UTC"):
     return out
 
 
+USE_WINDOW_H = 24
+
+
+def use_for(db, mid, now, snap=None):
+    """{"window_h", "minutes", "busy_frac", "sandbox_frac", "sandbox_jobs_now"} from the Mac's reported minutes in the last
+    24 h: busy_frac = share of minutes in which Darkbloom produced tokens, sandbox_frac = share with a Sandbox job running.
+    None when the Mac has no reported minute in the window (the page then says "No figures yet")."""
+    lo = int(now) - USE_WINDOW_H * 3600
+    n, busy, sbx = db.execute("SELECT COUNT(*), COALESCE(SUM(COALESCE(tokens_delta, 0) > 0), 0), COALESCE(SUM(sandbox_jobs > 0), 0)"
+                              " FROM power_minutes WHERE machine_id = ? AND ts >= ? AND power_ok", (mid, lo)).fetchone()
+    if not n:
+        return None
+    sa = (snap or {}).get("sampler") if isinstance(snap, dict) else None
+    jobs = sa.get("sandbox_jobs") if isinstance(sa, dict) else None
+    return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
+            "sandbox_jobs_now": int(jobs) if isinstance(jobs, (int, float)) and not isinstance(jobs, bool) else 0}
+
+
 def view(db, now, known=(), profiles=None, today=None, settings=None):
     """Every machine in `known` (with none given, every machine that has reported), with its latest snapshot (None when
     it never reported), its display name and, when `today` is given, what it earned that day."""
@@ -208,8 +226,12 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
                 notes = LW.notices(db, now, mid, serving, fresh.get(mid), LW.clean_not_wanted(cfg.get("not_wanted_while_serving")))
             except sqlite3.OperationalError:
                 notes = []
+        try:
+            use = use_for(db, mid, now, snap if at is not None and now - at <= STALE_S else None)
+        except sqlite3.OperationalError:   # no minutes table yet
+            use = None
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
                     "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
-                    "ssd": ssd.get(mid)})
+                    "ssd": ssd.get(mid), "use": use})
     return {"at": now, "stale_after_s": STALE_S, "machines": out}
