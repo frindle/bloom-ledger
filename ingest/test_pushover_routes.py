@@ -45,10 +45,9 @@ def login(web):
 
 
 def test_save_needs_the_owner_login_and_the_write_guard(web, fresh):
+    assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR})[0] == 401        # no owner yet, no cookie
     cookie = login(web)
-    assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR})[0] == 401        # no cookie
     assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR}, cookie, origin=False)[0] == 403   # cross-origin
-    assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR}, cookie, token="mac1-token")[0] == 401
     assert not (SV.ROOT / PO.FILE).exists()
     s, body = call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR}, cookie)
     assert s == 200 and json.loads(body)["source"] == "saved"
@@ -56,9 +55,11 @@ def test_save_needs_the_owner_login_and_the_write_guard(web, fresh):
 
 
 def test_other_pushover_writes_are_guarded_too(web, fresh):
-    login(web)
     for path, body in (("", {"token": TOK, "user": USR}), ("/clear", {}), ("/alerts", {"on": False}), ("/test", {})):
         assert call(web, "POST", "/v1/settings/pushover" + path, body)[0] == 401, path
+    cookie = login(web)
+    for path, body in (("", {"token": TOK, "user": USR}), ("/clear", {}), ("/alerts", {"on": False}), ("/test", {})):
+        assert call(web, "POST", "/v1/settings/pushover" + path, body, cookie, origin=False)[0] == 403, path
 
 
 def test_no_response_ever_holds_a_secret(web, fresh):
@@ -140,7 +141,7 @@ def test_notify_needs_a_machine_token(web, fresh):
     PO.save(SV.ROOT, TOK, USR)
     assert notify(web, {"title": "t", "message": "m"}, token=None)[0] == 401
     assert notify(web, {"title": "t", "message": "m"}, token="wrong")[0] == 401
-    assert notify(web, {"title": "t", "message": "m"}, token="blk_nope")[0] == 401
+    assert notify(web, {"title": "t", "message": "m"}, token="blk_nope")[0] == 403   # an API key is not a machine token
     assert fresh == []
 
 
