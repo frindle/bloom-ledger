@@ -2,7 +2,7 @@
 
 A small self-hosted ledger for people who run Darkbloom on Macs. It keeps a private, tamper-evident record of what each Mac earned and how much power it used, shows it on a clean dashboard, alerts you when a Mac goes quiet, and works out a tax-year summary (income, power cost, depreciation).
 
-- Reads Darkbloom's files and API. It never changes anything Darkbloom owns.
+- Reads Darkbloom's files and API. By default it never changes anything Darkbloom owns. Only if you install a Mac with `--auto-switch` or `--auto-restore` (both off unless you ask) does its client run a few of Darkbloom's own commands (see "Settings check").
 - Everything stays on your network. No cloud account, no telemetry.
 - Python standard library only. One container or one launchd service.
 
@@ -92,9 +92,24 @@ See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZO
 
 Each Mac reports a short allowlist of its settings with its status: the cache write limit, the auto-update and auto-restart switches, memory reserve, idle timeout, model slots, autopilot on or paused, private-only, local mode and whether the local bind is "loopback" or "other" (never the address), plus the Sandbox worker slots, storage limit, provider-hold mode, agent sessions and, when present, the numbers and switches of its direct egress section. They come from `~/.config/darkbloom/provider.toml` (set `BLOOM_PROVIDER_TOML` to use another file) and the Sandbox `agent.json` and `status.json`. Names, paths, URLs, hashes and model lists are never read into the report.
 
-The ledger only reads these files. It never writes `provider.toml` or any Sandbox file and never runs a `darkbloom` command; for a setting that has drifted it shows the command for you to run on the Mac.
+By default the ledger only reads these files. It never writes `provider.toml` or any Sandbox file and never runs a `darkbloom` command; for a setting that has drifted it shows the command for you to run on the Mac. Reading the Sandbox direct-egress settings, once your Sandbox add-on has them, means running `darkbloom-sandbox` with no arguments (its usage text) and then its read-only `direct-egress status --json`, at most once per 10 minutes.
 
-Nothing is checked until you choose. Open Machines, then "Settings" under the Mac, and press "Keep these settings" to pin what it reports now. "Use on all Macs" pins one setting's value on every Mac that reports it; "Stop checking" removes a pin. When a Mac no longer matches, Status lists an alert such as "cache.daily_write_gb is 4, you pinned 2", with the fix command when one is known (only the cache write limit has one). Darkbloom applies `provider.toml` changes at its next restart, so a just-changed file can show the new value before the running daemon uses it. A Mac whose client is too old to report settings is skipped; update its client.
+**Auto-restore (opt-in, off by default).** Install a Mac with `--auto-restore` (this writes `control.json` next to the client), then switch it on for that Mac in Settings, under "Settings check" (the ledger only sends work to a Mac that allows it in `control.json`). With both on, the Mac's client runs Darkbloom's own CLI commands from one table to put pinned settings back, and nothing else:
+
+| Setting | Command (argv list, never a shell string) | Restart |
+|---|---|---|
+| `cache.daily_write_gb` (0 to 10000) | `darkbloom cache set --daily-write-gb N` | yes |
+| `provider.auto_update` | `darkbloom autoupdate enable` or `disable` | no |
+| `backend.idle_timeout_mins` (0 to 10080) | `darkbloom idle keep-loaded` (0) or `darkbloom idle unload-after N` | no |
+| `backend.model_autopilot.paused` | `darkbloom autopilot pause` or `resume` | no |
+| `egress.down_mbps`, `up_mbps`, `daily_gb`, `monthly_gb` (all four together) | `darkbloom-sandbox direct-egress caps ...` | no |
+| `egress.schedule_enabled` back to off | `darkbloom-sandbox direct-egress schedule off` | no |
+
+The Sandbox rows are used only when `darkbloom-sandbox` with no arguments prints a usage text that mentions `direct-egress`; otherwise the attempt is reported as `skipped:sandbox-too-old` and asked again after 6 hours. A setting that needs a restart is followed by one `darkbloom restart` (it drains accepted requests first). Never run: `darkbloom start`, `stop`, `update`, `report`, `local`, `cluster`, `uninstall`, `logout`, `unenroll`, any `--force`, any other `darkbloom-sandbox` command, and nothing edits `provider.toml` or a Sandbox file. Turning direct egress itself back on is not automatic; the alert says to do it in Darkbloom Sandbox, and so do the other Sandbox settings (slots, storage, hold policy).
+
+Guards, all required: the client re-checks every value against the table (it never trusts the reply); for a setting that needs a restart the Mac is idle (fresh daemon state, no request running or waiting, no model loading) and no Sandbox job is running; at most one attempt per setting per 6 hours; after a failed attempt every setting waits 1 hour; at most one provider restart per hour; and nothing within 30 minutes of a model switch. The last attempt (`ok`, `failed` or `skipped:<reason>`) shows under the Mac, and a setting that failed twice in a row raises a `settings-restore-failed` alert.
+
+Nothing is checked until you choose. Open Machines, then "Settings" under the Mac, and press "Keep these settings" to pin what it reports now. "Use on all Macs" pins one setting's value on every Mac that reports it; "Stop checking" removes a pin. When a Mac no longer matches, Status lists an alert such as "cache.daily_write_gb is 4, you pinned 2", with the fix command when one is known (the settings in the table below have one; for the rest it says to change them in Darkbloom Sandbox). Darkbloom applies `provider.toml` changes at its next restart, so a just-changed file can show the new value before the running daemon uses it. A Mac whose client is too old to report settings is skipped; update its client.
 
 ## SSD wear forecast
 

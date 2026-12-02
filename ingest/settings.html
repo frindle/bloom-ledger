@@ -130,7 +130,7 @@
 
 <section aria-labelledby="pins-heading">
 <h2 id="pins-heading">Settings check</h2>
-<p class="note">Each Mac reports a short list of its Darkbloom and Sandbox settings. Keep the ones you want and the ledger raises an alert when a Mac no longer matches. The ledger only reads settings: it never changes them, and it shows the command for you to run on the Mac.</p>
+<p class="note">Each Mac reports a short list of its Darkbloom and Sandbox settings. Keep the ones you want and the ledger raises an alert when a Mac no longer matches. By default the ledger only reads settings and shows the command for you to run on the Mac. A Mac installed with --auto-restore can also put a few of them back itself (see the switch under each Mac): it then runs Darkbloom's own command for that setting, and nothing else.</p>
 <div id="pins"></div>
 <p class="error" id="pins-error" role="alert" hidden></p>
 </section>
@@ -694,6 +694,19 @@
       const bad = m.rows.filter(r => r.status === "differs" || r.status === "missing").length;
       sum.textContent = "Settings for " + (m.name === m.id ? m.id : m.name + " (" + m.id + ")") + (bad ? " - " + bad + (bad === 1 ? " differs" : " differ") : "");
       det.appendChild(sum);
+      const rs = m.restore || {};
+      const rp = document.createElement("p"); rp.className = "note";
+      if (rs.mac_allows) {
+        const on = rs.mode === "on";
+        rp.textContent = "Automatic restore is " + (on ? "on" : "off") + " for this Mac. ";
+        rp.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/restore", { id: m.id, mode: on ? "off" : "on" })));
+      } else rp.textContent = "Automatic restore is not set up on this Mac. To allow it, run the installer on this Mac again with --auto-restore.";
+      det.appendChild(rp);
+      if (rs.last) {
+        const lp = document.createElement("p"); lp.className = "note";
+        lp.textContent = "Last restore: " + rs.last.key + ", " + rs.last.outcome + (rs.last.at ? " at " + rs.last.at : "") + (rs.last.seconds != null ? " (" + rs.last.seconds + " s)" : "") + ".";
+        det.appendChild(lp);
+      }
       if (!m.reports || !m.rows.length) {
         const p = document.createElement("p"); p.className = "note";
         p.textContent = m.reports ? "This Mac reports no settings right now." : "This Mac's client doesn't report settings yet. Update the client.";
@@ -725,7 +738,7 @@
             const c = document.createElement("code"); c.textContent = r.fix;
             box.append(c, button("Copy", "", () => { if (navigator.clipboard) navigator.clipboard.writeText(r.fix); }));
             ftd.appendChild(document.createTextNode("To put it back, run this on the Mac:")); ftd.appendChild(box);
-          } else ftd.appendChild(document.createTextNode("No command is known for this setting."));
+          } else ftd.appendChild(document.createTextNode(r.hint ? "To fix it, " + r.hint + "." : "No command is known for this setting."));
           ftr.appendChild(ftd); body.appendChild(ftr);
         }
       }

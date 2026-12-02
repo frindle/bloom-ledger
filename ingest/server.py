@@ -15,7 +15,8 @@
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
   GET  /v1/settings/pins   each Mac's reported settings next to the values the owner pinned
   POST /v1/settings/pins/keep|all|remove   pin a Mac's settings / one setting on every Mac / stop checking one (write-guarded)
-  GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h, pinned setting changed)
+  POST /v1/settings/restore   {id, mode: on|off} per-Mac automatic restore of pinned settings (off by default; the Mac must allow it too)
+  GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h, pinned setting changed or not restored)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
 every 5 min evaluates alerts and, when the open set
@@ -719,7 +720,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path in ("/v1/settings/api-keys", "/v1/settings/api-keys/revoke"):
                 self.reply(*self.api_keys_post(body))
                 return
-            if self.path in ("/v1/settings/pins/keep", "/v1/settings/pins/all", "/v1/settings/pins/remove"):
+            if self.path in ("/v1/settings/pins/keep", "/v1/settings/pins/all", "/v1/settings/pins/remove", "/v1/settings/restore"):
                 with DB_LOCK:
                     ids = set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values())
                     self.reply(*SPN.post(self.path, body, self.server.db, ids, time.time()))

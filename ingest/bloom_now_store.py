@@ -32,7 +32,8 @@ SPEC = {
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
     },
-    "control": {"enabled": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+    "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
+    "control": {"enabled": BOOL, "auto_restore": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
@@ -109,7 +110,16 @@ def post(db, machine_id, body, now):
                "ON CONFLICT(machine_id) DO UPDATE SET received_at = excluded.received_at, snapshot = excluded.snapshot",
                (machine_id, now, json.dumps(snap, sort_keys=True)))
     db.commit()
-    return (200, {"ok": True})
+    reply = {"ok": True}
+    try:   # an auto-restore attempt the Mac reports, and the drifted settings it may put back (only when switched on for it)
+        import bloom_settings_pins as SP
+        SP.record_restore(db, machine_id, snap.get("restore"), now)
+        items = SP.restore_items(db, machine_id, now, STALE_S)
+        if items:
+            reply["restore"] = items
+    except Exception:   # noqa: BLE001 - never fail a status post over this
+        pass
+    return (200, reply)
 
 
 def earned_today(db, ids, today, settings, day_tz="UTC"):
