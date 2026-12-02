@@ -6,6 +6,7 @@ and, only when every guard passes, applies it with `darkbloom switch --model ...
 
 Guards (all must hold):
   - the daemon state is fresh, no request is running or waiting, no model is loading
+  - BloomGauge, if it is running on this Mac, says its Manager is not picking the model (two programs never switch one Mac)
   - the target is on disk and fits in memory
   - at least MIN_GAP_S since the last switch (there is no daily cap)
   - BACKOFF_S since the last failed switch
@@ -78,12 +79,26 @@ def remember_target(home, target):
         _save(home, st)
 
 
-def models_on_disk(home):
-    """Model names found in <home>/models (one folder per model). Empty when the folder is missing."""
+def models_on_disk(home, snap=None):
+    """Model names on this Mac's disk: what `darkbloom models list` reported in this snapshot (bloom_now.local_models_part),
+    else the folders in <home>/models (older Darkbloom). Empty when neither is there."""
+    rows = (snap or {}).get("local_models") if isinstance(snap, dict) else None
+    listed = sorted(r["model"] for r in rows or [] if isinstance(r, dict) and isinstance(r.get("model"), str))
+    if listed:
+        return listed
     try:
         return sorted(p.name for p in (Path(home) / "models").iterdir() if p.is_dir() and not p.name.startswith("."))
     except OSError:
         return []
+
+
+OTHER_MANAGER = "BloomGauge is choosing this Mac's model"
+
+
+def other_manager(snap):
+    """True when BloomGauge runs on this Mac and did not say its Manager is off (it said on, or gave no answer)."""
+    host = snap.get("host") or {}
+    return host.get("bloomgauge") is True and host.get("bloomgauge_auto") is not False
 
 
 def idle(snap):
@@ -106,6 +121,8 @@ def check(now, snap, target, st, on_disk):
         return False, why
     if set(target["models"]) == set(dbk.get("serving") or []):
         return False, "already serving the target"
+    if other_manager(snap):
+        return False, OTHER_MANAGER
     missing = [m for m in target["models"] if m not in on_disk]
     if missing:
         return False, "model not on disk"
@@ -149,7 +166,7 @@ def step(home, client_dir, snap, now=None, run=_run, binary=None, on_disk=None):
     if not enabled(client_dir):
         return {"enabled": False, "state": "off"}
     st = _load(home)
-    disk = models_on_disk(home) if on_disk is None else on_disk
+    disk = models_on_disk(home, snap) if on_disk is None else on_disk
     target = clean_target(st.get("target"))
     last = st.get("last")
     out = {"enabled": True, "state": "idle", "waiting_for": None, "target": target["models"] if target else [],
@@ -160,7 +177,7 @@ def step(home, client_dir, snap, now=None, run=_run, binary=None, on_disk=None):
     ok, why = check(now, snap, target, st, disk)
     if not ok:
         out["state"] = "blocked" if why in ("model not on disk", "does not fit in memory", "memory fit unknown",
-                                           "backing off after a failed switch") else "waiting"
+                                           "backing off after a failed switch", OTHER_MANAGER) else "waiting"
         out["waiting_for"] = why
         return out
     binary = binary or darkbloom_bin()

@@ -47,6 +47,7 @@ import bloom_accounting_index as AX  # noqa: E402
 import bloom_accounting_live as LV
 import bloom_api_spend as SPD
 import bloom_now_store as NOW
+import bloom_network as NET
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
@@ -883,6 +884,25 @@ def scheduler(db, stop):
         stop.wait(300)
 
 
+def network_loop(db, stop):
+    """Darkbloom's public network numbers for the model advice (bloom_network): fetch whichever feed is due, once a
+    minute. Logs only when the outcome changes. BLOOM_NETWORK_FEEDS=0 turns it off."""
+    last, wait = None, 5
+    while not stop.wait(wait):
+        wait = 60
+        try:
+            res = NET.refresh(db, DB_LOCK)
+        except Exception as e:  # noqa: BLE001 - keep the loop alive; the next pass retries
+            res = {"refresh": type(e).__name__}
+        if not res:
+            continue
+        bad = {k: v for k, v in res.items() if v != "ok"}
+        key = tuple(sorted(bad))
+        if key != last:
+            log("network numbers " + (json.dumps(bad, sort_keys=True) if bad else "ok"))
+            last = key
+
+
 def influx_loop(db, stop):
     """The optional Influx copy (BLOOM_INFLUX_URL): every minute, send what changed. The first run copies all history,
     a few minutes of it per pass. Logs only when the state changes; never logs the token."""
@@ -935,6 +955,8 @@ def main():
         log("no Macs added yet: add one at /setup or Settings. Data posts are refused until then.")
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(db, stop), daemon=True).start()
+    if NET.enabled():
+        threading.Thread(target=network_loop, args=(db, stop), daemon=True).start()
     if IFX.config() is not None:
         log("influx copy on: %s" % urllib.parse.urlsplit(IFX.config()["url"]).netloc)
         threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()

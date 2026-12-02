@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -516,14 +517,80 @@ def reach_part(home, now, run=_run):
     return reach
 
 
-def host_part(now, run=_run):
+GAUGE_PROC = r"/BloomGauge[^/]*\.app/Contents/"     # any BloomGauge build, whatever its process is called
+GAUGE_URL = "http://127.0.0.1:8765/api/optimizer/control"
+MODELS_KEEP_S = 900            # how long the list of models on disk is reused
+MODELS_NAME = "ledger-models.json"
+MAX_LOCAL_MODELS = 64
+
+
+def gauge_auto(url=GAUGE_URL, timeout=3):
+    """True when a running BloomGauge says its Manager picks this Mac's model, False when it says it does not, None when
+    it gave no answer. One GET to this Mac's own loopback address, no key: nothing else is read from BloomGauge and
+    nothing is sent to it. bloom_control uses the answer so two programs never switch the same Mac."""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout) as r:
+            d = json.loads(r.read(1 << 20))
+    except Exception:  # noqa: BLE001 - no answer is an answer here
+        return None
+    auto, mgr = (d.get("automatic"), d.get("manager")) if isinstance(d, dict) else (None, None)
+    if not isinstance(auto, dict) and not isinstance(mgr, dict):
+        return None
+    return bool((isinstance(auto, dict) and auto.get("mode") == "on") or (isinstance(mgr, dict) and mgr.get("active") is True))
+
+
+def host_part(now, run=_run, gauge=None):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
     boot = int(m.group(1)) if m else None
     rc, ver = run(["/usr/bin/sw_vers", "-productVersion"])
-    rc2, _ = run(["/usr/bin/pgrep", "-x", "BloomGauge"])
+    running = run(["/usr/bin/pgrep", "-f", GAUGE_PROC])[0] == 0
+    rc3, chip = run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"])
+    if gauge is None:   # the real question only on a real run; a test's stand-in `run` never opens a socket
+        gauge = gauge_auto if run is _run else (lambda: None)
     return {"uptime_s": None if boot is None else max(0, int(now - boot)),
-            "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": rc2 == 0}
+            "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": running,
+            "bloomgauge_auto": gauge() if running else None, "chip": _s(chip, 40) if rc3 == 0 and chip else None}
+
+
+def _local_models_now(home, run):
+    binary = next((b for b in (str(Path(home) / "bin" / "darkbloom"), shutil.which("darkbloom")) if b and os.access(b, os.X_OK)), None)
+    if not binary:
+        return []
+    cmd = [binary, "models", "list", "--json", "--all"]   # read-only: lists what is on disk
+    rc, out = run(cmd, timeout=30) if run is _run else run(cmd)
+    rows = json.loads(out).get("models") if rc == 0 else None
+    models = []
+    for r in rows[:MAX_LOCAL_MODELS] if isinstance(rows, list) else []:
+        if isinstance(r, dict) and isinstance(r.get("id"), str) and r["id"]:
+            g = r.get("estimated_memory_gb")
+            models.append({"model": r["id"][:MAX_NAME],
+                           "need_gb": round(g, 1) if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0 else None})
+    return models
+
+
+def local_models_part(home, now, run=_run):
+    """[{"model", "need_gb"}]: the models on this Mac's disk and the memory Darkbloom estimates each needs, from
+    `darkbloom models list`. Kept for MODELS_KEEP_S (an empty answer too, so a CLI that does not answer is not asked every
+    minute). Never raises."""
+    path = Path(home) / MODELS_NAME
+    try:
+        c = json.loads(path.read_text())
+        if isinstance(c, dict) and isinstance(c.get("at"), (int, float)) and 0 <= now - c["at"] < MODELS_KEEP_S and isinstance(c.get("models"), list):
+            return c["models"]
+    except (OSError, ValueError):
+        pass
+    try:
+        models = _local_models_now(home, run)
+    except Exception:  # noqa: BLE001 - this must never stop the status post
+        models = []
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "models": models}, sort_keys=True))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return models
 
 
 def _ssd_part(ssd):
@@ -539,7 +606,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
             "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
-            "ssd": _ssd_part(ssd)}
+            "local_models": local_models_part(home, now, run), "ssd": _ssd_part(ssd)}
 
 
 def post(url, token, snap, opener):

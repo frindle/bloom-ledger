@@ -205,7 +205,7 @@ curl -sS -X POST "$BLOOM_INGEST_URL/v1/notify" \
 
 ## Optional: BloomGauge
 
-Nothing here needs BloomGauge. If you use it, tick the box in `/setup`, answer yes in the Mac installer, or set `BLOOM_BLOOMGAUGE=1`. Status shows "optional: not set up" until then, and that is never counted as a problem.
+Nothing here needs BloomGauge. If it runs on a Mac and its Manager is picking the model, the ledger's own automatic switching stays out of the way on that Mac (see docs/fleet-advice.md). If you use it, tick the box in `/setup`, answer yes in the Mac installer, or set `BLOOM_BLOOMGAUGE=1`. Status shows "optional: not set up" until then, and that is never counted as a problem.
 
 ## Privacy and security
 

@@ -1,0 +1,257 @@
+"""Which Darkbloom model each Mac should serve, and the switch target for a Mac set to `auto`.
+
+Inputs: Darkbloom's public network numbers (bloom_network: what each chip earns on each model, demand, model sizes) and
+what the Mac itself reports (chip, memory, the models on its disk, what it serves now). Nothing here talks to a Mac or to
+Darkbloom: bloom_now_store adds `advice` to GET /v1/status/now and puts `target` in the reply to a Mac's status post.
+
+The rule, in order:
+  1. memory fit is a hard limit (the same share of memory the Mac-side guard uses)
+  2. when the Mac says what is on its disk, only those models are recommended
+  3. the model with the highest median earnings for this chip wins, if at least MIN_PEERS Macs reported it
+  4. models within TIE_FRAC of the top are a tie: the current model wins it, then the one with more requests queued
+  5. a move must gain at least MIN_GAIN_FRAC and MIN_GAIN_MICRO a day, so near-equal models do not flip back and forth
+"""
+import hashlib
+import re
+
+import bloom_fleet_control as FC
+import bloom_network as NET
+
+FIT_FRACTION = 0.75        # keep in step with client/bloom_control.py
+MIN_PEERS = 3
+TIE_FRAC = 0.10
+MIN_GAIN_FRAC = 0.20
+MIN_GAIN_MICRO = 20_000
+MAX_CANDIDATES = 8
+CHIP_RE = re.compile(r"\bM(\d)\s*(Pro|Max|Ultra)?\b", re.I)
+
+BG_ON = ("BloomGauge's Manager is choosing this Mac's model. Turn its automatic mode off on this Mac to let the ledger"
+         " switch it.")
+BG_UNKNOWN = ("BloomGauge is running on this Mac and did not say whether its Manager is choosing models, so the ledger"
+              " leaves the model alone.")
+
+
+def chip_of(status, described=None):
+    """The chip as Darkbloom names it ("Apple M5 Ultra"): what the Mac reported, else read from its description."""
+    host = (status or {}).get("host") if isinstance(status, dict) else None
+    c = host.get("chip") if isinstance(host, dict) else None
+    if isinstance(c, str) and c.strip():
+        return c.strip()
+    m = CHIP_RE.search(described or "")
+    if not m:
+        return None
+    return "Apple M" + m.group(1) + (" " + m.group(2).capitalize() if m.group(2) else "")
+
+
+def short_chip(chip):
+    return chip[6:] if isinstance(chip, str) and chip.startswith("Apple ") else (chip or "")
+
+
+def usd(micro):
+    v = (micro or 0) / 1e6
+    if v >= 0.095:
+        return "${:,.2f}".format(v)
+    if v >= 0.0001:
+        return "$" + "{:.4f}".format(v).rstrip("0")
+    return "under $0.0001"
+
+
+def local_models(status):
+    """{model: memory it needs in GB, or None} for the models on the Mac's disk; None when the Mac did not say."""
+    rows = (status or {}).get("local_models")
+    out = {r["model"]: r.get("need_gb") for r in rows or [] if isinstance(r, dict) and isinstance(r.get("model"), str)}
+    if out:
+        return out
+    disk = ((status or {}).get("control") or {}).get("on_disk")
+    out = {m: None for m in disk or [] if isinstance(m, str)}
+    return out or None
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+
+
+def need_gb(model, local, catalog):
+    """Memory the model needs: the Mac's own estimate when it gave one, else the catalog's size."""
+    return _num((local or {}).get(model)) or _num(((catalog or {}).get(model) or {}).get("size_gb"))
+
+
+def fits(model, need, total, catalog):
+    """True, False, or None when the Mac's memory or the model's size is not known."""
+    total = _num(total)
+    if total is None:
+        return None
+    floor = _num(((catalog or {}).get(model) or {}).get("min_ram_gb"))
+    if floor is not None and floor > total:
+        return False
+    return None if need is None else need <= total * FIT_FRACTION
+
+
+def candidates(chip, net, total_gb, local, current):
+    """One row per model that pays this chip (plus what the Mac serves now), best paid first."""
+    earn = ((net.get("earnings") or {}).get("models")) or {}
+    catalog = net.get("catalog") or {}
+    want = (chip or "").lower()
+    out = []
+    for model in sorted(set(earn) | set(current)):
+        row = next((r for c, r in (earn.get(model) or {}).items() if c.lower() == want), None) if want else None
+        if model not in current and (row is None or (catalog.get(model) or {}).get("active") is False):
+            continue
+        need = need_gb(model, local, catalog)
+        out.append({"model": model, "micro_per_day": row["median"] if row else None, "machines": row["machines"] if row else 0,
+                    "basis": "network", "fits": fits(model, need, total_gb, catalog),
+                    "on_disk": None if local is None else model in local, "need_gb": None if need is None else round(need, 1)})
+    out.sort(key=lambda c: (c["micro_per_day"] is None, -(c["micro_per_day"] or 0), c["model"]))
+    return out
+
+
+def _pressure(model, capacity):
+    c = (capacity or {}).get(model) or {}
+    return (c.get("queued") or 0) / max(1, c.get("warm") or 0)
+
+
+def choose(cands, current, capacity):
+    """(the candidate to serve or None, the better-paid candidate held back by the minimum gain or None)."""
+    ok = [c for c in cands if c["micro_per_day"] is not None and c["machines"] >= MIN_PEERS and c["fits"] is True
+          and c["on_disk"] is not False]
+    if not ok:
+        return None, None
+    near = [c for c in ok if c["micro_per_day"] >= ok[0]["micro_per_day"] * (1 - TIE_FRAC)]
+    best = next((c for c in near if c["model"] in current), None) or max(
+        near, key=lambda c: (_pressure(c["model"], capacity), c["micro_per_day"]))
+    if best["model"] in current or not current:
+        return best, None
+    now_paid = [c["micro_per_day"] for c in cands if c["model"] in current and c["micro_per_day"] is not None]
+    if now_paid:
+        cur = max(now_paid)
+        if best["micro_per_day"] - cur < MIN_GAIN_MICRO or best["micro_per_day"] < cur * (1 + MIN_GAIN_FRAC):
+            return next(c for c in cands if c["model"] in current and c["micro_per_day"] == cur), best
+    return best, None
+
+
+def bloomgauge_block(status):
+    """Why the ledger must not switch this Mac because BloomGauge may be doing it, or None."""
+    host = (status or {}).get("host") or {}
+    if host.get("bloomgauge_auto") is True:
+        return BG_ON
+    if host.get("bloomgauge") is True and host.get("bloomgauge_auto") is not False:
+        return BG_UNKNOWN
+    return None
+
+
+def _eta(match, mode, stale, status, blocked):
+    def e(state, text=None):
+        return {"state": state, "text": text, "seconds": None}
+    if stale:
+        return e("offline")
+    if match is not False:
+        return e("ok")
+    if mode != "auto":
+        return e("off")
+    if blocked:
+        return e("blocked", blocked)
+    ctl = (status or {}).get("control") or {}
+    state, wf = ctl.get("state"), ctl.get("waiting_for")
+    if state == "switching":
+        return e("switching")
+    if state == "blocked":
+        return e("blocked", "Can't switch on its own: " + wf + "." if wf else None)
+    if state == "waiting" and wf:
+        return e("dwell") if wf.startswith("less than 30 minutes") else e("waiting", "Waiting on this Mac: " + wf + ".")
+    return e("waiting", "Switches at this Mac's next check, once it is idle.")
+
+
+def advise(status, described, net, mode="off", stale=False):
+    """(advice, target): the `advice` block for one Mac and, when it should be switched now, {"models", "why", "need_gb"}."""
+    status = status if isinstance(status, dict) else {}
+    dbk = status.get("darkbloom") or {}
+    current = [m for m in (dbk.get("serving") or dbk.get("advertised") or []) if isinstance(m, str)]
+    chip, local = chip_of(status, described), local_models(status)
+    total = (status.get("memory") or {}).get("total_gb")
+    catalog = net.get("catalog") or {}
+    cands = candidates(chip, net, total, local, current) if net.get("earnings") else []
+    names = {c["model"]: (catalog.get(c["model"]) or {}).get("name") or c["model"] for c in cands}
+    for m in current:
+        names.setdefault(m, (catalog.get(m) or {}).get("name") or m)
+    shown = [c for i, c in enumerate(cands) if i < MAX_CANDIDATES or c["model"] in current]
+    out = {"current": current, "recommended": [], "match": None, "names": names, "why": None, "gain_micro_per_day": None,
+           "basis": "network", "candidates": shown, "control": mode, "chip": chip}
+
+    def done(why, target=None, blocked=None):
+        out["why"] = why
+        out["eta"] = _eta(out["match"], mode, stale, status, blocked)
+        return out, target
+
+    if not net.get("ok"):
+        return done(net.get("error") or "Darkbloom's network numbers are not available.")
+    if not chip:
+        return done("This Mac's chip is not known yet. Update its client, or put the chip (for example \"M4 Max\") in its"
+                    " description in Settings.")
+    best, held = choose(cands, current, net.get("capacity"))
+    who = short_chip(chip) + " Macs"
+    if best is None:
+        return done("No model has earnings from at least %d %s this week that also fits this Mac%s."
+                    % (MIN_PEERS, who, "" if local is None else " and is on its disk"))
+
+    def pays(c):
+        return "%s pays %s a median %s a day (%d Macs this week)" % (names[c["model"]], who, usd(c["micro_per_day"]), c["machines"])
+
+    if best["model"] in current:
+        out["recommended"], out["match"] = list(current), True
+        if held:
+            return done("%s. %s pays %s, too little more to be worth a move." % (pays(best), names[held["model"]], usd(held["micro_per_day"])))
+        skipped = next((c for c in cands if c["micro_per_day"] is not None and c["micro_per_day"] > best["micro_per_day"]
+                        and c["machines"] >= MIN_PEERS and c["fits"] is True and c["on_disk"] is False), None)
+        return done(pays(best) + ", the most of the models " + ("on this Mac's disk" if skipped else "that fit this Mac") + "."
+                    + (" %s pays %s but is not downloaded here." % (names[skipped["model"]], usd(skipped["micro_per_day"])) if skipped else ""))
+    out["recommended"], out["match"] = [best["model"]], False
+    paid = [c for c in cands if c["model"] in current and c["micro_per_day"] is not None]
+    if paid:
+        cur = max(paid, key=lambda c: c["micro_per_day"])
+        out["gain_micro_per_day"] = best["micro_per_day"] - cur["micro_per_day"]
+        why = "%s. %s pays %s." % (pays(best), names[cur["model"]], usd(cur["micro_per_day"]))
+    elif current:
+        why = "%s. No %s reported earnings on %s this week." % (pays(best), who, " or ".join(names[m] for m in current))
+    else:
+        why = pays(best) + ". This Mac is not serving a model now."
+    blocked = bloomgauge_block(status) if mode == "auto" else None
+    target = None
+    if mode == "auto" and not stale and not blocked and best["need_gb"]:
+        target = {"models": [best["model"]], "why": why[:200], "need_gb": best["need_gb"]}
+    return done(why, target, blocked)
+
+
+def target(db, machine_id, status, now, described=None):
+    """The `target` for the reply to this Mac's status post, or None. Only for a Mac that opted in and is set to `auto`,
+    and only while Darkbloom's numbers are fresh."""
+    if FC.control_for(db, machine_id, status) != "auto":
+        return None
+    net = NET.snapshot(db, now)
+    if not net["ok"]:
+        return None
+    if described is None:
+        try:
+            import bloom_machine_profiles as MPR
+            described = (MPR.list_profiles(db).get(machine_id) or {}).get("model")
+        except Exception:   # noqa: BLE001 - a missing description only means the chip must come from the Mac
+            described = None
+    t = advise(status, described, net, "auto", False)[1]
+    if t:
+        t["id"] = hashlib.sha256((machine_id + "|" + "|".join(t["models"])).encode()).hexdigest()[:16]
+    return t
+
+
+def attach(db, now, machines):
+    """Add `advice` to each row of GET /v1/status/now and return the top-level `fleet` block."""
+    net = NET.snapshot(db, now)
+    families = {}
+    for m in machines:
+        st = m.get("status") if isinstance(m.get("status"), dict) else None
+        if st is None:
+            m["advice"] = None
+            continue
+        m["advice"] = advise(st, m.get("chip"), net, FC.control_for(db, m["machine_id"], st), bool(m.get("stale")))[0]
+        if m["advice"]["chip"]:
+            families.setdefault(m["advice"]["chip"], []).append(m["machine_id"])
+    return {"network": {"ok": net["ok"], "as_of": net["as_of"], "error": net["error"]},
+            "families": [{"chip": c, "machines": ids, "spread": None, "note": None} for c, ids in sorted(families.items())]}

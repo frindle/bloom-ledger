@@ -282,7 +282,7 @@ def now_js():
   }
   function details(m) {
     const st = m.status, a = m.advice, u = m.use, pane = el("div", "udetail"), one = el("div", "dcol"), two = el("div", "dcol");
-    if (a && a.match && a.why) one.append(el("h3", "dh", "Why this model"), el("p", "dp", a.why));
+    if (a && a.match !== false && a.why) one.append(el("h3", "dh", a.match ? "Why this model" : "No recommendation yet"), el("p", "dp", a.why));
     const cands = (a && a.candidates) || [];
     if (cands.length) {
       const ul = el("ul", "cands");
