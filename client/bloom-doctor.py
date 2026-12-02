@@ -85,6 +85,13 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
     missing = [j for j in JOBS if not loaded("dev.bloom-ledger." + j)]
     add("FAIL" if missing else "PASS", "Background jobs loaded", ("not loaded: " + ", ".join(missing)) if missing else "%d of %d" % (len(JOBS), len(JOBS)),
         "Rerun the installer; it is safe to run again.")
+    try:   # counts only, never values
+        import bloom_now as N
+        st = N.settings_part(env)
+        add("INFO", "Settings reported to the ledger", "%d provider, %d sandbox" % (len(st["provider"]), len(st["sandbox"])),
+            "Nothing to do. Pin the ones you want kept on the ledger's Machines page.")
+    except Exception:  # noqa: BLE001 - the doctor never stops on this
+        add("INFO", "Settings reported to the ledger", "could not read")
     add("INFO", "BloomGauge (optional)", "switched on" if cfg.get("bloomgauge") else "optional: not set up", "Nothing to do. It is never required.")
     return out
 

@@ -1057,6 +1057,7 @@ def script_js():
           if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
           else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
           else if (a.alert === "runaway-process") txt = (a.level === "alert" ? "ALERT: " : "Note: ") + (a.name || a.machine_id) + ": " + a.text;
+          else if (a.alert === "settings-drift") txt = a.text + (a.fix ? " To put it back, run: " + a.fix : "");
           else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
         }

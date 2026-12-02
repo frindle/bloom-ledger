@@ -3,6 +3,7 @@
 The body is re-filtered against the same allowlist the Mac builds from, so an unknown or oversized field never reaches the
 table or the page, whatever a client sends. GET /v1/status/now lists every known machine with its age and whether it is stale."""
 import json
+import re
 import sqlite3
 
 import bloom_accounting_localwork as LW
@@ -38,12 +39,32 @@ SPEC = {
     "sandbox": {"state": STR, "status_age_s": NUM, "mode": STR, "session": STR, "jobs_running": NUM, "version": STR,
                 "updating": BOOL, "disks_online": BOOL,
                 "slots": {"linux": {"free": NUM, "total": NUM}, "macos": {"free": NUM, "total": NUM}}},
+    "settings": "settings",
     "trace": "trace",
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL},
 }
 
 
+SETTING_KEY = re.compile(r"^[a-z0-9_.]{1,64}$")
+MAX_SETTING_KEYS = 40
+
+
+def _flat(v):
+    """A flat map of short key -> bool, number or short string; anything else is dropped."""
+    out = {}
+    for k, x in (v.items() if isinstance(v, dict) else ()):
+        if len(out) >= MAX_SETTING_KEYS:
+            break
+        if not isinstance(k, str) or not SETTING_KEY.match(k):
+            continue
+        if isinstance(x, bool) or (isinstance(x, (int, float)) and x == x and abs(x) < 1e15) or (isinstance(x, str) and len(x) <= 40):
+            out[k] = x
+    return out
+
+
 def _clean(v, spec):
+    if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
+        return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if isinstance(spec, dict):
         return {k: _clean(v.get(k), s) for k, s in spec.items()} if isinstance(v, dict) else None
     if isinstance(spec, list):

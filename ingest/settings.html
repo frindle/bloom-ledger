@@ -83,6 +83,16 @@
   fieldset { border: 1px solid var(--rule); border-radius: 6px; margin: .75rem 0 0; padding: .75rem 1rem 1rem; }
   legend { font-weight: 600; padding: 0 .3rem; }
   ul.wo-summary { margin: .6rem 0 0; padding-left: 1.2rem; color: var(--muted); }
+  #pins details { border: 1px solid var(--rule); border-radius: 6px; padding: .5rem .9rem; margin-top: .6rem; }
+  #pins summary { cursor: pointer; font-weight: 600; }
+  #pins table { margin-top: .6rem; }
+  #pins td code { overflow-wrap: anywhere; }
+  #pins .dot { font-weight: 600; white-space: nowrap; }
+  #pins .dot.matches { color: var(--sealed); } #pins .dot.differs { color: var(--missing); } #pins .dot.missing { color: var(--waiting); }
+  #pins .dot.unchecked { color: var(--muted); font-weight: 400; }
+  #pins .fix { display: flex; gap: .5rem; align-items: flex-start; margin: .25rem 0 .5rem; }
+  #pins .fix code { flex: 1; font-family: var(--mono); border: 1px solid var(--rule); border-radius: 4px; padding: .3rem .5rem; user-select: all; }
+  #pins .row-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -116,6 +126,13 @@
 </table>
 </div>
 <p class="note" id="rename-note" style="margin-top:.6rem">A machine id cannot be renamed because its history is write-once and hash-chained. To use a new id, add a machine and remove the old one. Removing a machine revokes its token and hides it here; its history is kept.</p>
+</section>
+
+<section aria-labelledby="pins-heading">
+<h2 id="pins-heading">Settings check</h2>
+<p class="note">Each Mac reports a short list of its Darkbloom and Sandbox settings. Keep the ones you want and the ledger raises an alert when a Mac no longer matches. The ledger only reads settings: it never changes them, and it shows the command for you to run on the Mac.</p>
+<div id="pins"></div>
+<p class="error" id="pins-error" role="alert" hidden></p>
 </section>
 
 <section aria-labelledby="add-heading">
@@ -645,8 +662,92 @@
     } catch (err) { showError(woError, "Can't reach the ledger."); }
   });
 
+  // Settings check: one collapsed section per Mac. The server works out each row's status and fix command.
+  const pinsBox = document.getElementById("pins");
+  const pinsError = document.getElementById("pins-error");
+  const openPins = new Set();
+  const STATUS_TEXT = { matches: "Matches", differs: "Differs", missing: "Missing", unchecked: "Not checked" };
+
+  function showValue(v, reported) {
+    if (!reported && v == null) return "not reported";
+    return typeof v === "boolean" ? (v ? "On" : "Off") : String(v);
+  }
+
+  async function pinAction(path, body) {
+    showError(pinsError, "");
+    try {
+      const res = await post(path, body);
+      if (!res.ok) showError(pinsError, res.body && res.body.error ? "Couldn't do that: " + res.body.error + "." : explain(res));
+    } catch (e) { showError(pinsError, "Can't reach the ledger."); }
+    fetchPins();
+  }
+
+  function renderPins(data) {
+    pinsBox.replaceChildren();
+    const macs = data.machines || [];
+    if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; pinsBox.appendChild(p); return; }
+    for (const m of macs) {
+      const det = document.createElement("details");
+      det.dataset.id = m.id; det.open = openPins.has(m.id);
+      det.addEventListener("toggle", () => { if (det.open) openPins.add(m.id); else openPins.delete(m.id); });
+      const sum = document.createElement("summary");
+      const bad = m.rows.filter(r => r.status === "differs" || r.status === "missing").length;
+      sum.textContent = "Settings for " + (m.name === m.id ? m.id : m.name + " (" + m.id + ")") + (bad ? " - " + bad + (bad === 1 ? " differs" : " differ") : "");
+      det.appendChild(sum);
+      if (!m.reports || !m.rows.length) {
+        const p = document.createElement("p"); p.className = "note";
+        p.textContent = m.reports ? "This Mac reports no settings right now." : "This Mac's client doesn't report settings yet. Update the client.";
+        det.appendChild(p); pinsBox.appendChild(det); continue;
+      }
+      const keep = button("Keep these settings", "primary", () => pinAction("/v1/settings/pins/keep", { id: m.id }));
+      det.appendChild(keep);
+      const wrap = document.createElement("div"); wrap.className = "table-wrap";
+      const table = document.createElement("table");
+      const head = document.createElement("thead"), hr = document.createElement("tr");
+      for (const t of ["Setting", "This Mac", "Pinned value", "Status", ""]) { const th = document.createElement("th"); th.scope = "col"; th.textContent = t; hr.appendChild(th); }
+      head.appendChild(hr); table.appendChild(head);
+      const body = document.createElement("tbody");
+      for (const r of m.rows) {
+        const tr = document.createElement("tr");
+        const code = document.createElement("code"); code.textContent = r.key;
+        const dot = document.createElement("span"); dot.className = "dot " + r.status;
+        dot.textContent = "● " + STATUS_TEXT[r.status];
+        const acts = document.createElement("div"); acts.className = "row-actions";
+        if (r.reported) acts.appendChild(button("Use on all Macs", "", () => pinAction("/v1/settings/pins/all", { id: m.id, scope: r.scope, key: r.key })));
+        if (r.pinned) acts.appendChild(button("Stop checking", "", () => pinAction("/v1/settings/pins/remove", { id: m.id, scope: r.scope, key: r.key })));
+        tr.append(cell(code), cell(showValue(r.value, r.reported)), cell(r.pinned ? showValue(r.pinned_value, true) : "not checked"), cell(dot), cell(acts));
+        body.appendChild(tr);
+        if (r.status === "differs" || r.status === "missing") {
+          const ftr = document.createElement("tr"), ftd = cell(null);
+          ftd.setAttribute("colspan", "5");
+          if (r.fix) {
+            const box = document.createElement("div"); box.className = "fix";
+            const c = document.createElement("code"); c.textContent = r.fix;
+            box.append(c, button("Copy", "", () => { if (navigator.clipboard) navigator.clipboard.writeText(r.fix); }));
+            ftd.appendChild(document.createTextNode("To put it back, run this on the Mac:")); ftd.appendChild(box);
+          } else ftd.appendChild(document.createTextNode("No command is known for this setting."));
+          ftr.appendChild(ftd); body.appendChild(ftr);
+        }
+      }
+      table.appendChild(body); wrap.appendChild(table); det.appendChild(wrap);
+      pinsBox.appendChild(det);
+    }
+    const note = document.createElement("p"); note.className = "note"; note.textContent = data.note || "";
+    pinsBox.appendChild(note);
+  }
+
+  async function fetchPins() {
+    try {
+      const resp = await fetch("/v1/settings/pins", { cache: "no-store" });
+      if (!resp.ok) throw new Error("HTTP error");
+      renderPins(await resp.json());
+    } catch (e) { showError(pinsError, "Can't load the settings check."); }
+  }
+
   fetchSettings();
   setInterval(fetchSettings, 60000);
+  fetchPins();
+  setInterval(fetchPins, 60000);
 })();
 </script>
 </body>

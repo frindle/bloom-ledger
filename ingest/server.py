@@ -13,7 +13,9 @@
   GET  /v1/earnings/machines   daily earnings per Mac, last 90 days, with 7/30/90-day totals (exact vs estimated)
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
-  GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h)
+  GET  /v1/settings/pins   each Mac's reported settings next to the values the owner pinned
+  POST /v1/settings/pins/keep|all|remove   pin a Mac's settings / one setting on every Mac / stop checking one (write-guarded)
+  GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h, pinned setting changed)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
 every 5 min evaluates alerts and, when the open set
@@ -41,6 +43,7 @@ import bloom_now_store as NOW
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
+import bloom_settings_pins as SPN
 import bloom_accounting_writeoff as WO
 import bloom_pairing as PA  # noqa: E402
 import bloom_accounting_admin as AA  # noqa: E402
@@ -522,6 +525,10 @@ class Handler(BaseHTTPRequestHandler):
                 today = ACF.utc_today()
                 self.reply(200, NOW.view(self.server.db, now, ids, MPR.list_profiles(self.server.db), today,
                                          ACF.effective_settings(self.server.db, today)["values"]))
+        elif self.path == "/v1/settings/pins":
+            with DB_LOCK:
+                ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+                self.reply(200, SPN.view(self.server.db, time.time(), ids, MPR.names(self.server.db)))
         elif self.path == "/v1/settings/darkbloom-key":
             self.reply(200, LV.key_status(ROOT))
         elif self.path == "/settings/accounting":
@@ -711,6 +718,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path in ("/v1/settings/api-keys", "/v1/settings/api-keys/revoke"):
                 self.reply(*self.api_keys_post(body))
+                return
+            if self.path in ("/v1/settings/pins/keep", "/v1/settings/pins/all", "/v1/settings/pins/remove"):
+                with DB_LOCK:
+                    ids = set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values())
+                    self.reply(*SPN.post(self.path, body, self.server.db, ids, time.time()))
                 return
             import bloom_machine_profiles as MP
             dbkey = PA.requested_key(self.path, body)

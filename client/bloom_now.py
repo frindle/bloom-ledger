@@ -383,8 +383,8 @@ def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None):
     never null. Never raises. Addresses, names, paths, URLs, hashes and model lists are not copied.
     provider.toml: `provider_toml`, else $BLOOM_PROVIDER_TOML, else ~/.config/darkbloom/provider.toml."""
     prov, sbx = {}, {}
+    env = os.environ if env is None else env
     try:
-        env = os.environ if env is None else env
         path = provider_toml or env.get("BLOOM_PROVIDER_TOML") or Path.home() / ".config" / "darkbloom" / "provider.toml"
         got = parse_toml_flat(Path(path).read_text(errors="replace"), PROVIDER_KEYS)
         for k, kind in PROVIDER_KEYS.items():

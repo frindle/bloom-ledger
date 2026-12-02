@@ -88,6 +88,14 @@ Run `doctor` on the server (above) and `python3 "$HOME/Library/Application Suppo
 
 See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZONE` (electricity time-of-use prices only; days and months are always UTC), `BLOOM_AUTH` (`off` only on a trusted network), `BLOOM_ENABLE_EXPORT_API`, `ALERT_WEBHOOK_URL`, Pushover keys, `DAILY_PUSH_HOUR` (an hour of the UTC day, default 9). Older variable names still work.
 
+## Settings check
+
+Each Mac reports a short allowlist of its settings with its status: the cache write limit, the auto-update and auto-restart switches, memory reserve, idle timeout, model slots, autopilot on or paused, private-only, local mode and whether the local bind is "loopback" or "other" (never the address), plus the Sandbox worker slots, storage limit, provider-hold mode, agent sessions and, when present, the numbers and switches of its direct egress section. They come from `~/.config/darkbloom/provider.toml` (set `BLOOM_PROVIDER_TOML` to use another file) and the Sandbox `agent.json` and `status.json`. Names, paths, URLs, hashes and model lists are never read into the report.
+
+The ledger only reads these files. It never writes `provider.toml` or any Sandbox file and never runs a `darkbloom` command; for a setting that has drifted it shows the command for you to run on the Mac.
+
+Nothing is checked until you choose. Open Machines, then "Settings" under the Mac, and press "Keep these settings" to pin what it reports now. "Use on all Macs" pins one setting's value on every Mac that reports it; "Stop checking" removes a pin. When a Mac no longer matches, Status lists an alert such as "cache.daily_write_gb is 4, you pinned 2", with the fix command when one is known (only the cache write limit has one). Darkbloom applies `provider.toml` changes at its next restart, so a just-changed file can show the new value before the running daemon uses it. A Mac whose client is too old to report settings is skipped; update its client.
+
 ## SSD wear forecast
 
 SSD wear forecast (home page, per Mac): days to 100% and the date, expected wear after 3 years, and the write rate today, over 7 days and over 30 days. The drive reports wear in whole percents, so a Mac's own TB per 1% is measured from one wear step to a later one (it needs two steps; one step alone can make a healthy drive look nearly worn out). Until then the forecast borrows the measured TB written per 1% of wear from any Mac that has one, scaled by drive size, and the page labels it an estimate from other Macs' measured wear; with no such Mac it says so. To also see the expected wear on a lease end date, set `BLOOM_SSD_LEASE_END` in `.env` as `machine_id=YYYY-MM-DD` pairs separated by commas (machine ids, not display names; unreadable pairs are ignored).
