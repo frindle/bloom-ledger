@@ -12,6 +12,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -113,6 +114,7 @@ def darkbloom_part(home, now):
     started = _epoch(d.get("started_at"))
     slots = [{"model": _s(s.get("model")), "state": _s(s.get("state"), 40)}
              for s in (d.get("slots") if isinstance(d.get("slots"), list) else []) if isinstance(s, dict)]
+    ap = _dict(d.get("autopilot_state"))   # Darkbloom's own autopilot: bloom_control never switches a Mac while it is on
     dbk = {
         "state": state, "state_file": "ok" if fresh else "stale",
         "state_age_s": None if age is None else round(age),
@@ -131,6 +133,7 @@ def darkbloom_part(home, now):
         "lifecycle": _s(_dict(d.get("lifecycle")).get("outcome"), 60),
         "model_switch": _s(_dict(d.get("model_switch")).get("outcome"), 60),
         "slots": slots[:MAX_SLOTS],
+        "autopilot": {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused")},
     }
     mem = {"total_gb": _num(cap.get("total_memory_gb")), "gpu_active_gb": _num(cap.get("gpu_memory_active_gb")),
            "free_for_load_gb": _num(cap.get("free_for_load_gb"))}
@@ -516,14 +519,132 @@ def reach_part(home, now, run=_run):
     return reach
 
 
-def host_part(now, run=_run):
+GAUGE_PROC = r"/BloomGauge[^/]*\.app/Contents/"     # any BloomGauge build, whatever its process is called
+GAUGE_URL = "http://127.0.0.1:8765/api/optimizer/control"
+MODELS_KEEP_S = 6 * 3600       # how long the list of models on disk is reused
+MODELS_RETRY_S = 900           # ... unless it is empty or lacks a model this Mac serves: then it is asked again after this
+MODELS_TIMEOUT_S = 15
+MODELS_NAME = "ledger-models.json"
+MAX_LOCAL_MODELS = 32          # rows sent in one post; the kept copy holds up to MAX_KEPT_MODELS
+MAX_KEPT_MODELS = 256
+MAX_MODEL_NAME = 80            # a longer id is left out, not cut: a cut id is not the model's name
+MAX_LOAD_MS = 3600 * 1000
+POST_LIMIT = 12000             # bytes in one post. The ledger refuses a post over 16,384 (its MAX_BODY): stay well under
+
+
+def gauge_auto(url=GAUGE_URL, timeout=3):
+    """Whether BloomGauge's Manager picks this Mac's model. True: it says so. False: it says its automatic mode is "off",
+    or nothing is listening on its port (the connection is refused: no BloomGauge, so no Manager). None: not known (no
+    answer in time, an error page, an answer that does not parse or says neither); bloom_control then leaves the model
+    alone. One GET to this Mac's own loopback address, no key: nothing else is read from BloomGauge and nothing is sent
+    to it. Asked on every run, whether or not a BloomGauge process is found."""
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(url, timeout=timeout) as r:
+            d = json.loads(r.read(1 << 20))
+    except urllib.error.HTTPError:
+        return None
+    except urllib.error.URLError as e:
+        return False if isinstance(e.reason, ConnectionRefusedError) else None
+    except ConnectionRefusedError:
+        return False
+    except Exception:  # noqa: BLE001 - a timeout, a reset, bytes that are not JSON: not known
+        return None
+    auto, mgr = (d.get("automatic"), d.get("manager")) if isinstance(d, dict) else (None, None)
+    mode = auto.get("mode") if isinstance(auto, dict) else None
+    if mode == "on" or (isinstance(mgr, dict) and mgr.get("active") is True):
+        return True
+    return False if mode == "off" else None
+
+
+def host_part(now, run=_run, gauge=None):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
     boot = int(m.group(1)) if m else None
     rc, ver = run(["/usr/bin/sw_vers", "-productVersion"])
-    rc2, _ = run(["/usr/bin/pgrep", "-x", "BloomGauge"])
-    return {"uptime_s": None if boot is None else max(0, int(now - boot)),
-            "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": rc2 == 0}
+    running = run(["/usr/bin/pgrep", "-f", GAUGE_PROC])[0] == 0
+    rc3, chip = run(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"])
+    if gauge is None:   # the real question only on a real run; a test's stand-in `run` never opens a socket
+        gauge = gauge_auto if run is _run else (lambda: None)
+    return {"uptime_s": None if boot is None else max(0, int(now - boot)),   # asked even when no process was found:
+            "macos": _s(ver, 20) if rc == 0 else None, "bloomgauge": running,   # the process list can miss a build
+            "bloomgauge_auto": gauge(), "chip": _s(chip, 40) if rc3 == 0 and chip else None}
+
+
+def load_times(home):
+    """{model: seconds} Darkbloom measured the last time it loaded each model on this Mac (daemon-state.json
+    autopilot_state.load_history). Read only; {} when the file or the history is not there."""
+    try:
+        d = json.loads((Path(home) / "daemon-state.json").read_text())
+        hist = d["autopilot_state"]["load_history"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    out, at = {}, {}
+    for r in hist if isinstance(hist, list) else []:
+        if not isinstance(r, dict) or not isinstance(r.get("model_id"), str):
+            continue
+        ms, when = _num(r.get("load_ms"), 1, MAX_LOAD_MS), _num(r.get("measured_at_ms"), 0, 1e14) or 0
+        if ms is not None and when >= at.get(r["model_id"], 0):
+            out[r["model_id"]], at[r["model_id"]] = round(ms / 1000.0, 1), when
+    return out
+
+
+def _local_models_now(home, run):
+    binary = next((b for b in (str(Path(home) / "bin" / "darkbloom"), shutil.which("darkbloom")) if b and os.access(b, os.X_OK)), None)
+    if not binary:
+        return []
+    cmd = [binary, "models", "list", "--json", "--all"]   # read-only: lists what is on disk
+    rc, out = run(cmd, timeout=MODELS_TIMEOUT_S) if run is _run else run(cmd)
+    rows = json.loads(out).get("models") if rc == 0 else None
+    models = []
+    for r in rows if isinstance(rows, list) else []:
+        if isinstance(r, dict) and isinstance(r.get("id"), str) and 0 < len(r["id"]) <= MAX_MODEL_NAME and not UNSAFE.search(r["id"]):
+            g = r.get("estimated_memory_gb")
+            models.append({"model": r["id"],
+                           "need_gb": round(g, 1) if isinstance(g, (int, float)) and not isinstance(g, bool) and g > 0 else None})
+    return models[:MAX_KEPT_MODELS]
+
+
+def _kept_models(path, now, serving):
+    """The kept list when it can still be used, else None."""
+    try:
+        c = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(c, dict) or not isinstance(c.get("at"), (int, float)) or not isinstance(c.get("models"), list):
+        return None
+    rows = [r for r in c["models"] if isinstance(r, dict) and isinstance(r.get("model"), str)]
+    have = {r["model"] for r in rows}
+    keep = MODELS_KEEP_S if rows and all(m in have for m in serving) else MODELS_RETRY_S
+    return rows if 0 <= now - c["at"] < keep else None
+
+
+def local_models_part(home, now, run=_run, serving=(), fresh=False):
+    """[{"model", "need_gb"}]: the models on this Mac's disk and the memory Darkbloom estimates each needs, from
+    `darkbloom models list`; a row also has "load_s" when Darkbloom measured how long the model took to load here (the
+    ledger's shadow mode charges that for a switch; read from the state file on every call, so it is never the kept copy).
+    The list is kept for MODELS_KEEP_S, so a normal post does not wait for the CLI. It is asked again after
+    MODELS_RETRY_S when it came back empty (a CLI that does not answer is not asked every minute) or lacks a model in
+    `serving` (the Mac loaded one the list does not know). `fresh`: ask now, whatever is kept (bloom_control does, right
+    before a switch). At most MAX_LOCAL_MODELS rows are returned, the models in `serving` first when there are more.
+    Never raises."""
+    path = Path(home) / MODELS_NAME
+    models = None if fresh else _kept_models(path, now, serving)
+    if models is None:
+        try:
+            models = _local_models_now(home, run)
+        except Exception:  # noqa: BLE001 - this must never stop the status post
+            models = []
+        try:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"at": now, "models": models}, sort_keys=True))
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    if len(models) > MAX_LOCAL_MODELS:
+        models = ([r for r in models if r["model"] in serving] + [r for r in models if r["model"] not in serving])[:MAX_LOCAL_MODELS]
+    loads = load_times(home)
+    return [dict({"model": r["model"], "need_gb": r.get("need_gb")}, **({"load_s": loads[r["model"]]} if r["model"] in loads else {}))
+            for r in models]
 
 
 def _ssd_part(ssd):
@@ -539,7 +660,29 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
             "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
+            "local_models": local_models_part(home, now, run, serving=dbk.get("serving") or dbk.get("advertised") or []),
             "ssd": _ssd_part(ssd)}
+
+
+def _encode(snap):
+    return json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
+
+
+def fit(snap, limit=POST_LIMIT):
+    """The snapshot, cut down when it would not fit in one post: rows are dropped from the end of local_models, then
+    from the start of the trace (its oldest minutes), until it is at most `limit` bytes. The ledger refuses a post that is
+    too large, every minute, so a Mac with a long list would otherwise drop off the page. A model that is left out reads
+    as "not on disk" to the ledger, so it is never the switch target. Returns `snap` itself when nothing is cut."""
+    if len(_encode(snap)) <= limit:
+        return snap
+    out = dict(snap)
+    for key, end in (("local_models", -1), ("trace", 0)):
+        rows = list(out[key]) if isinstance(out.get(key), list) else []
+        while rows and len(_encode(dict(out, **{key: rows}))) > limit:
+            rows.pop(end)
+        if isinstance(out.get(key), list):
+            out[key] = rows
+    return out
 
 
 def post(url, token, snap, opener):
@@ -549,7 +692,7 @@ def post(url, token, snap, opener):
 
 def post_reply(url, token, snap, opener):
     """Like post, but returns (result, reply object or None): the ledger may answer with a switch target."""
-    data = json.dumps(snap, sort_keys=True, separators=(",", ":")).encode()
+    data = _encode(fit(snap))
     req = urllib.request.Request(url.rstrip("/") + "/v1/status/now", data=data, method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:

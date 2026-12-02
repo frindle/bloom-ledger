@@ -32,6 +32,7 @@ SPEC = {
         "coordinator": {"connected": BOOL, "since": STR, "last_request_at": STR},
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
+        "autopilot": {"enabled": BOOL, "paused": BOOL},   # Darkbloom's own autopilot, from its state file (bloom_advice)
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
     "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},
@@ -45,8 +46,26 @@ SPEC = {
                 "slots": {"linux": {"free": NUM, "total": NUM}, "macos": {"free": NUM, "total": NUM}}},
     "settings": "settings",
     "trace": "trace",
-    "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL},
+    "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL, "bloomgauge_auto": BOOL, "chip": STR},
+    "local_models": "local_models",
 }
+
+
+MAX_LOCAL_MODELS = 64
+
+
+def _local_models(v):
+    """[{"model", "need_gb"}] for the models on the Mac's disk (what the model advice may recommend); [] when not sent.
+    A row also carries "load_s" when Darkbloom measured how long the model takes to load on that Mac (bloom_shadow)."""
+    out = []
+    for r in v[:MAX_LOCAL_MODELS] if isinstance(v, list) else []:
+        if isinstance(r, dict) and isinstance(r.get("model"), str) and 0 < len(r["model"]) <= 120:
+            row = {"model": r["model"], "need_gb": _clean(r.get("need_gb"), NUM)}
+            load = _clean(r.get("load_s"), NUM)
+            if load is not None and 0 < load <= 3600:
+                row["load_s"] = load
+            out.append(row)
+    return out
 
 
 SETTING_KEY = re.compile(r"^[a-z0-9_.]{1,64}$")
@@ -82,6 +101,8 @@ def _clean(v, spec):
         ok = (AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
               else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
         return v if ok else None
+    if spec == "local_models":
+        return _local_models(v)
     if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
         return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if spec == STR:
@@ -139,6 +160,19 @@ def post(db, machine_id, body, now):
         act = RMT.reply_action(db, machine_id, now)
         if act:
             reply["action"] = act
+    except Exception:   # noqa: BLE001
+        pass
+    try:   # the model this Mac should switch to: only for a Mac that opted in and is set to `auto` (bloom_advice)
+        import bloom_advice as ADV
+        tgt = ADV.target(db, machine_id, snap, now)
+        if tgt:
+            reply["target"] = tgt
+    except Exception:   # noqa: BLE001
+        pass
+    try:   # shadow mode: what automatic switching would have done, kept for every Mac. Nothing of it goes in the reply.
+        import bloom_shadow as SH
+        if SH.enabled():
+            SH.record(db, machine_id, snap, now)
     except Exception:   # noqa: BLE001
         pass
     return (200, reply)
@@ -234,4 +268,11 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
                     "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
                     "ssd": ssd.get(mid), "use": use})
-    return {"at": now, "stale_after_s": STALE_S, "machines": out}
+    res = {"at": now, "stale_after_s": STALE_S, "machines": out}
+    try:   # each Mac's current against recommended model, and the fleet block (bloom_advice)
+        import bloom_advice as ADV
+        res["fleet"] = ADV.attach(db, now, out)
+    except Exception:   # noqa: BLE001 - the status view must answer even if the advice cannot be worked out
+        for m in out:
+            m.setdefault("advice", None)
+    return res

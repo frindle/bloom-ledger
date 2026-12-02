@@ -1,8 +1,9 @@
 """Optional integrations. Everything here is off unless switched on; nothing in the core needs any of it.
 
-BloomGauge (a separate Mac app that some Darkbloom operators use) is optional: the ledger reads Darkbloom directly and never
-reads BloomGauge data. The switch only records that the operator uses it, so Status can say so. The Mac client can detect the
-app to offer the switch, but detection never turns it on."""
+BloomGauge (a separate Mac app that some Darkbloom operators use) is optional: the ledger reads Darkbloom directly and takes
+no figures from BloomGauge. The switch only records that the operator uses it, so Status can say so. The Mac client can detect
+the app to offer the switch, but detection never turns it on. The one thing the Mac client asks a running BloomGauge is whether
+its Manager is picking the model, so the ledger's automatic switching never moves a Mac that BloomGauge is moving."""
 import os
 
 TRUE = ("1", "true", "yes", "on")

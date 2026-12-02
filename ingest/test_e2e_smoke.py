@@ -45,7 +45,7 @@ def call(base, method, path, obj=None, headers=None):
 @pytest.fixture()
 def server(tmp_path):
     port = free_port()
-    env = dict(os.environ, BLOOM_DATA=str(tmp_path), BLOOM_PORT=str(port), BLOOM_LISTEN="127.0.0.1", BLOOM_TOKENS=str(tmp_path / "none"),
+    env = dict(os.environ, BLOOM_DATA=str(tmp_path), BLOOM_PORT=str(port), BLOOM_LISTEN="127.0.0.1", BLOOM_NETWORK_FEEDS="0", BLOOM_TOKENS=str(tmp_path / "none"),
                PYTHONPATH=str(HERE.parent / "lib") + ":" + str(HERE))
     env.pop("BLOOM_AUTH", None)
     env.pop("BLOOM_BLOOMGAUGE", None)

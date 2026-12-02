@@ -6,9 +6,14 @@ and, only when every guard passes, applies it with `darkbloom switch --model ...
 
 Guards (all must hold):
   - the daemon state is fresh, no request is running or waiting, no model is loading
+  - the Mac serves at most one model (`darkbloom switch` replaces everything it serves, and the target is one model)
+  - Darkbloom's own autopilot is off or paused, and BloomGauge's Manager is known to be off: its automatic mode says
+    "off", or nothing is listening on BloomGauge's port. No clear answer counts as on (two programs never switch one Mac)
   - the target is on disk and fits in memory
   - at least MIN_GAP_S since the last switch (there is no daily cap)
   - BACKOFF_S since the last failed switch
+Building a status snapshot takes a while, so once the guards pass they are run a second time on a fresh reading (the
+state file, BloomGauge's answer and a new `darkbloom models list`) immediately before the switch command.
 State (switch history, remembered target) lives in <home>/ledger-control.json. Config is control.json next to the client.
 
 This module only switches models. Putting pinned settings back is a separate opt-in (control.json "auto_restore",
@@ -78,12 +83,57 @@ def remember_target(home, target):
         _save(home, st)
 
 
-def models_on_disk(home):
-    """Model names found in <home>/models (one folder per model). Empty when the folder is missing."""
+def models_on_disk(home, snap=None):
+    """Model names on this Mac's disk: what `darkbloom models list` reported in this snapshot (bloom_now.local_models_part),
+    else the folders in <home>/models (older Darkbloom). Empty when neither is there."""
+    rows = (snap or {}).get("local_models") if isinstance(snap, dict) else None
+    listed = sorted(r["model"] for r in rows or [] if isinstance(r, dict) and isinstance(r.get("model"), str))
+    if listed:
+        return listed
     try:
         return sorted(p.name for p in (Path(home) / "models").iterdir() if p.is_dir() and not p.name.startswith("."))
     except OSError:
         return []
+
+
+# keep these reasons and the three tests below in step with ingest/bloom_advice.py (the tests compare the two)
+OTHER_MANAGER = "BloomGauge is choosing this Mac's model"
+MANAGER_UNKNOWN = "BloomGauge did not say whether it is choosing"
+SEVERAL = "serving more than one model"
+AUTOPILOT = "Darkbloom autopilot on"
+RECHECK_FAILED = "could not re-check this Mac"
+DRY = "print only, nothing is switched"
+BLOCKING = ("model not on disk", "does not fit in memory", "memory fit unknown", "backing off after a failed switch",
+            OTHER_MANAGER, MANAGER_UNKNOWN, SEVERAL, AUTOPILOT)   # the rest are a wait: they clear on their own
+
+
+def other_manager(snap):
+    """Why BloomGauge rules a switch out, or None. Only a clear "Manager off" (host.bloomgauge_auto is False: it said
+    "off", or nothing is listening on its port) lets one through; "on" and no clear answer both stop it."""
+    auto = (snap.get("host") or {}).get("bloomgauge_auto")
+    if auto is False:
+        return None
+    return OTHER_MANAGER if auto is True else MANAGER_UNKNOWN
+
+
+def serving(snap):
+    """The models this Mac serves now: Darkbloom's serving selection, else what it advertises."""
+    dbk = snap.get("darkbloom") or {}
+    for key in ("serving", "advertised"):
+        got = [m for m in dbk.get(key) or [] if isinstance(m, str)] if isinstance(dbk.get(key), list) else []
+        if got:
+            return got
+    return []
+
+
+def autopilot_on(snap):
+    """True when Darkbloom's own autopilot is choosing this Mac's models: enabled and not paused, by provider.toml
+    (settings.provider) or by the daemon's state (darkbloom.autopilot). Either one saying so is enough."""
+    prov = (snap.get("settings") or {}).get("provider") or {}
+    live = (snap.get("darkbloom") or {}).get("autopilot") or {}
+    said = ((prov.get("backend.model_autopilot.enabled"), prov.get("backend.model_autopilot.paused")),
+            (live.get("enabled"), live.get("paused")))
+    return any(on is True and paused is not True for on, paused in said)
 
 
 def idle(snap):
@@ -106,6 +156,13 @@ def check(now, snap, target, st, on_disk):
         return False, why
     if set(target["models"]) == set(dbk.get("serving") or []):
         return False, "already serving the target"
+    if len(set(serving(snap))) > 1:
+        return False, SEVERAL
+    if autopilot_on(snap):
+        return False, AUTOPILOT
+    gauge = other_manager(snap)
+    if gauge:
+        return False, gauge
     missing = [m for m in target["models"] if m not in on_disk]
     if missing:
         return False, "model not on disk"
@@ -143,13 +200,27 @@ def _run(cmd):
     return r.returncode
 
 
-def step(home, client_dir, snap, now=None, run=_run, binary=None, on_disk=None):
-    """Run the guards once and, if they pass, switch. Returns the `control` block for the status post."""
+def fresh(home, snap):
+    """The snapshot with what a switch depends on read again now: the models on disk (a new `darkbloom models list`, not
+    the kept copy), BloomGauge's answer and, last because it changes fastest, Darkbloom's state file."""
+    import bloom_now as N   # here, not at the top: only a real switch needs it
+    out = dict(snap)
+    out["local_models"] = N.local_models_part(home, time.time(), serving=serving(snap), fresh=True)
+    out["host"] = dict(snap.get("host") or {}, bloomgauge_auto=N.gauge_auto())
+    out["darkbloom"], out["memory"] = N.darkbloom_part(home, time.time())
+    return out
+
+
+def step(home, client_dir, snap, now=None, run=_run, binary=None, on_disk=None, recheck=None, dry=False):
+    """Run the guards and, if they pass twice (on `snap`, then on a fresh reading right before the command), switch.
+    Returns the `control` block for the status post. `recheck`: a callable returning the fresh reading; by default
+    fresh() on a real run, and `snap` again when a test passes its own `run`. `dry`: report what would happen and run
+    nothing (bloom-now.py --print)."""
     now = time.time() if now is None else now
     if not enabled(client_dir):
         return {"enabled": False, "state": "off"}
     st = _load(home)
-    disk = models_on_disk(home) if on_disk is None else on_disk
+    disk = models_on_disk(home, snap) if on_disk is None else on_disk
     target = clean_target(st.get("target"))
     last = st.get("last")
     out = {"enabled": True, "state": "idle", "waiting_for": None, "target": target["models"] if target else [],
@@ -159,13 +230,24 @@ def step(home, client_dir, snap, now=None, run=_run, binary=None, on_disk=None):
         return out
     ok, why = check(now, snap, target, st, disk)
     if not ok:
-        out["state"] = "blocked" if why in ("model not on disk", "does not fit in memory", "memory fit unknown",
-                                           "backing off after a failed switch") else "waiting"
-        out["waiting_for"] = why
+        out["state"], out["waiting_for"] = "blocked" if why in BLOCKING else "waiting", why
         return out
     binary = binary or darkbloom_bin()
     if not binary:
         out["state"], out["waiting_for"] = "blocked", "darkbloom command not found"
+        return out
+    if dry:
+        out["state"], out["waiting_for"] = "waiting", DRY
+        return out
+    if recheck is None:   # the real reading only on a real run; a test's stand-in `run` reads no file and opens no socket
+        recheck = (lambda: fresh(home, snap)) if run is _run else (lambda: snap)
+    try:   # the snapshot is seconds to a minute old by now: every guard again, on what is true this instant
+        again = recheck()
+        ok, why = check(now, again, target, st, models_on_disk(home, again) if on_disk is None else on_disk)
+    except Exception:  # noqa: BLE001 - not being able to look again is a reason not to switch
+        ok, why = False, RECHECK_FAILED
+    if not ok:
+        out["state"], out["waiting_for"] = "blocked" if why in BLOCKING else "waiting", why
         return out
     t0 = time.time()
     try:

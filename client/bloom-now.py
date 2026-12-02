@@ -25,7 +25,7 @@ def main(argv=None):
     home = LG.home_dir()
     snap = N.build(home)
     try:
-        snap["control"] = C.step(home, Path(__file__).resolve().parent, snap)
+        snap["control"] = C.step(home, Path(__file__).resolve().parent, snap, dry="--print" in argv)   # --print never runs a command
     except Exception:  # noqa: BLE001 - switching must never stop the status post
         snap["control"] = {"enabled": False, "state": "error"}
     here = Path(__file__).resolve().parent

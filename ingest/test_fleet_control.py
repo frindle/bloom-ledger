@@ -18,7 +18,7 @@ def snap(**over):
     d = {"darkbloom": {"state": "idle", "state_file": "ok", "inference_active": False, "load_transition_active": False,
                        "serving": ["old-model"], "models": [{"model": "old-model", "state": "ready", "running": 0, "waiting": 0}],
                        "slots": [{"model": "old-model"}]},
-         "memory": {"total_gb": 128}}
+         "memory": {"total_gb": 128}, "host": {"bloomgauge_auto": False}}   # BloomGauge said its Manager is off
     d["darkbloom"].update(over)
     return d
 
@@ -72,6 +72,123 @@ def test_each_guard_blocks(tmp_path):
     home, client = fixture(tmp_path / "busy2")
     out, cmds = run_step(home, client, snap(inference_active=True))
     assert cmds == [] and out["waiting_for"] == "requests in flight"
+
+
+def test_a_mac_serving_several_models_is_never_switched(tmp_path):
+    """`darkbloom switch` replaces everything the Mac serves, and the target is one model."""
+    for i, two in enumerate((snap(serving=["old-model", "other-model"]), snap(serving=[], advertised=["old-model", "other-model"]))):
+        home, client = fixture(tmp_path / str(i))
+        out, cmds = run_step(home, client, two)
+        assert cmds == [] and out["state"] == "blocked" and out["waiting_for"] == C.SEVERAL == "serving more than one model"
+    home, client = fixture(tmp_path / "same")                   # the same model named twice is one model
+    assert len(run_step(home, client, snap(serving=["old-model", "old-model"]))[1]) == 1
+
+
+def test_darkblooms_own_autopilot_is_left_alone(tmp_path):
+    """Autopilot enabled and not paused, by provider.toml or by the daemon's state: two programs never switch one Mac."""
+    def with_settings(enabled, paused):
+        return dict(snap(), settings={"provider": {"backend.model_autopilot.enabled": enabled, "backend.model_autopilot.paused": paused}})
+    on = [with_settings(True, False), with_settings(True, None), snap(autopilot={"enabled": True, "paused": False}),
+          dict(with_settings(False, False), darkbloom=dict(snap()["darkbloom"], autopilot={"enabled": True, "paused": None}))]
+    off = [with_settings(False, False), with_settings(True, True), with_settings(None, None), dict(snap(), settings=None),
+           snap(autopilot={"enabled": True, "paused": True}), snap(autopilot={"enabled": None, "paused": None}), snap(autopilot=None)]
+    for i, s in enumerate(on):
+        home, client = fixture(tmp_path / ("on%d" % i))
+        out, cmds = run_step(home, client, s)
+        assert C.autopilot_on(s) is True and cmds == [], i
+        assert out["state"] == "blocked" and out["waiting_for"] == C.AUTOPILOT == "Darkbloom autopilot on"
+    for i, s in enumerate(off):
+        home, client = fixture(tmp_path / ("off%d" % i))
+        assert C.autopilot_on(s) is False and len(run_step(home, client, s)[1]) == 1, i
+
+
+def test_the_guards_run_again_on_a_fresh_reading_right_before_the_switch(tmp_path):
+    """Building a snapshot takes a while: a request that arrived meanwhile must still stop the switch."""
+    def step(home, client, again):
+        cmds = []
+        out = C.step(home, client, snap(), now=NOW, run=lambda c: cmds.append(c) or 0, binary="/x/darkbloom", recheck=again)
+        return out, cmds
+    home, client = fixture(tmp_path / "busy")
+    out, cmds = step(home, client, lambda: snap(inference_active=True))
+    assert cmds == [] and (out["state"], out["waiting_for"]) == ("waiting", "requests in flight")
+    home, client = fixture(tmp_path / "gauge")
+    out, cmds = step(home, client, lambda: dict(snap(), host={"bloomgauge_auto": None}))
+    assert cmds == [] and (out["state"], out["waiting_for"]) == ("blocked", C.MANAGER_UNKNOWN)
+    home, client = fixture(tmp_path / "gone")                   # the model left the disk since the snapshot
+    out, cmds = step(home, client, lambda: dict(snap(), local_models=[{"model": "other-model", "need_gb": 9}]))
+    assert cmds == [] and out["waiting_for"] == "model not on disk"
+
+    def broken():
+        raise OSError("state file went away")
+    home, client = fixture(tmp_path / "broken")
+    out, cmds = step(home, client, broken)
+    assert cmds == [] and (out["state"], out["waiting_for"]) == ("waiting", C.RECHECK_FAILED)
+    assert "last_failed_at" not in (home / C.STATE_NAME).read_text()          # not a failed switch: no back-off
+    home, client = fixture(tmp_path / "idle")
+    asked = []
+    out, cmds = step(home, client, lambda: asked.append(1) or snap())
+    assert asked == [1] and len(cmds) == 1 and out["state"] == "switching"
+
+
+FAKE_DARKBLOOM = """#!/bin/sh
+# a stand-in for the darkbloom command: it lists one model and notes any other call next to itself
+if [ "$1" = "models" ]; then
+  echo '{"models": [{"id": "new-model", "estimated_memory_gb": 40}]}'
+  exit 0
+fi
+echo "$@" >> "$(dirname "$0")/ran"
+"""
+
+
+def test_a_real_run_rechecks_the_state_file_bloomgauge_and_the_disk(tmp_path, monkeypatch):
+    """The default wiring, with a stand-in darkbloom script: the state file is read again right before the command."""
+    import bloom_now as N
+    home, client = fixture(tmp_path)
+    (home / "bin").mkdir()
+    exe = home / "bin" / "darkbloom"
+    exe.write_text(FAKE_DARKBLOOM)
+    exe.chmod(0o755)
+    answers = [False]
+    monkeypatch.setattr(N, "gauge_auto", lambda: answers[0])
+
+    def state(busy):
+        (home / "daemon-state.json").write_text(json.dumps({
+            "written_at": time.time(), "inference_active": busy, "serving_selection": ["old-model"],
+            "capacity": {"total_memory_gb": 128}, "autopilot_state": {"enabled": False, "paused": False}}))
+    state(busy=True)
+    again = C.fresh(home, snap())
+    assert again["darkbloom"]["inference_active"] is True and again["darkbloom"]["autopilot"] == {"enabled": False, "paused": False}
+    assert again["host"]["bloomgauge_auto"] is False and again["memory"]["total_gb"] == 128
+    assert again["local_models"] == [{"model": "new-model", "need_gb": 40}]
+    out = C.step(home, client, snap(), now=NOW, binary=str(exe))             # the snapshot says idle; the Mac no longer is
+    assert out["waiting_for"] == "requests in flight" and not (home / "bin" / "ran").exists()
+    state(busy=False)
+    answers[0] = None                                                         # BloomGauge stopped answering meanwhile
+    out = C.step(home, client, snap(), now=NOW, binary=str(exe))
+    assert out["waiting_for"] == C.MANAGER_UNKNOWN and not (home / "bin" / "ran").exists()
+    answers[0] = False
+    out = C.step(home, client, snap(), now=NOW, binary=str(exe))
+    assert out["state"] == "switching" and (home / "bin" / "ran").read_text().split() == ["switch", "--model", "new-model"]
+
+
+def test_print_only_never_runs_the_command(tmp_path, monkeypatch, capsys):
+    """`bloom-now.py --print` shows the snapshot; it must not switch a model on the way."""
+    home, client = fixture(tmp_path)
+    cmds = []
+    out = C.step(home, client, snap(), now=NOW, run=lambda c: cmds.append(c) or 0, binary="/x/darkbloom", dry=True)
+    assert cmds == [] and (out["state"], out["waiting_for"]) == ("waiting", C.DRY)
+    kept = json.loads((home / C.STATE_NAME).read_text())
+    assert kept["switches"] == [] and kept["target"]["models"] == ["new-model"] and "last" not in kept
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("bloom_now_cli", Path(C.__file__).resolve().parent / "bloom-now.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    asked = []
+    monkeypatch.setattr(cli.LG, "home_dir", lambda: home)
+    monkeypatch.setattr(cli.N, "build", lambda h: snap())
+    monkeypatch.setattr(cli.C, "step", lambda *a, **k: asked.append(k) or {"enabled": True, "state": "waiting"})
+    assert cli.main(["--print"]) == 0 and asked == [{"dry": True}]
+    assert json.loads(capsys.readouterr().out)["control"]["state"] == "waiting"
 
 
 def test_disk_and_memory_guards(tmp_path):
