@@ -35,13 +35,13 @@ def body_html():
         '  </div>\n'
         '  <section aria-labelledby="streams-h"><h2 id="streams-h">What each kind of work paid</h2>\n'
         '    <div id="streams" class="streams"></div>\n'
-        '    <p class="meta">Power while working is the metered cost of the minutes that stream was running a job. Idle minutes and your own work are counted below, in the whole machine.</p>\n'
+        '    <p class="meta">Power while working is the metered cost of the minutes that stream was running a job. Idle minutes and your own work are counted below, in the net after costs.</p>\n'
         '  </section>\n'
         '  <section aria-labelledby="data-h"><h2 id="data-h">Data moved</h2>\n'
         '    <div id="data" class="data"></div>\n'
         '    <p id="data-note" class="meta"></p>\n'
         '  </section>\n'
-        '  <section aria-labelledby="sum-h"><h2 id="sum-h">Whole machine</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p></section>\n'
+        '  <section aria-labelledby="sum-h"><h2 id="sum-h">Net after costs: all Macs</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p><p id="whole-days-note" class="meta">Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day\'s cost.</p><div id="mac-table"></div></section>\n'
         '  <section aria-labelledby="days-h"><h2 id="days-h">Days</h2>\n'
         '    <div class="scroll"><table class="days"><caption>Newest first. Open a day to see its minutes and every payment.</caption>\n'
         '      <thead><tr><th scope="col">Date</th><th scope="col" class="num">GPU</th><th scope="col" class="num">Sandbox</th><th scope="col" class="num">Power</th><th scope="col" class="num">Energy (kWh)</th><th scope="col" class="num">Paid h</th><th scope="col" class="num">Hours</th><th scope="col" class="num">Tokens</th></tr></thead>\n'
@@ -696,11 +696,53 @@ def script_js():
     if (note) {
       const mh = (t.net_minutes / 60).toFixed(1);
       const of = t.minutes ? " of " + (t.minutes / 60).toFixed(1) + " h" : "";
-      let txt = "Measured over " + mh + " h" + of + " in this period. The whole machine includes idle time and your own work."
+      let txt = "Measured over " + mh + " h" + of + " in this period. The totals include idle time and your own work."
         + " Internet traffic only: Time Machine, file shares and other local traffic are not counted.";
       if (legacy > 0) txt += " " + legacyText;
       note.textContent = txt;
     }
+  }
+  function macTable(s) {
+    const fine = (v) => v === null || v === undefined ? null : usdFine(v);
+    const cell = (v) => {
+      const td = el("td", null, "num");
+      if (v === null || v === undefined) td.appendChild(notSet()); else td.textContent = v;
+      return td;
+    };
+    const wrap = el("div", null, "scroll");
+    const tb = el("table", null, "inner");
+    tb.appendChild(el("caption", "Each Mac's share of the figures above"));
+    const hr = el("tr");
+    [["Mac", false], ["Inference", true], ["Sandbox", true], ["Lease", true], ["Depreciation", true], ["Net", true]].forEach((h) => {
+      const th = el("th", h[0], h[1] ? "num" : null);
+      th.setAttribute("scope", "col");
+      hr.appendChild(th);
+    });
+    const thead = el("thead");
+    thead.appendChild(hr);
+    tb.appendChild(thead);
+    const body = el("tbody");
+    const line = (name, r, isTotal) => {
+      const tr = el("tr", null, isTotal ? "total" : null);
+      const th = el("th", name);
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(cell(fine(r.inference_micro)));
+      tr.appendChild(cell(fine(r.sandbox_micro)));
+      tr.appendChild(cell(r.lease_cents === null || r.lease_cents === undefined ? null : (r.lease_cents === 0 && !isTotal ? "none" : usd(-r.lease_cents * 10000))));
+      tr.appendChild(cell(r.depreciation_business_cents === null || r.depreciation_business_cents === undefined ? null : usd(-r.depreciation_business_cents * 10000)));
+      tr.appendChild(cell(r.net_micro === null || r.net_micro === undefined ? null : usd(r.net_micro)));
+      body.appendChild(tr);
+    };
+    for (const r of s.by_machine) line(r.display_name, r, false);
+    const t = s.totals;
+    const known = t.cost_micro !== null && t.cost_micro !== undefined;
+    line("Total", {
+      inference_micro: known ? (t.gpu_micro || 0) - (t.gpu_cost_micro || 0) : null, sandbox_micro: known ? (t.sandbox_micro || 0) - (t.sandbox_cost_micro || 0) : null,
+      lease_cents: s.lease_cents, depreciation_business_cents: s.depreciation_business_cents, net_micro: s.net_micro }, true);
+    tb.appendChild(body);
+    wrap.appendChild(tb);
+    return wrap;
   }
   function render(s) {
     last = s;
@@ -721,9 +763,9 @@ def script_js():
     const sumDl = document.createElement("dl");
     sumDl.className = "sum";
     const marginKnown = costKnown;
-    sumDl.appendChild(sumLine("Darkbloom GPU margin", marginKnown ? usdFine(gpu - gpuCost) : null));
-    sumDl.appendChild(sumLine("Sandbox margin", marginKnown ? usdFine(sbx - sbxCost) : null));
-    sumDl.appendChild(sumLine("Power while idle or doing your own work (not deducted)", marginKnown ? usdFine(Math.max(0, t.cost_micro - gpuCost - sbxCost)) : null));
+    sumDl.appendChild(sumLine("Darkbloom inference (earned minus its power)", marginKnown ? usdFine(gpu - gpuCost) : null));
+    sumDl.appendChild(sumLine("Darkbloom sandbox (earned minus its power)", marginKnown ? usdFine(sbx - sbxCost) : null));
+    sumDl.appendChild(sumLine("Power while idle or on your own work (shown, not deducted)", marginKnown ? usdFine(Math.max(0, t.cost_micro - gpuCost - sbxCost)) : null));
     sumDl.appendChild(sumLine("Lease", usd(-(s.lease_cents || 0) * 10000)));
     if (s.depreciation_business_cents === null) {
       sumDl.appendChild(sumLine("Depreciation (business share)", null));
@@ -739,7 +781,11 @@ def script_js():
     const tokenSpan = el("span", fmtTokensCompact(t.tokens) + " tokens");
     tokenSpan.setAttribute("title", fmtTokensFull(t.tokens));
     metaP.appendChild(tokenSpan);
+    const sh = $("sum-h");
+    if (sh) sh.textContent = "Net after costs: " + (s.machine ? (s.machine_name || s.machine) : "all Macs");
     $("summary").replaceChildren(sumDl, metaP);
+    const mt = $("mac-table");
+    if (mt) { if (s.by_machine && s.by_machine.length) mt.replaceChildren(macTable(s)); else mt.replaceChildren(); }
     const rc = s.darkbloom_reconcile;
     if (rc) {
       const c = (v) => usd(v * 10000);
