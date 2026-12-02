@@ -151,6 +151,15 @@ def test_at_most_ten_alert_pushes_an_hour(tmp_path):
     assert len(sent) == 13
 
 
+def test_a_push_dropped_by_the_cap_logs_failed(tmp_path):
+    # the error digest picks lines up by words like "failed"; a dropped alert must say so
+    PO.save(tmp_path, TOK, USR)
+    lines = []
+    many = [alert(mid="m%02d" % i) for i in range(11)]
+    assert PO.push_new_alerts(tmp_path, [], many, sender=lambda *a: None, now=1000, log=lines.append) == 10
+    assert lines == ["alert push failed: cap of 10 an hour reached, dropped"]
+
+
 def test_a_pushover_failure_never_raises_and_is_logged_by_type_only(tmp_path):
     PO.save(tmp_path, TOK, USR)
     lines = []

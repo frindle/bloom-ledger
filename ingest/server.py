@@ -669,7 +669,7 @@ class Handler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 name = MPR.names(self.server.db).get(mid)
             code, obj = PO.notify_post(ROOT, mid, name, body, PUSHOVER_TOKEN, PUSHOVER_USER)
-            log(f"notify {mid} {code}")   # never the title or message
+            log(f"notify {mid} {code}" + ("" if code == 200 else " failed"))   # never the title or message; "failed" for the error digest
             self.reply(code, obj)
         elif self.path == "/v1/status/now":
             try:
