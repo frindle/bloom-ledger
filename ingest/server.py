@@ -17,6 +17,8 @@
                            panel (Screen Sharing links, remote-action switch, queued and last action)
   POST /v1/settings/pins/keep|all|remove   pin a Mac's settings / one setting on every Mac / stop checking one (write-guarded)
   POST /v1/settings/restore   {id, mode: on|off} per-Mac automatic restore of pinned settings (off by default; the Mac must allow it too)
+  POST /v1/settings/remote   {id, mode: on|off} per-Mac control panel (off by default; the Mac must allow it too)
+  POST /v1/settings/remote/run   {id, name, arg?} queue one action from the table in lib/bloom_actions.py (write-guarded; one per Mac)
   GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h, pinned setting changed or not restored)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
@@ -728,6 +730,11 @@ class Handler(BaseHTTPRequestHandler):
                 with DB_LOCK:
                     ids = set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values())
                     self.reply(*SPN.post(self.path, body, self.server.db, ids, time.time()))
+                return
+            if self.path in ("/v1/settings/remote", "/v1/settings/remote/run"):
+                with DB_LOCK:
+                    ids = set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values())
+                    self.reply(*RMT.post(self.path, body, self.server.db, ids, time.time()))
                 return
             import bloom_machine_profiles as MP
             dbkey = PA.requested_key(self.path, body)

@@ -133,6 +133,14 @@ def post(db, machine_id, body, now):
             reply["restore"] = items
     except Exception:   # noqa: BLE001 - never fail a status post over this
         pass
+    try:   # the result of a control-panel action the Mac ran, and the one queued action it may run next (only when switched on)
+        import bloom_remote as RMT
+        RMT.record(db, machine_id, snap.get("action"), now)
+        act = RMT.reply_action(db, machine_id, now)
+        if act:
+            reply["action"] = act
+    except Exception:   # noqa: BLE001
+        pass
     return (200, reply)
 
 

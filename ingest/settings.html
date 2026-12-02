@@ -90,6 +90,9 @@
   #pins .dot { font-weight: 600; white-space: nowrap; }
   #pins .dot.matches { color: var(--sealed); } #pins .dot.differs { color: var(--missing); } #pins .dot.missing { color: var(--waiting); }
   #pins .dot.unchecked { color: var(--muted); font-weight: 400; }
+  #panel .mac-panel { border-top: 1px solid var(--rule); padding: .4rem 0 .8rem; }
+  #panel .action { display: inline-block; margin: 0 .75rem .4rem 0; }
+  #panel input[type=number] { width: 6rem; margin-right: .3rem; }
   #pins .fix { display: flex; gap: .5rem; align-items: flex-start; margin: .25rem 0 .5rem; }
   #pins .fix code { flex: 1; font-family: var(--mono); border: 1px solid var(--rule); border-radius: 4px; padding: .3rem .5rem; user-select: all; }
   #pins .row-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
@@ -769,7 +772,10 @@
   const panelBox = document.getElementById("panel");
   const panelError = document.getElementById("panel-error");
 
+  let lastPanel = {};
+
   function renderPanel(data) {
+    lastPanel = data;
     panelBox.replaceChildren();
     const macs = data.machines || [];
     if (!macs.length) { const p = document.createElement("p"); p.className = "note"; p.textContent = "No machines yet."; panelBox.appendChild(p); return; }
@@ -800,8 +806,99 @@
         } catch (e) { showError(err, "Can't reach the ledger."); }
       });
       box.append(label, addr, save, err);
+      renderActions(box, m, data.actions || [], data.how || "");
       panelBox.appendChild(box);
     }
+    if (panelTimer) clearTimeout(panelTimer);
+    panelTimer = macs.some(m => m.remote && m.remote.waiting) ? setTimeout(fetchPins, 8000) : 0;   // look again while an action is waiting
+  }
+
+  let panelTimer = 0;
+  let confirming = null;         // {id, name}: the action whose inline "Run ...?" is open
+  const drafts = {};             // numbers typed into numbered actions, kept across redraws
+
+  function outcomeText(r) {
+    if (r.state === "expired") return "not picked up (it expired)";
+    const o = r.outcome || "";
+    if (o === "ok") return "done";
+    if (o === "failed") return "failed";
+    if (o === "rejected") return "rejected by the Mac";
+    return o.indexOf("skipped:") === 0 ? "skipped (" + o.slice(8) + ")" : "no result";
+  }
+
+  async function runAction(m, name, arg) {
+    showError(panelError, "");
+    confirming = null;
+    const body = { id: m.id, name: name };
+    if (arg != null) body.arg = arg;
+    try {
+      const res = await post("/v1/settings/remote/run", body);
+      if (!res.ok) showError(panelError, res.body && res.body.error ? "Couldn't do that: " + res.body.error + "." : explain(res));
+    } catch (e) { showError(panelError, "Can't reach the ledger."); }
+    fetchPins();
+  }
+
+  function renderActions(box, m, actions, how) {
+    const rm = m.remote || {};
+    const sw = document.createElement("p"); sw.className = "note";
+    if (!rm.mac_allows) {
+      sw.textContent = "Actions are not set up on this Mac. To allow them, run the installer on this Mac again with --remote-actions.";
+      box.appendChild(sw); return;
+    }
+    const on = rm.mode === "on";
+    sw.textContent = "Actions are " + (on ? "on" : "off") + " for this Mac. ";
+    sw.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/remote", { id: m.id, mode: on ? "off" : "on" })));
+    box.appendChild(sw);
+    if (!on) return;
+    const label = n => (actions.find(a => a.name === n) || {}).label || n;
+    if (rm.waiting) {
+      const p = document.createElement("p"); p.className = "note";
+      p.textContent = "Waiting for " + m.name + " to pick up: " + label(rm.waiting.name) + (rm.waiting.arg != null ? " (" + rm.waiting.arg + ")" : "") + ". This can take a minute.";
+      box.appendChild(p);
+    } else if (rm.last) {
+      const p = document.createElement("p"); p.className = "note";
+      p.textContent = "Last action: " + label(rm.last.name) + (rm.last.arg != null ? " (" + rm.last.arg + ")" : "") + ", " + outcomeText(rm.last) + (rm.last.seconds != null ? " (" + rm.last.seconds + " s)" : "") + ".";
+      box.appendChild(p);
+    }
+    const list = document.createElement("div"); list.className = "row-actions";
+    for (const a of actions) {
+      const key = m.id + "|" + a.name;
+      const wrap = document.createElement("span"); wrap.className = "action";
+      let num = null;
+      if (a.arg) {
+        num = document.createElement("input"); num.type = "number";
+        num.setAttribute("min", String(a.arg.min)); num.setAttribute("max", String(a.arg.max)); num.setAttribute("step", "1");
+        num.setAttribute("aria-label", a.label + " (" + a.arg.unit + ") on " + m.id);
+        num.value = drafts[key] == null ? "" : drafts[key];
+        num.addEventListener("input", () => { drafts[key] = num.value; });
+        wrap.appendChild(num);
+      }
+      const arg = () => {
+        if (!num) return null;
+        const v = num.value.trim();
+        const n = Number(v);
+        if (v === "" || !Number.isInteger(n) || n < a.arg.min || n > a.arg.max) { showError(panelError, a.label + ": enter a whole number from " + a.arg.min + " to " + a.arg.max + " (" + a.arg.unit + ")."); return undefined; }
+        return n;
+      };
+      if (confirming && confirming.id === m.id && confirming.name === a.name) {
+        const q = document.createElement("span");
+        q.textContent = "Run " + a.name + " on " + m.name + "? ";
+        wrap.append(q, button("Run", "primary", () => { const n = arg(); if (n !== undefined) runAction(m, a.name, n); }),
+                    button("Cancel", "", () => { confirming = null; renderPanel(lastPanel); }));
+      } else {
+        const b = button(a.label, "", () => {
+          const n = arg();
+          if (n === undefined) return;
+          showError(panelError, "");
+          if (a.confirm) { confirming = { id: m.id, name: a.name }; renderPanel(lastPanel); } else runAction(m, a.name, n);
+        });
+        b.title = a.runs || "";
+        if (rm.waiting) b.disabled = true;
+        wrap.appendChild(b);
+      }
+      list.appendChild(wrap);
+    }
+    box.appendChild(list);
   }
 
   fetchSettings();

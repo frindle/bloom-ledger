@@ -2,7 +2,7 @@
 
 A small self-hosted ledger for people who run Darkbloom on Macs. It keeps a private, tamper-evident record of what each Mac earned and how much power it used, shows it on a clean dashboard, alerts you when a Mac goes quiet, and works out a tax-year summary (income, power cost, depreciation).
 
-- Reads Darkbloom's files and API. By default it never changes anything Darkbloom owns. Only if you install a Mac with `--auto-switch` or `--auto-restore` (both off unless you ask) does its client run a few of Darkbloom's own commands (see "Settings check").
+- Reads Darkbloom's files and API. By default it never changes anything Darkbloom owns. Only if you install a Mac with `--auto-switch`, `--auto-restore` or `--remote-actions` (all off unless you ask) does its client run a few of Darkbloom's own commands (see "Settings check" and "Control panel"). Every Mac also runs three read-only system lookups to report how it can be reached (`scutil --get LocalHostName`, `ifconfig`, `netstat`).
 - Everything stays on your network. No cloud account, no telemetry.
 - Python standard library only. One container or one launchd service.
 
@@ -110,6 +110,27 @@ The Sandbox rows are used only when `darkbloom-sandbox` with no arguments prints
 Guards, all required: the client re-checks every value against the table (it never trusts the reply); for a setting that needs a restart the Mac is idle (fresh daemon state, no request running or waiting, no model loading) and no Sandbox job is running; at most one attempt per setting per 6 hours; after a failed attempt every setting waits 1 hour; at most one provider restart per hour; and nothing within 30 minutes of a model switch. The last attempt (`ok`, `failed` or `skipped:<reason>`) shows under the Mac, and a setting that failed twice in a row raises a `settings-restore-failed` alert.
 
 Nothing is checked until you choose. Open Machines, then "Settings" under the Mac, and press "Keep these settings" to pin what it reports now. "Use on all Macs" pins one setting's value on every Mac that reports it; "Stop checking" removes a pin. When a Mac no longer matches, Status lists an alert such as "cache.daily_write_gb is 4, you pinned 2", with the fix command when one is known (the settings in the table below have one; for the rest it says to change them in Darkbloom Sandbox). Darkbloom applies `provider.toml` changes at its next restart, so a just-changed file can show the new value before the running daemon uses it. A Mac whose client is too old to report settings is skipped; update its client.
+
+## Control panel
+
+On Settings, under "Control panel", each Mac has a block with a Screen Sharing link and, on a Mac you allowed it on, buttons for the everyday Darkbloom and Sandbox actions, so you do not need a terminal.
+
+**Actions are off unless you opt in, twice.** Install the Mac with `--remote-actions` (this writes `"remote_actions": true` to `control.json` next to the client), then press "Turn on" for that Mac in the Control panel. You queue an action on the ledger; it goes to the Mac in the reply to its next status post (up to a minute); the Mac checks it again against one table (`lib/bloom_actions.py`) and runs it, then reports `ok`, `failed`, `rejected` or `skipped:<reason>` with the seconds it took. Never the command's output. One action waits per Mac at a time, and one that no Mac picks up within 10 minutes is dropped. Each command is an argv list, never a shell string, with a 60 second timeout.
+
+| Action | Runs | Guard |
+|---|---|---|
+| restart | `darkbloom restart` | one restart per hour, shared with auto-restore (Darkbloom drains requests first); asks "Run restart on <Mac>?" first |
+| autopilot-pause / autopilot-resume | `darkbloom autopilot pause` / `resume` | none |
+| idle-keep-loaded | `darkbloom idle keep-loaded` | none |
+| idle-unload-after N (1 to 10080 minutes) | `darkbloom idle unload-after N` | none |
+| cache-limit N (0 to 10000 GB) | `darkbloom cache set --daily-write-gb N`, then `darkbloom restart` | the same restart limit; asks first |
+| autoupdate-on / autoupdate-off | `darkbloom autoupdate enable` / `disable` | none |
+| sandbox-pause / sandbox-resume | `darkbloom-sandbox pause` / `resume` | none |
+| sandbox-schedule-off | `darkbloom-sandbox schedule off` | none |
+
+Nothing else can be run, by any input: not `darkbloom start`, any `--force`, `stop`, `uninstall`, `logout`, `unenroll`, `update`, `report`, `local`, `cluster`, or `switch` (model switching stays with auto-switch), nothing about payouts, withdrawals, wallets or keys, no file is edited, and no Sandbox `install`, `managed-disk`, `provider-hold` or slot, cache or workspace sizing. The server rejects any other name and the client rejects it again. `bloom-doctor` prints whether remote actions are on.
+
+**Screen Sharing.** Each Mac reports how it can be reached, so you type nothing: its `.local` name (for example `mac-1.local`), its home network address, its VPN address if it has one, and whether Screen Sharing is on (something listening on TCP port 5900). The ledger shows "Screen Sharing (home)" and, with a VPN address, "Screen Sharing (away)" as `vnc://` links; if Screen Sharing is off it says to turn it on in System Settings > General > Sharing. The addresses are never logged. If the detected home address is wrong for you, type your own in the box under the links; it replaces the detected one. Opens the Screen Sharing app on a Mac. Choose High Performance in the app for the smoothest picture (both Macs need Apple silicon). Browsers can't run High Performance mode.
 
 ## SSD wear forecast
 
