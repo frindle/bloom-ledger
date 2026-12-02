@@ -247,6 +247,177 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
             "disks_online": None if not disks else all(x == "online" for x in disks)}
 
 
+PROVIDER_KEYS = {
+    "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
+    "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",
+    "backend.startup_preload": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
+    "coordinator.private_only": "bool", "local.mode": "str", "local.bind": "bind",
+}
+AGENT_KEYS = {
+    "workers.linux_arm64.slots": "num", "workers.macos_arm64.slots": "num", "storage.max_bytes": "num",
+    "provider_hold.mode": "str", "agent_sessions.enabled": "bool",
+}
+STATUS_KEYS = {"workspaces.max_bytes": "num"}
+MAX_EGRESS = 12
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+_SECTION = re.compile(r"^\[\s*([A-Za-z0-9_.\- ]+?)\s*\]$")
+_KEYLINE = re.compile(r"^([A-Za-z0-9_.\-]+)\s*=\s*(.*)$")
+_NUMBER = re.compile(r"[+-]?\d+(_\d+)*(\.\d+(_\d+)*)?([eE][+-]?\d+)?")
+_EGRESS_FIELD = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+def _toml_value(raw):
+    """bool, int, float or str from the text after `=` (a trailing comment is dropped); None for anything else."""
+    raw = raw.strip()
+    if raw[:1] in ('"', "'"):
+        q = raw[0]
+        end = raw.find(q, 1)
+        if end < 0 or raw[:3] == q * 3 or (q == '"' and "\\" in raw[1:end]):
+            return None
+        rest = raw[end + 1:].strip()
+        return raw[1:end] if rest == "" or rest.startswith("#") else None
+    raw = raw.split("#", 1)[0].strip()
+    if raw in ("true", "false"):
+        return raw == "true"
+    if _NUMBER.fullmatch(raw):
+        clean = raw.replace("_", "")
+        try:
+            return float(clean) if re.search(r"[.eE]", clean) else int(clean)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_toml_flat(text, wanted):
+    """{"section.key": value} for the keys in `wanted` only, from a minimal line parser: [a.b] headers and key = scalar
+    lines. Arrays, inline tables, multi-line strings and everything else are ignored."""
+    out, section, multi = {}, "", None
+    for line in text.splitlines():
+        line = line.strip()
+        if multi:
+            if multi in line:
+                multi = None
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[["):
+            section = None
+            continue
+        if line.startswith("["):
+            m = _SECTION.match(line.split("#", 1)[0].strip())
+            section = m.group(1).replace(" ", "") if m else None
+            continue
+        m = _KEYLINE.match(line)
+        if not m:
+            continue
+        val = m.group(2).strip()
+        for q in ('"""', "'''"):
+            if val.startswith(q) and q not in val[3:]:
+                multi = q
+        if section is None or multi:
+            continue
+        key = (section + "." if section else "") + m.group(1)
+        if key in wanted:
+            v = _toml_value(val)
+            if v is not None:
+                out[key] = v
+    return out
+
+
+def _loopback(v):
+    """True when a bind address (with or without a port) is this Mac only."""
+    h = v.strip().lower()
+    if h.startswith("["):
+        h = h[1:].split("]", 1)[0]
+    elif h.count(":") == 1:
+        h = h.split(":", 1)[0]
+    return h in LOOPBACK
+
+
+def _setting(v, kind):
+    if kind == "bool":
+        return v if isinstance(v, bool) else None
+    if kind == "num":
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) >= 1e15:
+            return None
+        return v
+    if kind == "str":
+        return _s(v, 40)
+    if kind == "bind":
+        return None if not isinstance(v, str) else ("loopback" if _loopback(v) else "other")
+    return None
+
+
+def _read_json(path):
+    try:
+        d = json.loads(Path(path).read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _dig(d, dotted):
+    for part in dotted.split("."):
+        if not isinstance(d, dict):
+            return None
+        d = d.get(part)
+    return d
+
+
+def _egress(d, out):
+    """Bool and number fields, one level deep, of the first top-level object whose key mentions egress."""
+    for k, sub in d.items():
+        if isinstance(k, str) and "egress" in k.lower() and isinstance(sub, dict):
+            for name, v in sub.items():
+                if len(out) >= MAX_EGRESS:
+                    return
+                kind = "bool" if isinstance(v, bool) else "num"
+                if isinstance(name, str) and _EGRESS_FIELD.match(name) and _setting(v, kind) is not None:
+                    out.setdefault("egress." + name, v)
+            return
+
+
+def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None):
+    """{"provider": {...}, "sandbox": {...}}: a small allowlist of this Mac's Darkbloom and Sandbox settings as flat dotted
+    keys. Only reads files (provider.toml, the Sandbox agent.json and status.json); a missing file or field is left out,
+    never null. Never raises. Addresses, names, paths, URLs, hashes and model lists are not copied.
+    provider.toml: `provider_toml`, else $BLOOM_PROVIDER_TOML, else ~/.config/darkbloom/provider.toml."""
+    prov, sbx = {}, {}
+    try:
+        env = os.environ if env is None else env
+        path = provider_toml or env.get("BLOOM_PROVIDER_TOML") or Path.home() / ".config" / "darkbloom" / "provider.toml"
+        got = parse_toml_flat(Path(path).read_text(errors="replace"), PROVIDER_KEYS)
+        for k, kind in PROVIDER_KEYS.items():
+            v = _setting(got.get(k), kind) if k in got else None
+            if v is not None:
+                prov[k] = v
+    except Exception:  # noqa: BLE001 - settings must never stop the status post
+        pass
+    try:
+        spath, _ = P.resolve_sandbox_status(env, plist)
+        if spath is not None:
+            agent, status = _read_json(spath.parent / "agent.json"), _read_json(spath)
+            for d, keys in ((agent, AGENT_KEYS), (status, STATUS_KEYS)):
+                for k, kind in keys.items():
+                    v = _setting(_dig(d, k), kind)
+                    if v is not None:
+                        sbx[k] = v
+            eg = {}
+            _egress(agent, eg)
+            _egress(status, eg)
+            sbx.update(eg)
+    except Exception:  # noqa: BLE001
+        pass
+    return {"provider": prov, "sandbox": sbx}
+
+
+def _settings_safe():
+    try:
+        return settings_part()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def host_part(now, run=_run):
     rc, out = run(["/usr/sbin/sysctl", "-n", "kern.boottime"])
     m = re.search(r"sec\s*=\s*(\d+)", out) if rc == 0 else None
@@ -269,7 +440,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "trace": trace_part(home, now), "host": host_part(now, run),
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(), "trace": trace_part(home, now), "host": host_part(now, run),
             "ssd": _ssd_part(ssd)}
 
 
