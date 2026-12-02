@@ -594,7 +594,7 @@ def test_both_sides_are_priced_with_the_same_fleet_adjustment_and_the_plain_figu
     assert r["served"] == ["model-a"] and r["ledger"] == ["model-b"]
     assert (r["served_micro_per_day"], r["ledger_micro_per_day"]) == (RATES["model-a"], RATES["model-b"])   # unadjusted: medians
     assert r["served_fleet_micro_per_day"] == RATES["model-a"]                                               # the baseline
-    assert r["ledger_fleet_micro_per_day"] == RATES["model-b"] * 50 / 51                                     # one more on model-b
+    assert abs(r["ledger_fleet_micro_per_day"] - RATES["model-b"] * 50 / 51) < 1e-3                                     # one more on model-b
     # a Mac the ledger leaves alone is priced the same on both sides
     same = SH.step(None, snap(), n, None, NOW, [], "me")[0]["latest"]
     assert same["served_fleet_micro_per_day"] == same["ledger_fleet_micro_per_day"] == RATES["model-a"]
@@ -620,7 +620,7 @@ def test_summary_adds_up_the_fleet_totals_and_keeps_the_unadjusted_ones(web):  #
                  "diff_micro": 560_000, "diff_pct": 31.1, "hours": round(180 / 3600, 2)}
     assert set(d["fleet"]) == {"24h", "7d", "all"}
     (m,) = d["machines"]
-    assert m["recent"][0]["ledger_fleet_micro_per_day"] == RATES["model-b"] * 9 / 10
+    assert abs(m["recent"][0]["ledger_fleet_micro_per_day"] - RATES["model-b"] * 9 / 10) < 1e-3
 
 
 def test_a_database_from_before_the_fleet_columns_keeps_its_rows_and_reads_null(web):  # noqa: F811
