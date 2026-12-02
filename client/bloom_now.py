@@ -2,7 +2,8 @@
 
 The snapshot is built from an explicit allowlist of fields read from Darkbloom's daemon-state.json, the sampler's newest
 power-log row and sandbox-jobs sidecar, and a few host facts. Nothing else is copied: no whole files, no keys, no
-attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files. Every read tolerates a
+attestation data. Read-only toward Darkbloom: never runs its CLI and never writes its files (the only commands are the
+Sandbox usage check and its read-only direct-egress status, and only when the add-on lists direct-egress). Every read tolerates a
 missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
 latest one per machine."""
 import csv
@@ -377,10 +378,12 @@ def _egress(d, out):
             return
 
 
-def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None):
+def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None, home=None):
     """{"provider": {...}, "sandbox": {...}}: a small allowlist of this Mac's Darkbloom and Sandbox settings as flat dotted
-    keys. Only reads files (provider.toml, the Sandbox agent.json and status.json); a missing file or field is left out,
+    keys. Reads files (provider.toml, the Sandbox agent.json and status.json); a missing file or field is left out,
     never null. Never raises. Addresses, names, paths, URLs, hashes and model lists are not copied.
+    With `home` given, and only when `darkbloom-sandbox` with no arguments lists direct-egress, it also runs the read-only
+    `darkbloom-sandbox direct-egress status --json` (5 s timeout, cached 10 min) and copies its bool and number fields.
     provider.toml: `provider_toml`, else $BLOOM_PROVIDER_TOML, else ~/.config/darkbloom/provider.toml."""
     prov, sbx = {}, {}
     env = os.environ if env is None else env
@@ -408,12 +411,20 @@ def settings_part(env=None, plist=P.SANDBOX_PLIST, provider_toml=None):
             sbx.update(eg)
     except Exception:  # noqa: BLE001
         pass
+    if home is not None:   # a newer Sandbox can print its direct-egress settings; only when its usage text lists direct-egress
+        try:
+            import bloom_restore as R
+            for k, v in R.egress_fields(home, time.time(), plist).items():
+                if k in sbx or len([x for x in sbx if x.startswith("egress.")]) < MAX_EGRESS:
+                    sbx[k] = v
+        except Exception:  # noqa: BLE001
+            pass
     return {"provider": prov, "sandbox": sbx}
 
 
-def _settings_safe():
+def _settings_safe(home=None):
     try:
-        return settings_part()
+        return settings_part(home=home)
     except Exception:  # noqa: BLE001
         return None
 
@@ -440,7 +451,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample):
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
-            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(), "trace": trace_part(home, now), "host": host_part(now, run),
+            "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "trace": trace_part(home, now), "host": host_part(now, run),
             "ssd": _ssd_part(ssd)}
 
 
