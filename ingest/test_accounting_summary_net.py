@@ -93,3 +93,26 @@ def test_one_machine_has_no_by_machine_but_a_name():
     s = SM.build(make_two(), "2026-10-31", "month", machine="m4")
     assert "by_machine" not in s and s["machine_name"] == "m4"
     assert "machine_name" in SM.build(make_two(), "2026-10-31", "month") and SM.build(make_two(), "2026-10-31", "month")["machine_name"] is None
+
+
+def _stub_per_machine(monkeypatch, whole, mac):
+    import bloom_machine_profiles as MPR
+    totals = {"cost_micro": 0, "gpu_micro": 0, "gpu_cost_micro": 0, "sandbox_micro": 0, "sandbox_cost_micro": 0}
+    monkeypatch.setattr(SM, "period_machine_ids", lambda *a: ["m1"])
+    monkeypatch.setattr(SM, "build", lambda *a, **k: {"totals": totals, "lease_cents": mac["lease_cents"],
+                                                      "depreciation_business_cents": mac["depreciation_business_cents"], "net_micro": mac["net_micro"]})
+    monkeypatch.setattr(MPR, "names", lambda db: {})
+    monkeypatch.setattr(SM, "mac_line", lambda t, l, d, n: dict(mac))
+    return SM.per_machine(None, "2026-10-31", "month", {}, None, None, whole)
+
+
+def test_unset_whole_values_do_not_add_a_blank_unassigned_row(monkeypatch):
+    mac = {"inference_micro": 5, "sandbox_micro": 5, "power_micro": 1, "lease_cents": 0, "depreciation_business_cents": 0, "net_micro": 10}
+    whole = dict(mac, lease_cents=None, depreciation_business_cents=None, net_micro=None)
+    assert [r["machine_id"] for r in _stub_per_machine(monkeypatch, whole, dict(mac, lease_cents=None, depreciation_business_cents=None, net_micro=None))] == ["m1"]
+
+
+def test_real_remainder_still_adds_the_unassigned_row(monkeypatch):
+    mac = {"inference_micro": 5, "sandbox_micro": 5, "power_micro": 1, "lease_cents": 0, "depreciation_business_cents": 0, "net_micro": 10}
+    whole = dict(mac, sandbox_micro=9, lease_cents=None)
+    assert [r["machine_id"] for r in _stub_per_machine(monkeypatch, whole, dict(mac, lease_cents=None))] == ["m1", None]

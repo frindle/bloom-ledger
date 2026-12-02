@@ -105,7 +105,7 @@ def per_machine(db, today, period, settings, start, end, whole):
     for k in LINE_KEYS:
         vals = [r[k] for r in rows]
         rest[k] = None if whole[k] is None or None in vals else whole[k] - sum(vals)
-    if any(v != 0 for k, v in rest.items() if k != "power_micro"):
+    if any(v != 0 for k, v in rest.items() if k != "power_micro" and v is not None):
         rows.append({"machine_id": None, "display_name": UNASSIGNED_NAME, **rest})
     return rows
 

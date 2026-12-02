@@ -55,8 +55,8 @@ def test_summary_reconciles_margins_to_net(tmp_path):
     total = [n for n in walk(s) if "total" in n["class"].split()]
     assert len(total) == 1 and "Net" in total[0]["text"]
     meta = [n for n in s["children"] if n["tag"] == "p"]
-    assert len(meta) == 2 and all("meta" in n["class"].split() for n in meta)
-    assert meta[1]["text"] == "Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day's cost."
+    assert len(meta) == 1 and "meta" in meta[0]["class"].split()
+    assert find(run(tmp_path, SUM)["dom"], "whole-days-note")["text"] == "Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day's cost."
     assert find(run(tmp_path, SUM)["dom"], "sum-h")["text"] == "Net after costs: all Macs"
     assert not tags(s, "table")
     t = meta[0]["text"]
@@ -89,15 +89,15 @@ MACS = [{"machine_id": "mac-a", "display_name": "Mac A", "inference_micro": 1_00
 
 def test_per_mac_table_and_heading(tmp_path):
     dom = run(tmp_path, dict(SUM, by_machine=MACS))["dom"]
-    s = find(dom, "summary")
-    (tb,) = tags(s, "table")
+    assert not tags(find(dom, "summary"), "table")
+    (tb,) = tags(find(dom, "mac-table"), "table")
     assert [n["text"] for n in tags(tb, "caption")] == ["Each Mac's share of the figures above"]
     assert [n["text"] for n in tags(tb, "th") if n["attrs"].get("scope") == "col"] == ["Mac", "Inference", "Sandbox", "Lease", "Depreciation", "Net"]
     assert [n["text"] for n in tags(tb, "th") if n["attrs"].get("scope") == "row"] == ["Mac A", "Mac B", "Total"]
     rows = tags(tb, "tbody")[0]["children"]
     a = [n["text"] for n in rows[0]["children"]]
     assert a == ["Mac A", "$1.00", "$0.50", "none", "\u2212$1.00", "$1.40"]
-    assert "not set" in rows[1]["children"][4]["text"] and "not set" in rows[1]["children"][5]["text"]
+    assert "Set in Settings" in rows[1]["children"][4]["text"] and "Set in Settings" in rows[1]["children"][5]["text"]
     assert rows[1]["children"][3]["text"] == "\u2212$0.50"
     assert [n["text"] for n in rows[2]["children"]] == ["Total", "$1.18", "$3.07", "$0.00", "\u2212$1.29", "$2.92"]
 
@@ -113,4 +113,4 @@ def test_one_mac_picked_has_no_table_and_names_the_mac(tmp_path):
     res = subprocess.run(["node", str(HERE / "dom_harness.js"), str(page), str(sp)], capture_output=True, text=True, timeout=60,
                          env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
     dom = json.loads(res.stdout)["dom"]
-    assert find(dom, "sum-h")["text"] == "Net after costs: Mac A" and not tags(find(dom, "summary"), "table")
+    assert find(dom, "sum-h")["text"] == "Net after costs: Mac A" and not tags(find(dom, "summary"), "table") and not tags(find(dom, "mac-table"), "table")

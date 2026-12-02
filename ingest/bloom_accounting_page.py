@@ -41,7 +41,7 @@ def body_html():
         '    <div id="data" class="data"></div>\n'
         '    <p id="data-note" class="meta"></p>\n'
         '  </section>\n'
-        '  <section aria-labelledby="sum-h"><h2 id="sum-h">Net after costs: all Macs</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p></section>\n'
+        '  <section aria-labelledby="sum-h"><h2 id="sum-h">Net after costs: all Macs</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p><p id="whole-days-note" class="meta">Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day\'s cost.</p><div id="mac-table"></div></section>\n'
         '  <section aria-labelledby="days-h"><h2 id="days-h">Days</h2>\n'
         '    <div class="scroll"><table class="days"><caption>Newest first. Open a day to see its minutes and every payment.</caption>\n'
         '      <thead><tr><th scope="col">Date</th><th scope="col" class="num">GPU</th><th scope="col" class="num">Sandbox</th><th scope="col" class="num">Power</th><th scope="col" class="num">Energy (kWh)</th><th scope="col" class="num">Paid h</th><th scope="col" class="num">Hours</th><th scope="col" class="num">Tokens</th></tr></thead>\n'
@@ -704,7 +704,7 @@ def script_js():
   }
   function macTable(s) {
     const fine = (v) => v === null || v === undefined ? null : usdFine(v);
-    const cell = (v, none) => {
+    const cell = (v) => {
       const td = el("td", null, "num");
       if (v === null || v === undefined) td.appendChild(notSet()); else td.textContent = v;
       return td;
@@ -781,11 +781,11 @@ def script_js():
     const tokenSpan = el("span", fmtTokensCompact(t.tokens) + " tokens");
     tokenSpan.setAttribute("title", fmtTokensFull(t.tokens));
     metaP.appendChild(tokenSpan);
-    const wholeP = el("p", "Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day's cost.", "meta");
     const sh = $("sum-h");
     if (sh) sh.textContent = "Net after costs: " + (s.machine ? (s.machine_name || s.machine) : "all Macs");
-    $("summary").replaceChildren(sumDl, metaP, wholeP);
-    if (s.by_machine && s.by_machine.length) $("summary").appendChild(macTable(s));
+    $("summary").replaceChildren(sumDl, metaP);
+    const mt = $("mac-table");
+    if (mt) { if (s.by_machine && s.by_machine.length) mt.replaceChildren(macTable(s)); else mt.replaceChildren(); }
     const rc = s.darkbloom_reconcile;
     if (rc) {
       const c = (v) => usd(v * 10000);
