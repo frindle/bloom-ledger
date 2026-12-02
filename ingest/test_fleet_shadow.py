@@ -557,3 +557,86 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     dom = run_home(tmp_path, empty)
     assert find(dom, "shadow-note")["text"] == "Nothing to compare yet. It starts with each Mac's next status report."
     assert table_rows(dom) == [["mac1", "No status yet", "", "", "", "", ""]]
+
+
+# ---- the fleet plan in shadow, and fair pricing
+
+def crowd_net(warm):
+    n = net()
+    n["capacity"] = {m: {"warm": warm[m], "queued": 0, "active": 1} for m in warm}
+    return n
+
+
+def other(mid, sim, served=None, movable=True):
+    s = snap(serving=served or sim)
+    return dict(ADV.fleet_mac(mid, s, None, net(), movable, sim), served=list(served or sim))
+
+
+def test_shadow_step_follows_the_fleet_plan_not_the_one_mac_pick():
+    n = crowd_net({"model-a": 50, "model-b": 2, "model-c": 50})
+    crowd = [other("o1", ["model-b"]), other("o2", ["model-b"])]
+    alone = SH.step(None, snap(), n, None, NOW)[0]
+    assert alone["pending"]["models"] == ["model-b"]                      # one Mac on its own: model-b pays the most
+    st = SH.step(None, snap(), n, None, NOW, crowd, "me")[0]
+    assert st["pending"] is None and st["latest"]["pick"] == ["model-a"]  # two of ours already share model-b: stay
+    assert "Spreads the fleet: 2 of our Macs would serve Model-B" in st["latest"]["why"]
+    # with room on model-b the plan sends it there, as the per-Mac pick does
+    big = crowd_net({"model-a": 50, "model-b": 5000, "model-c": 50})
+    assert SH.step(None, snap(), big, None, NOW, crowd, "me")[0]["pending"]["models"] == ["model-b"]
+
+
+def test_both_sides_are_priced_with_the_same_fleet_adjustment_and_the_plain_figures_stay():
+    n = crowd_net({"model-a": 50, "model-b": 50, "model-c": 50})
+    others = [other("o1", ["model-b"])]
+    st = SH.step(None, snap(), n, None, NOW, others, "me")[0]
+    st = SH.step(st, snap(), n, None, NOW + 60, others, "me")[0]          # the ledger side moves to model-b
+    r = st["latest"]
+    assert r["served"] == ["model-a"] and r["ledger"] == ["model-b"]
+    assert (r["served_micro_per_day"], r["ledger_micro_per_day"]) == (RATES["model-a"], RATES["model-b"])   # unadjusted: medians
+    assert r["served_fleet_micro_per_day"] == RATES["model-a"]                                               # the baseline
+    assert r["ledger_fleet_micro_per_day"] == RATES["model-b"] * 50 / 51                                     # one more on model-b
+    # a Mac the ledger leaves alone is priced the same on both sides
+    same = SH.step(None, snap(), n, None, NOW, [], "me")[0]["latest"]
+    assert same["served_fleet_micro_per_day"] == same["ledger_fleet_micro_per_day"] == RATES["model-a"]
+    # without the other Macs there are no fleet figures at all and the credit carries none
+    st2, credit, _ = SH.step(SH.step(None, snap(), n, None, NOW)[0], snap(), n, None, NOW + 60)
+    assert st2["latest"]["ledger_fleet_micro_per_day"] is None and credit["fleet_rated_s"] == 0
+
+
+def test_summary_adds_up_the_fleet_totals_and_keeps_the_unadjusted_ones(web):  # noqa: F811
+    load_feeds(web.db)
+    web.db.execute(NOW_STORE.SCHEMA)
+    web.db.execute("INSERT INTO machine_now VALUES ('mac1', ?, ?)", (NOW + 180, json.dumps(snap())))
+    for i in range(4):
+        SH.record(web.db, "mac1", snap(), NOW + 60 * i)
+    d = SH.summary(web.db, NOW + 240)
+    w = d["total"]["all"]
+    # model-a for 60 s on both sides, then 120 s with the ledger on model-b (9 warm: one more Mac on it pays 9/10)
+    assert w["served_est_micro"] == 1_800_000 and w["ledger_est_micro"] == 3_000_000 - 400_000
+    assert w["served_fleet_est_micro"] == 1_800_000
+    assert w["ledger_fleet_est_micro"] == round(600_000 + 2 * 1_080_000 - 400_000)
+    f = d["fleet"]["all"]
+    assert f == {"served_micro": 1_800_000, "ledger_micro": 2_360_000, "ledger_unadjusted_micro": 2_600_000,
+                 "diff_micro": 560_000, "diff_pct": 31.1, "hours": round(180 / 3600, 2)}
+    assert set(d["fleet"]) == {"24h", "7d", "all"}
+    (m,) = d["machines"]
+    assert m["recent"][0]["ledger_fleet_micro_per_day"] == RATES["model-b"] * 9 / 10
+
+
+def test_a_database_from_before_the_fleet_columns_keeps_its_rows_and_reads_null(web):  # noqa: F811
+    db = web.db
+    db.execute("CREATE TABLE shadow_state (machine_id TEXT PRIMARY KEY, started_at REAL NOT NULL, state TEXT NOT NULL)")
+    db.execute("CREATE TABLE shadow_slot (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, seconds REAL NOT NULL,"
+               " agree_s REAL NOT NULL, rated_s REAL NOT NULL, served_micro REAL NOT NULL, ledger_micro REAL NOT NULL,"
+               " PRIMARY KEY (machine_id, ts))")
+    db.execute("CREATE TABLE shadow_total (machine_id TEXT PRIMARY KEY, seconds REAL NOT NULL DEFAULT 0)")
+    db.execute("INSERT INTO shadow_state VALUES ('old', ?, ?)", (NOW - 600, json.dumps({"latest": None})))
+    db.execute("INSERT INTO shadow_slot VALUES ('old', ?, 600, 600, 600, 100, 150)", (int(NOW) - 600,))
+    db.commit()
+    d = SH.summary(db, NOW)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(shadow_slot)")}
+    assert set(SH.FLEET_COLS) <= cols
+    assert db.execute("SELECT served_fleet_micro, ledger_fleet_micro, fleet_rated_s FROM shadow_slot").fetchone() == (None, None, None)
+    w = d["total"]["all"]
+    assert w["served_est_micro"] == 100 and w["served_fleet_est_micro"] is None and w["ledger_fleet_est_micro"] is None
+    assert d["fleet"]["all"]["served_micro"] is None and d["fleet"]["all"]["ledger_unadjusted_micro"] == 150
