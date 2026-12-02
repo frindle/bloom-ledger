@@ -1,4 +1,4 @@
-"""Pushover over HTTP: the Settings routes (owner login + write guard, secrets never returned), /v1/notify (machine token,
+"""Pushover over HTTP: the Settings routes (secrets never returned), /v1/notify (machine token,
 limits, 503), and the scheduler hook. A real server on a temp dir; the Pushover call is replaced (no network)."""
 import json
 
@@ -6,7 +6,6 @@ import pytest
 
 import bloom_machine_profiles as MPR
 import bloom_pushover as PO
-import bloom_auth as AU
 import server as SV
 from server_fixture import web  # noqa: F401
 
@@ -38,28 +37,7 @@ def call(web, method, path, obj=None, cookie=None, token=None, origin=True, raw=
 
 
 def login(web):
-    AU._fails.clear()
-    s, _b = call(web, "POST", "/v1/auth/setup", {"username": "me", "password": "longenough1", "timezone": "UTC", "rate": "0.15", "bloomgauge": False})
-    assert s == 200
-    return web.last_headers["set-cookie"].split(";")[0]
-
-
-def test_save_needs_the_owner_login_and_the_write_guard(web, fresh):
-    assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR})[0] == 401        # no owner yet, no cookie
-    cookie = login(web)
-    assert call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR}, cookie, origin=False)[0] == 403   # cross-origin
-    assert not (SV.ROOT / PO.FILE).exists()
-    s, body = call(web, "POST", "/v1/settings/pushover", {"token": TOK, "user": USR}, cookie)
-    assert s == 200 and json.loads(body)["source"] == "saved"
-    assert PO.resolve(SV.ROOT) == (TOK, USR)
-
-
-def test_other_pushover_writes_are_guarded_too(web, fresh):
-    for path, body in (("", {"token": TOK, "user": USR}), ("/clear", {}), ("/alerts", {"on": False}), ("/test", {})):
-        assert call(web, "POST", "/v1/settings/pushover" + path, body)[0] == 401, path
-    cookie = login(web)
-    for path, body in (("", {"token": TOK, "user": USR}), ("/clear", {}), ("/alerts", {"on": False}), ("/test", {})):
-        assert call(web, "POST", "/v1/settings/pushover" + path, body, cookie, origin=False)[0] == 403, path
+    return None   # auth is off in this file (see conftest); the real login is covered in test_auth_pushover.py
 
 
 def test_no_response_ever_holds_a_secret(web, fresh):
