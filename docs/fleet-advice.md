@@ -9,9 +9,8 @@ The ledger does not need BloomGauge. It reads Darkbloom's public network feeds i
 follows BloomGauge 1.36.63 (MIT, Copyright 2026 Andrew Serrao): earnings evidence first, network demand second, memory
 fit as a hard limit, and a minimum dwell before moving again.
 
-If BloomGauge is running on a Mac, the ledger asks it one thing, on that Mac only: whether its Manager is set to pick
-the model. While it is (or while BloomGauge does not answer), the ledger still shows its recommendation but never
-switches that Mac, so two programs never move the same Mac back and forth. Choose one of them per Mac.
+The ledger never switches a Mac that something else is choosing models for, and never one that serves more than one
+model. It still shows its recommendation for such a Mac. See "When the ledger leaves a Mac alone" below.
 
 ## How the recommendation is chosen
 
@@ -23,7 +22,7 @@ switches that Mac, so two programs never move the same Mac back and forth. Choos
 4. Models within 10% of the top count as a tie. The model the Mac already serves wins a tie; otherwise the one with
    more requests queued per warm provider.
 5. A move must gain at least 20% and at least $0.02 a day. A Mac that already serves the best model keeps every model
-   it serves.
+   it serves. A Mac that serves several models is taken to earn what its best-paid one does.
 
 No recommendation is made (`recommended` is empty, `match` is null and `why` says so) when Darkbloom's numbers have
 not loaded or are more than two hours old, or when the Mac's chip is not known. The chip comes from the Mac's status
@@ -37,10 +36,19 @@ Set `BLOOM_NETWORK_FEEDS=0` to stop the ledger fetching Darkbloom's numbers; the
 | Signal | Source | Refresh |
 | --- | --- | --- |
 | What each chip earns on each model (median $ per Mac-day; the per-chip figures cover `by_chip_window`, 24 hours) | `GET https://api.darkbloom.dev/v1/stats` → `model_earnings.models[].by_chip[]` | 15 min |
-| Demand right now (queued, no free provider, providers warm) | `GET /v1/models/capacity` | 1 min |
+| Demand right now (queued, no free provider, providers warm) | `GET /v1/models/capacity` | 2 min |
 | Model sizes and minimum memory | `GET /v1/models/catalog` → `total_size_bytes`, `min_ram_gb` | 6 h |
 | Busy share | `power_minutes` (`tokens_delta`, `sandbox_jobs`) | as shipped |
 | Chip, memory, models on disk and the memory each needs, control state | the Mac's status post (`status.host.chip`, `status.memory`, `status.local_models`, `status.control`) | 1 min |
+
+A fetch that fails does not count as a fetch. The last good copy stays in use with its own time, the error is recorded,
+and the feed is tried again after 10 minutes (sooner for a feed that refreshes more often), not a whole period later.
+
+The Mac keeps the answer of `darkbloom models list` for 6 hours, so a normal status post does not wait for that
+command. It asks again after 15 minutes when the list came back empty or lacks a model the Mac serves, and always
+right before a switch. One post carries at most 32 models, the ones the Mac serves first, with ids of at most 80
+characters (a longer id is left out, not cut). The client keeps the whole post under 12,000 bytes; the ledger refuses a
+post over 16,384 bytes with 413 and accepts the next one that fits.
 
 Not built yet: this Mac's own earnings per model (`basis` is always `network`), the `use` fields `earned_micro_per_day`,
 `tokens_per_h`, `peer`, `vs_peer` and `vs_family`, and `families[].spread` and `note`. The page leaves those out when
@@ -96,7 +104,8 @@ Each entry in `machines[]` keeps its existing fields (`machine_id`, `name`, `chi
   - `dwell`: waiting out the minimum time on the current model. `seconds` counts down.
   - `waiting`: waiting for the Mac to be idle (requests in flight, a model loading, the local queue holding the GPU).
   - `switching`: the Mac is loading the new model now. `seconds` is the expected time left.
-  - `blocked`: cannot correct automatically (not on disk, does not fit, the last switch failed). `text` says why.
+  - `blocked`: cannot correct automatically (not on disk, does not fit, the last switch failed, or one of the reasons
+    in "When the ledger leaves a Mac alone"). `text` says why.
   - `offline`: the Mac has not reported recently.
 - `use.busy_frac` is the share of the window's reported minutes in which Darkbloom produced tokens.
   `sandbox_frac` is the same for Sandbox jobs. `sandbox_jobs_now` is the Mac's own current count, from the same post
@@ -130,21 +139,27 @@ The status post reply carries the target when the ledger wants a change and the 
 {"ok": true, "target": {"id": "3f9c…", "models": ["gemma-4-26b-qat-4bit"], "why": "…", "need_gb": 20.1}}
 ```
 
-The ledger sends it only while Darkbloom's numbers are fresh, the recommended model fits, and BloomGauge's Manager is
-not choosing that Mac's model.
+The ledger sends it only while Darkbloom's numbers are fresh, the recommended model fits, and none of the reasons in
+"When the ledger leaves a Mac alone" applies.
 
 The Mac acts on it only when automatic switching was turned on at install time
-(`install.sh --auto-switch`, which writes `control.json` next to the client). Before switching it checks, from
-Darkbloom's own state file:
+(`install.sh --auto-switch`, which writes `control.json` next to the client). Before switching it checks:
 
-- no request running or waiting, no model loading
-- BloomGauge, if it is running, says its Manager is not choosing the model
+- no request running or waiting, no model loading (from Darkbloom's own state file)
+- the Mac serves at most one model
+- Darkbloom's own autopilot is off or paused
+- BloomGauge's Manager is known to be off
 - the target model is on disk (from `darkbloom models list`) and fits in memory
 - at least 30 minutes since the last switch (there is no daily cap)
 - after a failed switch, a one-hour back-off
 
+Building the status snapshot takes a while. So when every check passes, the Mac reads Darkbloom's state file,
+BloomGauge's answer and `darkbloom models list` again and runs every check a second time, immediately before the
+command. If it cannot look again, it does not switch.
+
 It switches with `darkbloom switch --model …`, which applies the selection without a restart. It never runs
-`darkbloom start`, never passes `--force`, and never edits `provider.toml`. Each post reports `status.control`:
+`darkbloom start`, never passes `--force`, and never edits `provider.toml`. `bloom-now.py --print` shows what would
+happen and runs nothing. Each post reports `status.control`:
 
 ```json
 "control": {"enabled": true, "state": "waiting", "waiting_for": "requests in flight",
@@ -152,6 +167,27 @@ It switches with `darkbloom switch --model …`, which applies the selection wit
             "models": ["qwen3.5-35b-a3b"], "seconds": 212}, "on_disk": ["gemma-4-26b-qat-4bit", "qwen3.5-35b-a3b"],
             "slots": 2}
 ```
+
+## When the ledger leaves a Mac alone
+
+The ledger sends no target, and the Mac refuses one, in three cases. The recommendation is still shown, and
+`advice.eta.text` says which case applies.
+
+- **The Mac serves more than one model.** `darkbloom switch` replaces every model a Mac serves, and the target is a
+  single model, so a Mac serving two would be cut down to one. `waiting_for`: "serving more than one model".
+- **Darkbloom's own autopilot is on.** It is on when it is enabled and not paused, by `provider.toml`
+  (`backend.model_autopilot.enabled`, `backend.model_autopilot.paused`) or by the daemon's state file
+  (`autopilot_state`); either one saying so is enough. Pause it on that Mac (`darkbloom autopilot pause`) or turn it
+  off to let the ledger switch. `waiting_for`: "Darkbloom autopilot on".
+- **BloomGauge's Manager is not known to be off.** The Mac always asks BloomGauge, over loopback on that Mac only,
+  whether its Manager is set to pick the model. Only two answers count as off: BloomGauge says its automatic mode is
+  `off`, or nothing is listening on BloomGauge's port. An answer of "on" stops the switch
+  (`waiting_for`: "BloomGauge is choosing this Mac's model"), and so does anything else: an error page, no answer in
+  time, a reply that cannot be read, a value the client does not know, or a client too old to ask
+  ("BloomGauge did not say whether it is choosing").
+
+Two programs never move the same Mac back and forth: choose one of them per Mac. A Mac whose client predates this
+check gets no target until its client is updated (the hourly self-update does that).
 
 ## Shadow mode: what automatic switching would have done
 
@@ -174,6 +210,11 @@ Mac's next post, an idle Mac, a model that is on disk and fits, and 30 minutes s
 assumes what it cannot know: that you opted the Mac in and set it to `auto`, that BloomGauge's Manager is off, that a
 switch never fails, and that the Mac is as busy as it really was.
 
+The dry run also leaves a Mac alone where real switching would: while the Mac serves more than one model, or has
+Darkbloom's own autopilot on. For that time the dry run's side is the model the Mac served, so the two sides agree, and
+the record says why (`latest.blocked`: "serving more than one model" or "Darkbloom autopilot on"). When the reason
+ends, the dry run chooses again from the model the Mac is on.
+
 ### The comparison
 
 `GET /v1/fleet/shadow` returns, per Mac and in total, for the last 24 hours, the last 7 days and since shadow started
@@ -195,11 +236,12 @@ Each Mac also has `latest` (the newest record) and `recent` (the last few record
 same). The home page shows the same numbers under "Shadow vs BloomGauge".
 
 Both estimates use Darkbloom's public medians, the same numbers the recommendation uses, so they compare the choice of
-model and not what your Macs really earn. A Mac serving several models is priced at the sum of their medians. Read
-`diff_pct` as the size of the difference; `actual_micro` is the only figure that is real money.
+model and not what your Macs really earn. A Mac serving several models is priced as its best-paid one, the figure the
+real decision weighs a move against. Read `diff_pct` as the size of the difference; `actual_micro` is the only figure
+that is real money.
 
-Switch downtime: a switch on either side is charged the time each newly loaded model takes to load, at that model's
-rate. The time is the one Darkbloom measured on that Mac (the client reads `autopilot_state.load_history` from
+Switch downtime: a switch on either side is charged the time each newly loaded model takes to load, at the rate of the
+set of models switched to. The time is the one Darkbloom measured on that Mac (the client reads `autopilot_state.load_history` from
 `~/.darkbloom/daemon-state.json`, read only, and sends it as `load_s` with `status.local_models`). Where there is no
 measurement the charge is an assumed 60 seconds. The ledger has no switch history of its own to measure from, and the
 time Darkbloom's router takes to send requests to a newly loaded model is not counted.
@@ -208,10 +250,19 @@ Time when a Mac was not reporting, Darkbloom was not running or no model was ser
 Darkbloom's numbers are more than two hours old the dry run makes no switch, as real switching would not, and the
 estimates use the last numbers that loaded.
 
+The detail (records, 15-minute totals and switches) is kept for 8 days. Once an hour, on a Mac's status post, that
+Mac's older rows are added to a running total per Mac (`shadow_total`) and then removed, so the tables stay small and
+the figures since shadow started do not change. `keep_s` in the reply is that period in seconds.
+
 ## Turning it on
 
 1. Update the ledger. Recommendations appear on the home page within a minute; nothing switches yet. Shadow mode
    starts on its own, so you can compare first and switch later.
 2. On each Mac that should switch on its own, run the installer again with `--upgrade --auto-switch`.
-3. If BloomGauge runs on that Mac, turn its Manager's automatic mode off there.
+3. If BloomGauge runs on that Mac, turn its Manager's automatic mode off there. If Darkbloom's own autopilot is on,
+   pause it or turn it off (`darkbloom autopilot pause`).
 4. On the home page, turn on "Automatic switching" for that Mac.
+
+Before deploying an update: a Mac already set to "Automatic switching" (a `fleet_control` row with `mode = 'auto'`)
+starts switching as soon as the ledger runs the new version. Check that list first and turn off any Mac that should
+not switch yet.

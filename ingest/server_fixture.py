@@ -44,6 +44,7 @@ def web(tmp_path, monkeypatch):
         return out
 
     call.db = srv.db
+    call.port = srv.server_address[1]
     call.last_headers = {}
     call.admin_file = tmp_path / "bloom_admin"
     call.lines = lines

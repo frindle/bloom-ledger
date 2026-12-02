@@ -3,6 +3,10 @@
 Three read-only feeds, no key, no account: what each chip earns on each model this week (/v1/stats), demand right now
 (/v1/models/capacity) and model sizes (/v1/models/catalog). Only the small parts the advice needs are kept. The HTTP calls
 run outside the database lock. Turn the fetches off with BLOOM_NETWORK_FEEDS=0; the advice then says it has no network data.
+
+A feed is fetched again once its last good copy is older than its refresh period. A failed fetch does not count as a
+fetch: the last good copy and its time stay as they were, the error is recorded, and the feed is tried again after
+RETRY_S (or its own period, when that is shorter), not a whole period later.
 """
 import json
 import os
@@ -12,9 +16,11 @@ import urllib.request
 BASE = os.environ.get("BLOOM_NETWORK_BASE", "https://api.darkbloom.dev").rstrip("/")
 UA = "bloom-ledger"
 MAX_BYTES = 32 * 1024 * 1024
+# fetched_at: the last fetch that worked (0 = none yet); failed_at: the last one that did not, cleared by a good fetch
 SCHEMA = ("CREATE TABLE IF NOT EXISTS net_feed (name TEXT PRIMARY KEY, fetched_at REAL NOT NULL, ok_at REAL, body TEXT,"
-          " error TEXT)")
+          " error TEXT, failed_at REAL)")
 STALE_AFTER_S = 2 * 3600   # earnings older than this are not used to switch a Mac
+RETRY_S = 600              # a failed fetch is tried again after this (or the feed's own period, when that is shorter)
 
 
 def enabled():
@@ -94,11 +100,23 @@ def fetch_json(url, timeout=30):
     return json.loads(raw)
 
 
-def due(db, now):
-    """Feed names whose cached copy is older than their refresh period (or that failed last time)."""
+def _ready(db):
     db.execute(SCHEMA)
-    got = {n: at for n, at in db.execute("SELECT name, fetched_at FROM net_feed")}
-    return [n for n, (_, every, _) in FEEDS.items() if now - got.get(n, 0) >= every]
+    if "failed_at" not in {r[1] for r in db.execute("PRAGMA table_info(net_feed)")}:   # a table from before the column
+        db.execute("ALTER TABLE net_feed ADD COLUMN failed_at REAL")
+
+
+def due(db, now):
+    """Feed names to fetch now: the last good copy is older than the feed's refresh period (or there is none), and the
+    last failed try, if any, is at least min(period, RETRY_S) old."""
+    _ready(db)
+    got = {n: (at, failed) for n, at, failed in db.execute("SELECT name, fetched_at, failed_at FROM net_feed")}
+    out = []
+    for n, (_, every, _) in FEEDS.items():
+        at, failed = got.get(n, (0, None))
+        if now - (at or 0) >= every and (failed is None or now - failed >= min(every, RETRY_S)):
+            out.append(n)
+    return out
 
 
 def refresh(db, lock, now=None, fetch=fetch_json, names=None):
@@ -113,17 +131,17 @@ def refresh(db, lock, now=None, fetch=fetch_json, names=None):
         path, _, pick = FEEDS[name]
         try:
             body, err = json.dumps(pick(fetch(BASE + path)), sort_keys=True), None
-        except Exception as e:  # noqa: BLE001 - any failure is recorded and retried on the next period
+        except Exception as e:  # noqa: BLE001 - any failure is recorded and tried again after RETRY_S
             body, err = None, (type(e).__name__ + ": " + str(e))[:200]
         with lock:
-            db.execute(SCHEMA)
-            if body is None:
-                db.execute("INSERT INTO net_feed (name, fetched_at, error) VALUES (?, ?, ?) ON CONFLICT(name) DO UPDATE"
-                           " SET fetched_at = excluded.fetched_at, error = excluded.error", (name, now, err))
+            _ready(db)
+            if body is None:   # not a fetch: fetched_at stays where the last good one left it
+                db.execute("INSERT INTO net_feed (name, fetched_at, error, failed_at) VALUES (?, 0, ?, ?) ON CONFLICT(name)"
+                           " DO UPDATE SET error = excluded.error, failed_at = excluded.failed_at", (name, err, now))
             else:
-                db.execute("INSERT INTO net_feed (name, fetched_at, ok_at, body, error) VALUES (?, ?, ?, ?, NULL)"
+                db.execute("INSERT INTO net_feed (name, fetched_at, ok_at, body, error, failed_at) VALUES (?, ?, ?, ?, NULL, NULL)"
                            " ON CONFLICT(name) DO UPDATE SET fetched_at = excluded.fetched_at, ok_at = excluded.ok_at,"
-                           " body = excluded.body, error = NULL", (name, now, now, body))
+                           " body = excluded.body, error = NULL, failed_at = NULL", (name, now, now, body))
             db.commit()
         res[name] = "ok" if err is None else err
     return res
@@ -133,7 +151,7 @@ def snapshot(db, now=None):
     """What the advice reads: {ok, as_of, error, earnings, capacity, catalog}. `ok` means earnings are fresh enough to
     switch a Mac on; the last good copy of each feed is returned even when a later fetch failed."""
     now = time.time() if now is None else now
-    db.execute(SCHEMA)
+    _ready(db)
     out = {"ok": False, "as_of": None, "error": None, "earnings": None, "capacity": None, "catalog": None}
     errors = []
     for name, ok_at, body, err in db.execute("SELECT name, ok_at, body, error FROM net_feed"):

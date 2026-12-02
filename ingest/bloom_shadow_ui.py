@@ -89,6 +89,7 @@ def script_js():
       bits.push(r.on_disk === true ? "on this Mac's disk" : r.on_disk === false ? "not on this Mac's disk" : "disk contents not known");
       t += " The ledger's pick: " + models(m, r.pick) + " (" + bits.join(", ") + ").";
     } else if (r.why) t += " " + r.why;
+    if (r.blocked) t += " The ledger would leave this Mac's model alone: " + r.blocked + ".";
     if (r.waiting_for) t += " It has not moved there yet: " + r.waiting_for + ".";
     li.textContent = t;
     return li;
@@ -113,13 +114,17 @@ def script_js():
     else if (!d.network.ok && d.network.error) note = d.network.error;
     $("shadow-note").textContent = note;
     $("shadow-basis").textContent = "Figures marked est. are estimates. They price each model at Darkbloom's public median earnings "
-      + "a day for that Mac's chip, so they compare the choice of model, not what your Macs really earn. Each switch, on either "
+      + "a day for that Mac's chip, so they compare the choice of model, not what your Macs really earn. A Mac serving several "
+      + "models counts as its best-paid one. Each switch, on either "
       + "side, is charged the time the model takes to load: the time Darkbloom measured on that Mac, or " + d.assumed_load_s
       + " seconds where it has no measurement. The ledger's side follows the rules real automatic switching uses: it moves only "
       + "for a clearly better-paid model, only while the Mac is idle, and at most once every " + Math.round(d.min_gap_s / 60)
-      + " minutes. Time when a Mac was not reporting or not serving a model is left out, and the estimates also leave out time "
+      + " minutes. It never moves a Mac that serves more than one model or has Darkbloom's own autopilot on: for that time its "
+      + "side is the model the Mac served. Time when a Mac was not reporting or not serving a model is left out, and the "
+      + "estimates also leave out time "
       + "when Darkbloom publishes no median for a model on that chip. Inference earned is what the ledger "
-      + "recorded for paid jobs; ~ marks an amount matched to a Mac rather than reported for it.";
+      + "recorded for paid jobs; ~ marks an amount matched to a Mac rather than reported for it."
+      + (d.keep_s ? " Detail older than " + Math.round(d.keep_s / 86400) + " days is kept as totals only." : "");
   }
   async function load() {
     try {

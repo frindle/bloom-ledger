@@ -47,7 +47,8 @@ def net(**over):
 
 def status(serving=("small-payer",), chip=ULTRA, total=96, local=None, **host):
     s = {"darkbloom": {"state": "idle", "serving": list(serving)}, "memory": {"total_gb": total},
-         "host": dict({"chip": chip}, **host), "control": {"enabled": True, "state": "idle"}}
+         "host": dict({"chip": chip, "bloomgauge_auto": False}, **host),     # BloomGauge said its Manager is off
+         "control": {"enabled": True, "state": "idle"}}
     if local is not None:
         s["local_models"] = [{"model": m, "need_gb": g} for m, g in local]
     return s
@@ -130,11 +131,76 @@ def test_target_only_in_auto_and_never_while_bloomgauge_is_choosing():
         assert ADV.advise(status(), None, net(), mode)[1] is None
     assert ADV.advise(status(), None, net(), "auto", stale=True)[1] is None
     a, target = ADV.advise(status(bloomgauge=True, bloomgauge_auto=True), None, net(), "auto")
-    assert target is None and a["eta"]["state"] == "blocked" and "BloomGauge" in a["eta"]["text"] and a["recommended"] == ["big-payer"]
-    a, target = ADV.advise(status(bloomgauge=True), None, net(), "auto")            # running, and it did not say
-    assert target is None and a["eta"]["state"] == "blocked"
-    assert ADV.advise(status(bloomgauge=True, bloomgauge_auto=False), None, net(), "auto")[1] is not None
+    assert target is None and a["eta"] == {"state": "blocked", "text": ADV.BG_ON, "seconds": None} and a["recommended"] == ["big-payer"]
+    # no clear answer is not "off": BloomGauge seen running and silent, not seen running and silent, a client too old to ask
+    for host in ({"bloomgauge": True, "bloomgauge_auto": None}, {"bloomgauge": False, "bloomgauge_auto": None}, {"bloomgauge": True}, {}):
+        s = status()
+        s["host"] = dict({"chip": ULTRA}, **host)
+        a, target = ADV.advise(s, None, net(), "auto")
+        assert target is None and a["eta"] == {"state": "blocked", "text": ADV.BG_UNKNOWN, "seconds": None}, host
+        assert a["recommended"] == ["big-payer"] and ADV.switch_block(s)[0] == ADV.MANAGER_UNKNOWN
+        assert ADV.advise(s, None, net(), "off")[0]["eta"]["state"] == "off"         # only a Mac set to auto is told so
+    for seen in (True, False):                                                      # "off" is the one answer that lets a switch through
+        assert ADV.advise(status(bloomgauge=seen, bloomgauge_auto=False), None, net(), "auto")[1] is not None
     assert ADV.advise(status(total=None), None, net(), "auto")[1] is None           # memory not known: nothing fits
+    assert (ADV.OTHER_MANAGER, ADV.MANAGER_UNKNOWN, ADV.SEVERAL, ADV.AUTOPILOT) == (C.OTHER_MANAGER, C.MANAGER_UNKNOWN, C.SEVERAL, C.AUTOPILOT)
+
+
+def test_a_mac_serving_several_models_gets_advice_but_never_a_target():
+    """`darkbloom switch` replaces everything a Mac serves and the target is one model: recommend, never switch."""
+    s = status(serving=("small-payer", "unlisted"))
+    a, target = ADV.advise(s, None, net(), "auto")
+    assert a["recommended"] == ["big-payer"] and a["match"] is False and a["gain_micro_per_day"] == 3_850_000
+    assert target is None and a["eta"] == {"state": "blocked", "text": ADV.SEVERAL_TEXT, "seconds": None}
+    assert ADV.switch_block(s) == (ADV.SEVERAL, ADV.SEVERAL_TEXT) and ADV.switch_block(s, bloomgauge=False)[0] == "serving more than one model"
+    assert ADV.advise(s, None, net(), "off")[0]["eta"]["state"] == "off"
+    assert ADV.advise(status(serving=("small-payer", "small-payer")), None, net(), "auto")[1] is not None   # one model named twice
+    adv = status(serving=())
+    adv["darkbloom"]["advertised"] = ["small-payer", "unlisted"]                  # no serving selection: what it advertises
+    assert ADV.advise(adv, None, net(), "auto")[1] is None and ADV.serving(adv) == C.serving(adv) == ["small-payer", "unlisted"]
+    # it is priced at its best-paid model, and a move is weighed against that one
+    assert ADV.serving_rate(net(), ULTRA, ["small-payer", "mid-payer"]) == 3_400_000
+    assert ADV.serving_rate(net(), ULTRA, []) == 0 and ADV.serving_rate(net(), ULTRA, ["unlisted"]) is None
+    assert ADV.serving_rate(net(), None, ["small-payer"]) is None and ADV.serving_rate({"earnings": None}, ULTRA, ["small-payer"]) is None
+    a, target = ADV.advise(status(serving=("small-payer", "mid-payer")), None, net(), "auto")
+    assert a["match"] is True and target is None and "too little more" in a["why"]  # 18% over mid-payer, its best-paid: no move
+
+
+def test_darkblooms_own_autopilot_is_never_overridden(tmp_path):
+    """Autopilot enabled and not paused, by provider.toml or by the daemon's state: recommend, never send a target."""
+    def by_settings(enabled, paused):
+        return dict(status(), settings={"provider": {"backend.model_autopilot.enabled": enabled, "backend.model_autopilot.paused": paused},
+                                        "sandbox": {}})
+
+    def by_state(enabled, paused):
+        s = status()
+        s["darkbloom"]["autopilot"] = {"enabled": enabled, "paused": paused}
+        return s
+    go = {"state": "waiting", "text": "Switches at this Mac's next check, once it is idle.", "seconds": None}
+    for make in (by_settings, by_state):
+        for enabled, paused, on in ((True, False, True), (True, None, True), (True, True, False), (False, False, False), (None, None, False)):
+            s = NOW_STORE.sanitize(make(enabled, paused))                         # as the ledger stores it
+            assert ADV.autopilot_on(s) is on and C.autopilot_on(s) is on, (make.__name__, enabled, paused)
+            a, target = ADV.advise(s, None, net(), "auto")
+            assert a["recommended"] == ["big-payer"] and (target is None) is on
+            assert a["eta"] == ({"state": "blocked", "text": ADV.AUTOPILOT_TEXT, "seconds": None} if on else go)
+    assert ADV.switch_block(by_state(True, False), bloomgauge=False) == (ADV.AUTOPILOT, ADV.AUTOPILOT_TEXT)
+    assert "autopilot on" in ADV.AUTOPILOT and "darkbloom autopilot pause" in ADV.AUTOPILOT_TEXT
+    both = by_settings(False, False)                                              # either one saying "on" is enough
+    both["darkbloom"]["autopilot"] = {"enabled": True, "paused": False}
+    assert ADV.autopilot_on(both) and C.autopilot_on(both) and ADV.advise(both, None, net(), "auto")[1] is None
+    old = NOW_STORE.sanitize(status())                                            # a client that sends neither: not "on"
+    assert old["darkbloom"]["autopilot"] is None and old["settings"] is None and ADV.autopilot_on(old) is False
+    two = by_state(True, False)                                                   # several models is the reason given first
+    two["darkbloom"]["serving"] = ["small-payer", "mid-payer"]
+    assert ADV.switch_block(two)[0] == ADV.SEVERAL
+    # the Mac reads the live state from Darkbloom's own state file (bools only)
+    (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW, "autopilot_state": {"enabled": True, "paused": False, "active": True}}))
+    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": True, "paused": False}
+    (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW, "autopilot_state": {"enabled": "yes"}}))
+    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": None, "paused": None}
+    (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW}))
+    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": None, "paused": None}
 
 
 def test_eta_follows_what_the_mac_reports():
@@ -194,6 +260,44 @@ def test_feeds_are_cached_and_refreshed_when_due(web):  # noqa: F811
     assert old["ok"] is False and "two hours old" in old["error"]
 
 
+def test_a_failed_fetch_is_not_recorded_as_a_fetch_and_is_retried_soon(web):  # noqa: F811
+    import sqlite3
+
+    def down(url):
+        raise OSError("no route")
+
+    def row(name):
+        return web.db.execute("SELECT fetched_at, ok_at, failed_at, error FROM net_feed WHERE name = ?", (name,)).fetchone()
+    # nothing fetched yet and every fetch fails: none is marked fetched, each is tried again after the retry time
+    assert set(NET.refresh(web.db, SV.DB_LOCK, now=NOW, fetch=down)) == {"earnings", "capacity", "catalog"}
+    assert row("catalog")[:3] == (0, None, NOW) and row("catalog")[3].startswith("OSError")
+    assert NET.due(web.db, NOW + 60) == []
+    assert NET.due(web.db, NOW + 120) == ["capacity"]                           # its own 2 minutes is shorter than the retry time
+    assert NET.due(web.db, NOW + NET.RETRY_S - 1) == ["capacity"] and NET.RETRY_S == 600
+    assert NET.due(web.db, NOW + NET.RETRY_S) == ["earnings", "capacity", "catalog"]
+    assert NET.snapshot(web.db, NOW + NET.RETRY_S)["ok"] is False
+    t1 = NOW + NET.RETRY_S
+    assert load_feeds(web.db, t1) == {"earnings": "ok", "capacity": "ok", "catalog": "ok"}
+    assert row("catalog") == (t1, t1, None, None)
+    # a good copy exists and the next fetch of the 6-hour catalog fails: its time stays, and it is asked again 10 minutes
+    # later, not 6 hours later
+    t2 = t1 + 6 * 3600
+    assert NET.refresh(web.db, SV.DB_LOCK, now=t2, fetch=down, names=["catalog"])["catalog"].startswith("OSError")
+    assert row("catalog")[:3] == (t1, t1, t2) and row("catalog")[3].startswith("OSError")
+    assert "catalog" not in NET.due(web.db, t2 + NET.RETRY_S - 1) and "catalog" in NET.due(web.db, t2 + NET.RETRY_S)
+    assert NET.snapshot(web.db, t2)["catalog"]["big-payer"]["name"] == "Big Payer"           # the last good copy still serves
+    t3 = t2 + NET.RETRY_S
+    assert load_feeds(web.db, t3)["catalog"] == "ok" and row("catalog") == (t3, t3, None, None)
+    assert "catalog" not in NET.due(web.db, t3 + 6 * 3600 - 1) and "catalog" in NET.due(web.db, t3 + 6 * 3600)
+    # a table from before the failed_at column gains it
+    old = sqlite3.connect(":memory:")
+    old.execute("CREATE TABLE net_feed (name TEXT PRIMARY KEY, fetched_at REAL NOT NULL, ok_at REAL, body TEXT, error TEXT)")
+    old.execute("INSERT INTO net_feed VALUES ('catalog', ?, ?, '{}', NULL)", (NOW, NOW))
+    assert NET.due(old, NOW + 60) == ["earnings", "capacity"]
+    assert set(NET.refresh(old, SV.DB_LOCK, now=NOW + 60, fetch=down)) == {"earnings", "capacity"}
+    assert NET.due(old, NOW + 61) == [] and NET.snapshot(old, NOW + 61)["catalog"] == {}
+
+
 def test_status_now_carries_advice_and_fleet(web):  # noqa: F811
     post_status(web)
     d = now_view(web)                                                          # before any network numbers arrived
@@ -221,6 +325,16 @@ def test_status_reply_carries_the_target_only_when_auto(web):  # noqa: F811
     assert "target" not in post_status(web, control={"enabled": False, "state": "off"})                  # opt-in removed on the Mac
     busy = status(local=[("small-payer", 13.5), ("big-payer", 20.1)], bloomgauge=True, bloomgauge_auto=True)
     assert "target" not in post_status(web, host=busy["host"])
+    assert "target" not in post_status(web, host={"chip": ULTRA, "bloomgauge": False})               # BloomGauge was never asked, or did not say
+    eta = now_view(web)["machines"][0]["advice"]["eta"]
+    assert eta == {"state": "blocked", "text": ADV.BG_UNKNOWN, "seconds": None}
+    assert "target" not in post_status(web, settings={"provider": {"backend.model_autopilot.enabled": True}, "sandbox": {}})
+    assert now_view(web)["machines"][0]["advice"]["eta"]["text"] == ADV.AUTOPILOT_TEXT
+    assert "target" not in post_status(web, darkbloom={"state": "idle", "serving": ["small-payer"], "autopilot": {"enabled": True, "paused": False}})
+    assert "target" not in post_status(web, darkbloom={"state": "idle", "serving": ["small-payer", "unlisted"]})   # serving two models
+    a = now_view(web)["machines"][0]["advice"]
+    assert a["recommended"] == ["big-payer"] and a["eta"]["text"] == ADV.SEVERAL_TEXT
+    assert post_status(web)["target"]["id"] == t["id"]                         # none of those turned auto off: it resumes
 
 
 def test_store_keeps_the_new_fields_and_bounds_them():
@@ -257,21 +371,28 @@ def run_step(home, client, s):
 
 def test_mac_finds_models_from_darkbloom_list_not_a_models_folder(tmp_path):
     home, client = client_dirs(tmp_path)                                       # no <home>/models folder at all
-    out, cmds = run_step(home, client, client_snap())
+    out, cmds = run_step(home, client, client_snap(bloomgauge_auto=False))
     assert cmds == [["/x/darkbloom", "switch", "--model", "org/new-model"]] and out["on_disk"] == ["org/new-model"]
     assert C.models_on_disk(home, {"local_models": []}) == []
     (home / "models" / "folder-model").mkdir(parents=True)
     assert C.models_on_disk(home, {}) == ["folder-model"]                      # older Darkbloom: the folder still counts
 
 
-def test_mac_never_switches_while_bloomgauge_is_choosing(tmp_path):
-    for i, host in enumerate(({"bloomgauge": True, "bloomgauge_auto": True}, {"bloomgauge": True, "bloomgauge_auto": None}, {"bloomgauge": True})):
+def test_mac_never_switches_unless_bloomgauge_said_its_manager_is_off(tmp_path):
+    """Only "off" (or nothing listening, which bloom_now reports as False) lets a switch through. Whether a BloomGauge
+    process was seen does not matter: the process list can miss a build."""
+    cases = (({"bloomgauge": True, "bloomgauge_auto": True}, C.OTHER_MANAGER), ({"bloomgauge": False, "bloomgauge_auto": True}, C.OTHER_MANAGER),
+             ({"bloomgauge": True, "bloomgauge_auto": None}, C.MANAGER_UNKNOWN), ({"bloomgauge": False, "bloomgauge_auto": None}, C.MANAGER_UNKNOWN),
+             ({"bloomgauge": True}, C.MANAGER_UNKNOWN), ({}, C.MANAGER_UNKNOWN), ({"bloomgauge_auto": "off"}, C.MANAGER_UNKNOWN))
+    for i, (host, why) in enumerate(cases):
         home, client = client_dirs(tmp_path / str(i))
         out, cmds = run_step(home, client, client_snap(**host))
-        assert cmds == [] and out["state"] == "blocked" and out["waiting_for"] == C.OTHER_MANAGER, host
-    for i, host in enumerate(({"bloomgauge": True, "bloomgauge_auto": False}, {"bloomgauge": False, "bloomgauge_auto": None}, {})):
+        assert cmds == [] and out["state"] == "blocked" and out["waiting_for"] == why, host
+        assert ADV.switch_block(client_snap(**host))[0] == why                 # the ledger reads the same answer the same way
+    for i, host in enumerate(({"bloomgauge": True, "bloomgauge_auto": False}, {"bloomgauge": False, "bloomgauge_auto": False})):
         home, client = client_dirs(tmp_path / ("ok%d" % i))
         assert len(run_step(home, client, client_snap(**host))[1]) == 1, host
+        assert ADV.switch_block(client_snap(**host)) is None
 
 
 def test_host_part_reports_chip_and_any_bloomgauge_build():
@@ -290,23 +411,32 @@ def test_host_part_reports_chip_and_any_bloomgauge_build():
     assert re.search(pg[-1], "/Applications/BloomGauge Beta.app/Contents/MacOS/BloomDashboardBeta")
     assert re.search(pg[-1], "/Applications/BloomGauge.app/Contents/MacOS/BloomGauge")
     assert not re.search(pg[-1], "/Applications/Other.app/Contents/MacOS/Other")
-    quiet = CL.host_part(NOW, lambda cmd: (1, ""), gauge=lambda: True)
-    assert quiet["bloomgauge"] is False and quiet["bloomgauge_auto"] is None and quiet["chip"] is None   # not running: never asked
+    for answer in (True, False, None):                                         # no process found: BloomGauge is asked all the same
+        quiet = CL.host_part(NOW, lambda cmd: (1, ""), gauge=lambda: answer)
+        assert quiet["bloomgauge"] is False and quiet["bloomgauge_auto"] is answer and quiet["chip"] is None
     assert CL.host_part(NOW, run)["bloomgauge_auto"] is None                   # a stand-in run never opens a socket
 
 
 def test_gauge_answer_is_read_from_its_own_page_only():
+    """True: it is choosing. False: it said "off", or nothing is listening. None, which never lets a switch through:
+    anything else."""
+    import socket
     import threading
+    import time
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    pages = {}
+    off = b'{"automatic": {"mode": "off"}, "manager": {"active": false}}'
+    pages = {"code": 200, "wait": 0, "body": off}
 
     class H(BaseHTTPRequestHandler):
         def do_GET(self):
-            body = pages["body"]
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            time.sleep(pages["wait"])
+            try:
+                self.send_response(pages["code"])
+                self.send_header("Content-Length", str(len(pages["body"])))
+                self.end_headers()
+                self.wfile.write(pages["body"])
+            except OSError:   # the asker gave up waiting
+                pass
 
         def log_message(self, *a):
             pass
@@ -316,14 +446,40 @@ def test_gauge_answer_is_read_from_its_own_page_only():
     url = "http://127.0.0.1:%d/api/optimizer/control" % srv.server_address[1]
     try:
         for body, want in ((b'{"automatic": {"mode": "on"}, "manager": {"active": true}}', True),
-                           (b'{"automatic": {"mode": "off"}, "manager": {"active": false}}', False),
-                           (b'{"manager": {"active": true}}', True), (b'{"something": "else"}', None), (b'not json', None)):
+                           (off, False), (b'{"automatic": {"mode": "off"}}', False),
+                           (b'{"manager": {"active": true}}', True),
+                           (b'{"automatic": {"mode": "off"}, "manager": {"active": true}}', True),      # it is acting: believe that
+                           (b'{"automatic": {"mode": "paused"}}', None), (b'{"automatic": {"mode": "OFF"}}', None),
+                           (b'{"automatic": "off"}', None), (b'{"manager": {"active": false}}', None),
+                           (b'{"something": "else"}', None), (b'[]', None), (b'"off"', None), (b'not json', None), (b'', None)):
             pages["body"] = body
             assert CL.gauge_auto(url) is want, body
+        pages["body"] = off
+        for code in (500, 404, 401):                                           # an error page, whatever it says
+            pages["code"] = code
+            assert CL.gauge_auto(url) is None, code
+        pages.update(code=200, wait=0.8)                                       # no answer in time
+        assert CL.gauge_auto(url, timeout=0.2) is None
+        pages["wait"] = 0
+        assert CL.gauge_auto(url) is False
     finally:
         srv.shutdown()
         srv.server_close()
-    assert CL.gauge_auto(url, timeout=1) is None                               # nothing listening
+    assert CL.gauge_auto(url, timeout=1) is False                              # nothing listening: no BloomGauge, so no Manager
+    odd = socket.socket()                                                      # something else on the port, not speaking HTTP
+    odd.bind(("127.0.0.1", 0))
+    odd.listen(1)
+
+    def garbage():
+        conn = odd.accept()[0]
+        conn.recv(4096)
+        conn.sendall(b"hello, not http\r\n\r\n")
+        conn.close()
+    threading.Thread(target=garbage, daemon=True).start()
+    try:
+        assert CL.gauge_auto("http://127.0.0.1:%d/api/optimizer/control" % odd.getsockname()[1], timeout=2) is None
+    finally:
+        odd.close()
     assert CL.GAUGE_URL.startswith("http://127.0.0.1:")
 
 
@@ -342,5 +498,17 @@ def test_local_models_come_from_the_cli_and_are_kept(tmp_path):
     assert CL.local_models_part(tmp_path, NOW, run) == want
     assert calls == [[str(exe), "models", "list", "--json", "--all"]]
     assert CL.local_models_part(tmp_path, NOW + 60, run) == want and len(calls) == 1          # kept, not asked again
-    assert CL.local_models_part(tmp_path, NOW + CL.MODELS_KEEP_S + 1, lambda cmd: (1, "")) == []   # a failed list is empty, not an error
-    assert CL.build(tmp_path, NOW + 2 * CL.MODELS_KEEP_S + 2, lambda cmd: (0, "{}"))["local_models"] == []
+    # a Mac serving a model the kept list lacks asks again, but not every minute
+    assert CL.local_models_part(tmp_path, NOW + 120, run, serving=["just-loaded"]) == want and len(calls) == 1
+    t = NOW + CL.MODELS_RETRY_S
+    assert CL.local_models_part(tmp_path, t, run, serving=["just-loaded"]) == want and len(calls) == 2
+    assert CL.local_models_part(tmp_path, t + 60, run, fresh=True) == want and len(calls) == 3   # right before a switch: asked now
+    # kept for hours, so a normal post does not wait for the CLI
+    t += 60
+    assert CL.MODELS_KEEP_S >= 6 * 3600 and CL.MODELS_RETRY_S <= 900 and CL.MODELS_TIMEOUT_S <= 15
+    assert CL.local_models_part(tmp_path, t + CL.MODELS_KEEP_S - 1, run, serving=["plain"]) == want and len(calls) == 3
+    t += CL.MODELS_KEEP_S
+    assert CL.local_models_part(tmp_path, t, lambda cmd: (1, "")) == []        # a failed list is empty, not an error
+    assert CL.local_models_part(tmp_path, t + CL.MODELS_RETRY_S - 1, run) == [] and len(calls) == 3   # ... and is not asked again at once
+    assert CL.local_models_part(tmp_path, t + CL.MODELS_RETRY_S, run) == want and len(calls) == 4
+    assert CL.build(tmp_path, t + 2 * CL.MODELS_KEEP_S, lambda cmd: (0, "{}"))["local_models"] == []

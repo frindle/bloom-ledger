@@ -32,6 +32,7 @@ SPEC = {
         "coordinator": {"connected": BOOL, "since": STR, "last_request_at": STR},
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
+        "autopilot": {"enabled": BOOL, "paused": BOOL},   # Darkbloom's own autopilot, from its state file (bloom_advice)
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
     "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},

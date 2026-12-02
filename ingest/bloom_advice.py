@@ -10,6 +10,11 @@ The rule, in order:
   3. the model with the highest median earnings for this chip wins, if at least MIN_PEERS Macs reported it
   4. models within TIE_FRAC of the top are a tie: the current model wins it, then the one with more requests queued
   5. a move must gain at least MIN_GAIN_FRAC and MIN_GAIN_MICRO a day, so near-equal models do not flip back and forth
+
+A Mac that serves more than one model is priced at its best-paid model (serving_rate). The ledger recommends for it but
+never switches it: `darkbloom switch` replaces everything the Mac serves, and the target is always one model. The same
+goes for a Mac whose Darkbloom autopilot is on, and for one where BloomGauge's Manager is choosing or did not clearly say
+it is off (switch_block). Shadow mode (bloom_shadow) uses these same functions.
 """
 import hashlib
 import re
@@ -25,10 +30,20 @@ MIN_GAIN_MICRO = 20_000
 MAX_CANDIDATES = 8
 CHIP_RE = re.compile(r"\bM(\d)\s*(Pro|Max|Ultra)?\b", re.I)
 
+# why the ledger leaves a Mac's model alone: the short reason in the Mac's own words (client/bloom_control.py; the tests
+# compare the two) and the sentence the page shows
+SEVERAL = "serving more than one model"
+AUTOPILOT = "Darkbloom autopilot on"
+OTHER_MANAGER = "BloomGauge is choosing this Mac's model"
+MANAGER_UNKNOWN = "BloomGauge did not say whether it is choosing"
+SEVERAL_TEXT = ("This Mac serves more than one model. A switch would replace them all with one, so the ledger leaves it"
+                " alone.")
+AUTOPILOT_TEXT = ("Darkbloom's own autopilot is choosing this Mac's models. Turn it off or pause it on this Mac"
+                  " (darkbloom autopilot pause) to let the ledger switch it.")
 BG_ON = ("BloomGauge's Manager is choosing this Mac's model. Turn its automatic mode off on this Mac to let the ledger"
          " switch it.")
-BG_UNKNOWN = ("BloomGauge is running on this Mac and did not say whether its Manager is choosing models, so the ledger"
-              " leaves the model alone.")
+BG_UNKNOWN = ("This Mac did not say that BloomGauge's Manager is off (no clear answer from BloomGauge, or the Mac's client"
+              " is too old to ask), so the ledger leaves the model alone.")
 
 
 def chip_of(status, described=None):
@@ -87,14 +102,46 @@ def fits(model, need, total, catalog):
     return None if need is None else need <= total * FIT_FRACTION
 
 
+def serving(status):
+    """The models the Mac says it serves now."""
+    dbk = (status or {}).get("darkbloom") or {}
+    for key in ("serving", "advertised"):
+        got = [m for m in dbk.get(key) or [] if isinstance(m, str)] if isinstance(dbk.get(key), list) else []
+        if got:
+            return got
+    return []
+
+
+def _paid(earn, chip, model):
+    """Darkbloom's row for this chip on this model ({median, mean, machines}), or None."""
+    want = (chip or "").lower()
+    return next((r for c, r in (earn.get(model) or {}).items() if c.lower() == want), None) if want else None
+
+
+def _best(values):
+    got = [v for v in values if v is not None]
+    return max(got) if got else None
+
+
+def serving_rate(net, chip, models):
+    """What a Mac of this chip serving `models` is taken to earn, in median micro-USD a machine-day: the best-paid of
+    them. choose() weighs a move against the same figure and shadow mode prices both of its sides with it. 0 for no model,
+    None when Darkbloom publishes no median for any of them on this chip."""
+    earn = (net.get("earnings") or {}).get("models")
+    if not isinstance(earn, dict) or not chip:
+        return None
+    if not models:
+        return 0
+    return _best((_paid(earn, chip, m) or {}).get("median") for m in models)
+
+
 def candidates(chip, net, total_gb, local, current):
     """One row per model that pays this chip (plus what the Mac serves now), best paid first."""
     earn = ((net.get("earnings") or {}).get("models")) or {}
     catalog = net.get("catalog") or {}
-    want = (chip or "").lower()
     out = []
     for model in sorted(set(earn) | set(current)):
-        row = next((r for c, r in (earn.get(model) or {}).items() if c.lower() == want), None) if want else None
+        row = _paid(earn, chip, model)
         if model not in current and (row is None or (catalog.get(model) or {}).get("active") is False):
             continue
         need = need_gb(model, local, catalog)
@@ -121,22 +168,42 @@ def choose(cands, current, capacity):
         near, key=lambda c: (_pressure(c["model"], capacity), c["micro_per_day"]))
     if best["model"] in current or not current:
         return best, None
-    now_paid = [c["micro_per_day"] for c in cands if c["model"] in current and c["micro_per_day"] is not None]
-    if now_paid:
-        cur = max(now_paid)
+    cur = _best(c["micro_per_day"] for c in cands if c["model"] in current)   # the best-paid of what it serves now
+    if cur is not None:
         if best["micro_per_day"] - cur < MIN_GAIN_MICRO or best["micro_per_day"] < cur * (1 + MIN_GAIN_FRAC):
             return next(c for c in cands if c["model"] in current and c["micro_per_day"] == cur), best
     return best, None
 
 
+def autopilot_on(status):
+    """True when Darkbloom's own autopilot is choosing this Mac's models: enabled and not paused, by its settings file
+    (settings.provider, from provider.toml) or by the daemon's state (darkbloom.autopilot). Either one saying so is
+    enough. Keep in step with client/bloom_control.py."""
+    prov = ((status or {}).get("settings") or {}).get("provider") or {}
+    live = ((status or {}).get("darkbloom") or {}).get("autopilot") or {}
+    said = ((prov.get("backend.model_autopilot.enabled"), prov.get("backend.model_autopilot.paused")),
+            (live.get("enabled"), live.get("paused")))
+    return any(on is True and paused is not True for on, paused in said)
+
+
 def bloomgauge_block(status):
-    """Why the ledger must not switch this Mac because BloomGauge may be doing it, or None."""
-    host = (status or {}).get("host") or {}
-    if host.get("bloomgauge_auto") is True:
-        return BG_ON
-    if host.get("bloomgauge") is True and host.get("bloomgauge_auto") is not False:
-        return BG_UNKNOWN
-    return None
+    """(short reason, sentence) when the ledger must not switch this Mac because BloomGauge may be doing it, or None.
+    Only a clear "Manager off" from the Mac (host.bloomgauge_auto is false) lets a switch through."""
+    auto = ((status or {}).get("host") or {}).get("bloomgauge_auto")
+    if auto is False:
+        return None
+    return (OTHER_MANAGER, BG_ON) if auto is True else (MANAGER_UNKNOWN, BG_UNKNOWN)
+
+
+def switch_block(status, bloomgauge=True):
+    """(short reason, sentence) for the first standing reason the ledger must leave this Mac's model alone, or None: it
+    serves more than one model, Darkbloom's autopilot is on, or BloomGauge's Manager is not known to be off. The real
+    target (advise) and shadow mode both ask here; shadow passes bloomgauge=False, because it assumes that Manager off."""
+    if len(set(serving(status))) > 1:
+        return SEVERAL, SEVERAL_TEXT
+    if autopilot_on(status):
+        return AUTOPILOT, AUTOPILOT_TEXT
+    return bloomgauge_block(status) if bloomgauge else None
 
 
 PERIODS = {"24h": "in the last 24 hours", "7d": "this week", "30d": "in the last 30 days"}
@@ -173,8 +240,7 @@ def _eta(match, mode, stale, status, blocked):
 def advise(status, described, net, mode="off", stale=False):
     """(advice, target): the `advice` block for one Mac and, when it should be switched now, {"models", "why", "need_gb"}."""
     status = status if isinstance(status, dict) else {}
-    dbk = status.get("darkbloom") or {}
-    current = [m for m in (dbk.get("serving") or dbk.get("advertised") or []) if isinstance(m, str)]
+    current = serving(status)
     chip, local = chip_of(status, described), local_models(status)
     total = (status.get("memory") or {}).get("total_gb")
     catalog = net.get("catalog") or {}
@@ -223,11 +289,11 @@ def advise(status, described, net, mode="off", stale=False):
         why = "%s. No %s reported earnings on %s %s." % (pays(best), who, " or ".join(names[m] for m in current), span)
     else:
         why = pays(best) + ". This Mac is not serving a model now."
-    blocked = bloomgauge_block(status) if mode == "auto" else None
+    block = switch_block(status) if mode == "auto" else None
     target = None
-    if mode == "auto" and not stale and not blocked and best["need_gb"]:
+    if mode == "auto" and not stale and not block and best["need_gb"]:
         target = {"models": [best["model"]], "why": why[:200], "need_gb": best["need_gb"]}
-    return done(why, target, blocked)
+    return done(why, target, block[1] if block else None)
 
 
 def described_for(db, machine_id):
