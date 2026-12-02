@@ -14,8 +14,9 @@ import secrets
 import bloom_actions as AC
 
 SCREEN_OFF = "Screen Sharing is off on this Mac. Turn it on in System Settings > General > Sharing."
-SCREEN_NOTE = ("Opens the Screen Sharing app on a Mac. Choose High Performance in the app for the smoothest picture (both Macs "
-               "need Apple silicon). Browsers can't run High Performance mode.")
+SCREEN_NOTE = ("Screen Sharing links open the Screen Sharing app on a Mac. Choose High Performance in the app for the smoothest "
+               "picture (both Macs need Apple silicon). Screens 5 links open the Screens 5 app on an iPhone, iPad or Mac. "
+               "Browsers can't run High Performance mode.")
 
 
 def _snapshot(db, mid):
@@ -36,8 +37,10 @@ def screen_links(snap, override=None):
     home = override or reach.get("lan_ip") or reach.get("local_name")
     if home:
         links.append({"label": "Screen Sharing (home)", "href": "vnc://" + home})
+        links.append({"label": "Screens 5 (home)", "href": "screens://" + home})
     if reach.get("vpn_ip"):
         links.append({"label": "Screen Sharing (away)", "href": "vnc://" + reach["vpn_ip"]})
+        links.append({"label": "Screens 5 (away)", "href": "screens://" + reach["vpn_ip"]})
     return {"state": "links" if links else "unknown", "links": links, "text": SCREEN_NOTE if links else ""}
 
 
