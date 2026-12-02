@@ -19,6 +19,9 @@
   POST /v1/settings/restore   {id, mode: on|off} per-Mac automatic restore of pinned settings (off by default; the Mac must allow it too)
   POST /v1/settings/remote   {id, mode: on|off} per-Mac control panel (off by default; the Mac must allow it too)
   POST /v1/settings/remote/run   {id, name, arg?} queue one action from the table in lib/bloom_actions.py (write-guarded; one per Mac)
+  POST /v1/notify    {title<=100, message<=1000, priority?: -1..1} a phone push via Pushover for a Mac's script (machine token;
+                     30 an hour per Mac, 429 past it; 503 when Pushover isn't set up in Settings; the body is never logged)
+  GET  /v1/settings/pushover, POST /v1/settings/pushover[/clear|/alerts|/test]   write-only Pushover keys (write-guarded)
   GET  /v1/alerts    200 [open alerts]  (machine silent > 30 min, ring snapshot > 12 h, pinned setting changed or not restored)
 
 Background: every 10 min closes every finished UTC day since the last manifest (per machine, hash-chained);
@@ -72,6 +75,7 @@ import bloom_lan as LAN  # noqa: E402
 import bloom_migrate as MIG  # noqa: E402
 import bloom_auth as AU  # noqa: E402
 import bloom_api_keys as AK  # noqa: E402
+import bloom_pushover as PO  # noqa: E402
 import bloom_web as WEB  # noqa: E402
 import bloom_status as ST  # noqa: E402
 import bloom_integrations as IG  # noqa: E402
@@ -576,6 +580,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/v1/settings/api-keys":
             with DB_LOCK:
                 self.reply(200, {"keys": AK.list_keys(self.server.db)})
+        elif self.path == "/v1/settings/pushover":
+            self.reply(200, PO.status(ROOT, PUSHOVER_TOKEN, PUSHOVER_USER))
         elif self.path == "/v1/settings":
             with DB_LOCK:
                 now = time.time()
@@ -585,6 +591,7 @@ class Handler(BaseHTTPRequestHandler):
                     "health": BS.ledger_health(self.server.db, ROOT, now, self.server_version),
                     "darkbloom_key": LV.key_status(ROOT),
                     "lan_url": PA.ledger_base(self.headers.get("Host"), LAN_URL),
+                    "pushover": PO.status(ROOT, PUSHOVER_TOKEN, PUSHOVER_USER),
                     "write_off": WO.rules(ACF.effective_settings(self.server.db, ACF.utc_today())["values"]),
                 }
                 self.reply(200, data)
@@ -635,6 +642,25 @@ class Handler(BaseHTTPRequestHandler):
             tokens = I.load_tokens(TOKENS_PATH, MACHINES_PATH)
             with DB_LOCK:
                 code, obj = I.handle_post(self.headers, body, tokens, ROOT, self.server.db, time.time())
+            self.reply(code, obj)
+        elif self.path == "/v1/notify":
+            try:
+                n = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                n = -1
+            if n < 0 or n > 4096:
+                self.reply(413 if n > 4096 else 411, {"error": "bad length"})
+                self.close_connection = True
+                return
+            body = self.rfile.read(n)
+            mid = I.token_machine(self.headers, I.load_tokens(TOKENS_PATH, MACHINES_PATH))
+            if mid is None:
+                self.reply(401, {"error": "unknown token"})
+                return
+            with DB_LOCK:
+                name = MPR.names(self.server.db).get(mid)
+            code, obj = PO.notify_post(ROOT, mid, name, body, PUSHOVER_TOKEN, PUSHOVER_USER)
+            log(f"notify {mid} {code}")   # never the title or message
             self.reply(code, obj)
         elif self.path == "/v1/status/now":
             try:
@@ -723,6 +749,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/v1/settings/darkbloom-key":
                 self.reply(*LV.key_post(ROOT, body, time.time()))
                 return
+            if self.path in ("/v1/settings/pushover", "/v1/settings/pushover/clear", "/v1/settings/pushover/alerts",
+                             "/v1/settings/pushover/test"):
+                self.reply(*PO.settings_post(ROOT, self.path, body, PUSHOVER_TOKEN, PUSHOVER_USER))
+                return
             if self.path in ("/v1/settings/api-keys", "/v1/settings/api-keys/revoke"):
                 self.reply(*self.api_keys_post(body))
                 return
@@ -797,7 +827,7 @@ def daily_push_tick(db):
     """Send yesterday's push if due. DAILY_PUSH_HOUR is an hour of the UTC day, and "yesterday" is the UTC day before."""
     with DB_LOCK:
         return DP.run(ROOT / "daily-push.json", ACF.utc_now(), DAILY_PUSH_HOUR,
-                      lambda day, period: AS.build(db, day, period), PUSHOVER_TOKEN, PUSHOVER_USER)
+                      lambda day, period: AS.build(db, day, period), *PO.resolve(ROOT, PUSHOVER_TOKEN, PUSHOVER_USER))
 
 
 def digest_tick(db):
@@ -839,6 +869,7 @@ def scheduler(db, stop):
                     req = urllib.request.Request(WEBHOOK, data=json.dumps({"alerts": alerts}).encode(),
                                                  headers={"Content-Type": "application/json"}, method="POST")
                     urllib.request.urlopen(req, timeout=15).close()
+                PO.push_new_alerts(ROOT, last_alerts, alerts, PUSHOVER_TOKEN, PUSHOVER_USER, log=log)
                 last_alerts = keys
             sent = daily_push_tick(db)
             if sent:
