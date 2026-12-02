@@ -44,3 +44,17 @@ def test_bad_percent_not_sent(tmp_path):
         assert posts(res) == [] and msg(res) == "Enter the business-use percent as a whole number from 1 to 100.", bad
     assert json.loads(posts(submit(tmp_path, {"e-pct": "1"}))[0]["body"])["business_pct"] == 1
     assert json.loads(posts(submit(tmp_path, {"e-pct": "100"}))[0]["body"])["business_pct"] == 100
+
+
+MACS = {"machines": [{"id": "mac-a", "name": "Studio A"}, {"id": "mac-b", "name": "Studio B"}, {"id": "mac-c", "name": "Studio C"}]}
+
+
+def test_entry_form_has_its_own_mac_choice_listing_every_mac_by_name(tmp_path):
+    extra = {"/v1/summary": {"status": 200, "body": MACS}}
+    res = submit(tmp_path, {"e-machine": "mac-b"}, extra=extra)
+    sel = node(res, "e-machine")
+    opts = [(o["attrs"].get("value"), o["text"]) for o in walk(sel) if o.get("tag") == "option"]
+    assert opts == [("", "Mac in the filter above, if any"), ("mac-a", "Studio A"), ("mac-b", "Studio B"), ("mac-c", "Studio C")]
+    assert labelled(res, "e-machine")
+    assert json.loads(posts(res)[0]["body"])["machine_id"] == "mac-b"
+    assert json.loads(posts(submit(tmp_path, {}, extra=extra))[0]["body"])["machine_id"] is None

@@ -122,4 +122,15 @@ def effective_settings(db, on_date):
         values[key] = json.loads(value_json)
         set_keys.add(key)
     flags = [{"key": k, "reason": FLAGGED[k]} for k in FLAGGED if k not in set_keys or values[k] is None]
+    values["machines"] = with_profile_names(db, values.get("machines"))
     return {"values": values, "flags": flags}
+
+
+def with_profile_names(db, machines):
+    """The saved machine records with each display_name taken from the machines table (Settings), so a rename there shows
+    on every page and report that reads these records. A record whose Mac has no name set keeps its saved one."""
+    if not isinstance(machines, list):
+        return machines
+    import bloom_machine_profiles as MP
+    names = MP.names(db)
+    return [dict(m, display_name=names[m["id"]][:60]) if isinstance(m, dict) and m.get("id") in names else m for m in machines]

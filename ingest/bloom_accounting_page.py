@@ -60,6 +60,8 @@ def body_html():
         '      <select id="e-kind"><option value="cost">Expense (write-off)</option><option value="receipt">Other income</option><option value="contribution">Card top-up of the Darkbloom balance (your own money in)</option></select>\n'
         '      <label for="e-note">Note</label>\n'
         '      <input id="e-note">\n'
+        '      <label for="e-machine">Mac</label>\n'
+        '      <select id="e-machine"><option value="">Mac in the filter above, if any</option></select>\n'
         '      <label for="e-vendor">Paid to</label>\n'
         '      <input id="e-vendor" maxlength="200" autocomplete="off">\n'
         '      <label for="e-purpose">Business purpose</label>\n'
@@ -982,7 +984,7 @@ def script_js():
     const vendor = $("e-vendor").value.trim();
     const purpose = $("e-purpose").value.trim();
     const entry = { kind: $("e-kind").value || "cost", date: date, amount_cents: cents, category: $("e-category").value || "other",
-                    machine_id: $("machine").value || null, note: note || null, vendor: vendor || null, purpose: purpose || null,
+                    machine_id: $("e-machine").value || $("machine").value || null, note: note || null, vendor: vendor || null, purpose: purpose || null,
                     business_pct: pct };
     let res;
     try { res = await postJson("/v1/accounting/entries", entry); } catch (e) { msg.textContent = "Can't reach the ledger. Nothing was added."; return; }
@@ -1087,13 +1089,33 @@ def script_js():
         sel.appendChild(opt);
       }
       sel.value = selected;
+      const es = $("e-machine");   // the entry form's own Mac choice: every Mac in the machines table, by its name
+      if (es) {
+        const chosen = es.value || selected;
+        es.replaceChildren();
+        const none = document.createElement("option");
+        none.setAttribute("value", "");
+        none.textContent = "Mac in the filter above, if any";
+        es.appendChild(none);
+        for (const m of machines) {
+          const o = document.createElement("option");
+          o.setAttribute("value", m.id);
+          o.textContent = m.name || m.id;
+          es.appendChild(o);
+        }
+        es.value = chosen;
+      }
     } catch (e) {}
   }
   refreshMachines();
   const period = $("period");
   if (period) period.addEventListener("change", () => { open.clear(); details.clear(); load(); });
   const machine = $("machine");
-  if (machine) machine.addEventListener("change", () => { open.clear(); details.clear(); load(); });
+  if (machine) machine.addEventListener("change", () => {
+    const es = $("e-machine");
+    if (es && machine.value) es.value = machine.value;
+    open.clear(); details.clear(); load();
+  });
   setInterval(async () => {
     await load();
     await loadAlerts();
