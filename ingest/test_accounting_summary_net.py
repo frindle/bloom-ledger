@@ -57,3 +57,39 @@ def test_machine_filters_split_lease_and_depreciation():
     assert owned["lease_cents"] == 0 and owned["depreciation_cents"] == 182600 * 31 // 1826 and owned["net_micro"] is not None
     leased = SM.build(make(), "2026-10-31", "month", machine="m5")
     assert leased["depreciation_cents"] == 0 and leased["lease_cents"] == 10000 * 12 * 31 // 365
+
+
+def make_two():
+    db = make()
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, completion_tokens, source_machine) VALUES ('e2', ?, 700000, 'sandbox', 0, 'm5')",
+               (utc(2026, 10, 21, 20, 0),))
+    db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, other_work, tokens_delta) VALUES ('m5', ?, 500, 60, 1, 0, 0)",
+               (utc(2026, 10, 21, 20, 0),))
+    db.commit()
+    AE.add_entry(db, {"kind": "cost", "date": "2026-10-05", "amount_cents": 1234, "category": "software", "machine_id": None}, 1)
+    return db
+
+
+def test_by_machine_matches_single_machine_and_sums_to_net():
+    db = make_two()
+    s = SM.build(db, "2026-10-31", "month")
+    rows = {r["machine_id"]: r for r in s["by_machine"]}
+    assert {"m4", "m5"} <= set(rows)
+    for mid in ("m4", "m5"):
+        one = SM.build(db, "2026-10-31", "month", machine=mid)
+        r = rows[mid]
+        assert r["net_micro"] == one["net_micro"] and r["lease_cents"] == one["lease_cents"]
+        assert r["depreciation_business_cents"] == one["depreciation_business_cents"]
+        assert r["inference_micro"] == one["totals"]["gpu_micro"] - one["totals"]["gpu_cost_micro"]
+        assert r["sandbox_micro"] == one["totals"]["sandbox_micro"] - one["totals"]["sandbox_cost_micro"]
+    assert rows["m5"]["lease_cents"] == s["lease_cents"] and rows["m4"]["lease_cents"] == 0
+    assert s["net_micro"] is not None and sum(r["net_micro"] for r in s["by_machine"]) == s["net_micro"]
+    assert sum(r["lease_cents"] for r in s["by_machine"]) == s["lease_cents"]
+    assert None in rows, "the shared software entry sits on the line for costs no one Mac owns"
+    assert all(isinstance(r["display_name"], str) and r["display_name"] for r in s["by_machine"])
+
+
+def test_one_machine_has_no_by_machine_but_a_name():
+    s = SM.build(make_two(), "2026-10-31", "month", machine="m4")
+    assert "by_machine" not in s and s["machine_name"] == "m4"
+    assert "machine_name" in SM.build(make_two(), "2026-10-31", "month") and SM.build(make_two(), "2026-10-31", "month")["machine_name"] is None
