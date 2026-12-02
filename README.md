@@ -187,6 +187,22 @@ An unknown or revoked key gets 401. Add an optional `"ref"` (up to 100 character
 
 Keep keys off the public internet like the rest of this service, and use one key per app.
 
+## Optional: phone notifications (Pushover)
+
+Open **Settings**, **Notifications (Pushover)**, and paste your Pushover app token and user key (each is 30 letters and digits). They are kept on the server in `pushover.json` (mode 0600) and are never shown again: the page only says "Saved <date>", with **Replace**, **Clear** and **Send test notification**. Keys saved here win; the `PUSHOVER_TOKEN` and `PUSHOVER_USER` environment variables are only a fallback when nothing is saved.
+
+- **Daily earnings push**: once a day, as before, using whichever keys apply.
+- **Alerts**: each time an alert opens that was not open on the previous check (every 5 minutes), one push is sent: the title is the alert kind and the Mac's name, the body is the alert text. Alerts that clear send nothing, and alerts already open when the server starts are not announced. At most 10 alert pushes an hour. Turn them off with the **Send alerts** checkbox. `ALERT_WEBHOOK_URL` works as before.
+- **From a Mac's scripts**: `POST /v1/notify` sends a push without the script holding the Pushover keys. It uses the Mac's own upload token (the one `bloom-ship` uses):
+
+```
+curl -sS -X POST "$BLOOM_INGEST_URL/v1/notify" \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"title": "Backup finished", "message": "All good", "priority": 0}'
+```
+
+`title` is 1 to 100 characters, `message` 1 to 1000, `priority` (optional) -1, 0 or 1. The Mac's display name is added to the title unless it is already there. Each Mac may send 30 an hour (`429` after that). `503 {"error": "pushover not configured"}` means no keys are saved or set. The title and message are never logged.
+
 ## Optional: BloomGauge
 
 Nothing here needs BloomGauge. If you use it, tick the box in `/setup`, answer yes in the Mac installer, or set `BLOOM_BLOOMGAUGE=1`. Status shows "optional: not set up" until then, and that is never counted as a problem.

@@ -190,6 +190,28 @@
 <p class="error" id="dbk-error" role="alert" hidden></p>
 </section>
 
+<section aria-labelledby="po-heading">
+<h2 id="po-heading">Notifications (Pushover)</h2>
+<p class="note">Paste your Pushover app token and user key to get phone alerts and the daily earnings push. They stay on this server and are never shown again; to change them, replace them.</p>
+<p class="note" id="po-status" role="status"></p>
+<form id="po-form" class="row-form">
+<div id="po-token-wrap">
+<label for="po-token">App token</label>
+<input id="po-token" type="password" autocomplete="off" spellcheck="false" maxlength="30">
+</div>
+<div id="po-user-wrap">
+<label for="po-user">User key</label>
+<input id="po-user" type="password" autocomplete="off" spellcheck="false" maxlength="30">
+</div>
+<button type="submit" class="primary" id="po-save">Save</button>
+<button type="button" id="po-replace" hidden>Replace</button>
+<button type="button" id="po-clear" hidden>Clear</button>
+<button type="button" id="po-test" hidden>Send test notification</button>
+</form>
+<p><label><input type="checkbox" id="po-alerts" checked> Send alerts to my phone when a new alert opens</label></p>
+<p class="error" id="po-error" role="alert" hidden></p>
+</section>
+
 <section aria-labelledby="wo-heading">
 <h2 id="wo-heading">Write-off rules</h2>
 <p class="note">Choose what counts as business use and how power, depreciation and the lease are deducted. Rules apply from the date you pick, so earlier years keep the rules they were filed with. Rates, mileage and other numbers are in <a href="/settings/accounting">Accounting settings</a>. These are bookkeeping choices, not tax advice: confirm them with your tax preparer.</p>
@@ -512,6 +534,7 @@
       lanUrl = typeof data.lan_url === "string" ? data.lan_url : null;
       renderHealth(health);
       if (!keyPosted) renderKey(data.darkbloom_key);
+      renderPush(data.pushover);
       if (!woDirty) renderWriteOff(data.write_off);
       if (!editing) renderMachines(data.machines || [], health.time || Date.now() / 1000);
       showError(pageError, "");
@@ -912,6 +935,47 @@
     }
     box.appendChild(list);
   }
+
+  const poStatus = document.getElementById("po-status"), poError = document.getElementById("po-error");
+  const poToken = document.getElementById("po-token"), poUser = document.getElementById("po-user");
+  const poForm = document.getElementById("po-form"), poAlerts = document.getElementById("po-alerts");
+  const poBtn = (id) => document.getElementById("po-" + id);
+  let poReplacing = false;
+
+  function renderPush(st) {
+    const on = !!(st && st.configured);
+    if (!on) poReplacing = false;
+    const hideFields = on && !poReplacing;
+    poBtn("token-wrap").hidden = hideFields; poBtn("user-wrap").hidden = hideFields;
+    poBtn("save").hidden = hideFields; poBtn("replace").hidden = !hideFields;
+    poBtn("clear").hidden = !on; poBtn("test").hidden = !on;
+    poAlerts.checked = !st || st.send_alerts !== false;
+    if (!on) poStatus.textContent = "Not set up.";
+    else if (st.source === "env") poStatus.textContent = "Using the server's environment settings. Save keys here to override them.";
+    else poStatus.textContent = st.saved_at ? "Saved " + formatServerTime(st.saved_at) + "." : "Saved.";
+  }
+
+  async function poSend(path, body, done) {
+    showError(poError, "");
+    try {
+      const res = await post(path, body);
+      poToken.value = ""; poUser.value = "";
+      if (res.ok) { if (done) done(res.body); }
+      else showError(poError, res.status === 400 && res.body && res.body.error ? res.body.error
+        : res.status === 502 ? "Pushover did not accept the message. Check the token and user key." : explain(res));
+    } catch (err) { showError(poError, "Can't reach the ledger."); }
+  }
+
+  poForm.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const t = (poToken.value || "").trim(), u = (poUser.value || "").trim();
+    if (!t || !u) { showError(poError, "Paste both the app token and the user key."); return; }
+    poSend("/v1/settings/pushover", { token: t, user: u }, (b) => { poReplacing = false; renderPush(b); });
+  });
+  poBtn("replace").addEventListener("click", () => { poReplacing = true; renderPush({ configured: true, source: "saved", send_alerts: poAlerts.checked }); });
+  poBtn("clear").addEventListener("click", () => poSend("/v1/settings/pushover/clear", {}, renderPush));
+  poBtn("test").addEventListener("click", () => poSend("/v1/settings/pushover/test", {}, () => { poStatus.textContent += " Test sent."; }));
+  poAlerts.addEventListener("change", () => poSend("/v1/settings/pushover/alerts", { on: poAlerts.checked }, renderPush));
 
   fetchSettings();
   setInterval(fetchSettings, 60000);
