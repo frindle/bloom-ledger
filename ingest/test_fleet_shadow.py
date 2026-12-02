@@ -574,7 +574,7 @@ def other(mid, sim, served=None, movable=True):
 
 def test_shadow_step_follows_the_fleet_plan_not_the_one_mac_pick():
     n = crowd_net({"model-a": 50, "model-b": 2, "model-c": 50})
-    crowd = [other("o1", ["model-b"]), other("o2", ["model-b"])]
+    crowd = [other("o1", ["model-b"], movable=False), other("o2", ["model-b"], movable=False)]
     alone = SH.step(None, snap(), n, None, NOW)[0]
     assert alone["pending"]["models"] == ["model-b"]                      # one Mac on its own: model-b pays the most
     st = SH.step(None, snap(), n, None, NOW, crowd, "me")[0]
