@@ -72,18 +72,18 @@ _STRICT = {"local_name": HOSTNAME, "ipv4": IPV4}
 
 
 def _clean(v, spec):
-    if spec in _STRICT:   # a name or address: exactly the expected shape, else dropped
-        return v if isinstance(v, str) and _STRICT[spec].match(v) else None
-    if spec in ("action_id", "action_name", "action_outcome"):
-        ok =(AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
-              else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
-        return v if ok else None
-    if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
-        return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if isinstance(spec, dict):
         return {k: _clean(v.get(k), s) for k, s in spec.items()} if isinstance(v, dict) else None
     if isinstance(spec, list):
         return [r for r in (_clean(x, spec[0]) for x in v[:16]) if r] if isinstance(v, list) else []
+    if spec in _STRICT:   # a name or address: exactly the expected shape, else dropped
+        return v if isinstance(v, str) and _STRICT[spec].match(v) else None
+    if spec in ("action_id", "action_name", "action_outcome"):
+        ok = (AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
+              else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
+        return v if ok else None
+    if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
+        return {sc: _flat(v.get(sc)) for sc in ("provider", "sandbox")} if isinstance(v, dict) else None
     if spec == STR:
         return v[:120] if isinstance(v, str) else None
     if spec == NUM:

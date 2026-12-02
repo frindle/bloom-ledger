@@ -42,7 +42,7 @@ def post_calls(res):
 
 
 def get_calls(res):
-    return [f for f in res["fetches"] if f["method"] == "GET"]
+    return [f for f in res["fetches"] if f["method"] == "GET" and f["url"] == "/v1/settings"]   # the machines table
 
 
 def table_row_inputs(res):

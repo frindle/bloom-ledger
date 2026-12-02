@@ -244,7 +244,7 @@ def test_settings_page_shows_rules_and_saves_them(tmp_path):
         "power": "share_of_total", "share": "fixed", "fixed_pct": 62.5, "lease_pct": 50}}
     assert "Saved" in D.find(res["dom"], "wo-status")["text"]
     assert "62.5% (fixed)" in D.find(res["dom"], "wo-summary")["text"]
-    assert [f["url"] for f in res["fetches"] if f["method"] == "GET"] == ["/v1/settings"]
+    assert [f["url"] for f in res["fetches"] if f["method"] == "GET"] == ["/v1/settings", "/v1/settings/pins"]
 
 
 def test_settings_page_renders_saved_rules_and_refuses_bad_percent(tmp_path):

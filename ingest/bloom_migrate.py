@@ -40,16 +40,6 @@ def run(db, log=print):
             db.commit()
         except Exception as e:  # never block a start
             log("migration %s skipped: %s" % (key, type(e).__name__))
-    key = "migration_settings_pins_v1"
-    if db.execute("SELECT 1 FROM acct_meta WHERE k = ?", (key,)).fetchone() is None:
-        try:   # the owner's pinned settings per Mac: an empty table, nothing is pinned by default
-            import bloom_settings_pins
-            bloom_settings_pins.create_table(db)
-            db.execute("INSERT OR REPLACE INTO acct_meta (k, v) VALUES (?, ?)", (key, "1"))
-            db.commit()
-            applied.append(key)
-        except Exception as e:  # never block a start
-            log("migration %s skipped: %s" % (key, type(e).__name__))
     return applied
 
 
