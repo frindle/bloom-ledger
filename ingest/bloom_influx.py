@@ -1,7 +1,7 @@
 """Optional copy of the ledger's numbers into InfluxDB 2.x, for Grafana. Off unless BLOOM_INFLUX_URL is set.
 
 The ledger's own database stays the record. Influx gets a copy that is written again whenever the ledger's figures
-change, so both settle to the same totals. Three measurements, second precision, tag `machine` = the ledger's Mac id:
+change, so both settle to the same totals. Four measurements, second precision, tag `machine` = the ledger's Mac id:
 
   bloom_power   one point per Mac-minute: `watts` plus every per-minute column the ledger keeps (energy split by
                 Darkbloom, Sandbox and your own work, tokens, Sandbox jobs, network bytes) and `state`.
@@ -10,6 +10,10 @@ change, so both settle to the same totals. Three measurements, second precision,
                 never counted twice.
   bloom_status  one point per status snapshot (about one a minute per Mac): Darkbloom state, the model it serves, warm
                 models, memory, watts. The ledger itself keeps only the latest snapshot, so this is the only history.
+  bloom_ssd     one point per SSD sample (one per Mac per 4 minutes or more): the boot-relative write counter
+                `bytes_written`, `boot`, and every SSD health field the Mac reported (a field it did not report is left
+                out). Rebuilt from the ledger's samples like power; a resent sample overwrites its point. The older
+                `written_bytes` / `counter_bytes` fields on the same series are added to the same point.
 
 Nothing is lost while Influx is down: power and earnings are rebuilt from the ledger, and status points wait in the
 ledger (the newest MAX_OUTBOX). The first start copies all history.
@@ -109,7 +113,7 @@ def line(measurement, tags, fields, ts):
 # ---- what changed ----
 
 def mark(db, what, machine_id, lo, hi):
-    """Remember that `what` ("power" or "earned") changed for this Mac between lo and hi (unix seconds). One row per
+    """Remember that `what` ("power", "earned" or "ssd") changed for this Mac between lo and hi (unix seconds). One row per
     (what, Mac) grows to cover every change; `gen` moves on each mark so a send in flight never skips a new change."""
     if lo is None or hi is None:
         return
@@ -127,15 +131,27 @@ def marker(db, env=None):
     return lambda what, machine_id, lo, hi: mark(db, what, machine_id, lo, hi)
 
 
+def _seed_ssd(db):
+    import bloom_ssd_store as SS
+    SS.ensure(db)
+    for mid, lo, hi in db.execute("SELECT machine_id, MIN(sampled_at), MAX(sampled_at) FROM ssd_samples GROUP BY machine_id").fetchall():
+        mark(db, "ssd", mid, lo, hi)
+    db.execute("INSERT OR REPLACE INTO influx_state (k, v) VALUES ('seeded_ssd', '1')")
+
+
 def seed(db, now):
     """First start: mark all history once."""
     ensure(db)
     if db.execute("SELECT 1 FROM influx_state WHERE k = 'seeded'").fetchone():
+        if not db.execute("SELECT 1 FROM influx_state WHERE k = 'seeded_ssd'").fetchone():
+            _seed_ssd(db)   # a copy started before bloom_ssd existed: copy the SSD history once
+            db.commit()
         return False
     for mid, lo, hi in db.execute("SELECT machine_id, MIN(ts), MAX(ts) FROM power_minutes GROUP BY machine_id").fetchall():
         mark(db, "power", mid, lo, hi)
     lo, hi = db.execute("SELECT MIN(ts), MAX(ts) FROM earnings").fetchone()
     mark(db, "earned", "", lo, hi)
+    _seed_ssd(db)
     db.execute("INSERT OR REPLACE INTO influx_state (k, v) VALUES ('seeded', ?)", (str(int(now)),))
     db.commit()
     return True
@@ -172,6 +188,20 @@ def power_lines(db, machine_id, a, b):
         if row[1]:
             fields["state"] = row[1]
         ln = line("bloom_power", {"machine": tag_name(db, machine_id)}, fields, row[0])
+        if ln:
+            out.append(ln)
+    return out
+
+
+def ssd_lines(db, machine_id, a, b):
+    """One point per ssd_samples row with a <= sampled_at < b. NULL health columns are left out."""
+    import bloom_ssd_store as SS
+    SS.ensure(db)
+    cols = ("boot", "bytes_written") + tuple(SS.HEALTH)
+    q = "SELECT sampled_at, %s FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ? AND sampled_at < ? ORDER BY sampled_at" % ", ".join(cols)
+    name, out = tag_name(db, machine_id), []
+    for row in db.execute(q, (machine_id, a, b)):
+        ln = line("bloom_ssd", {"machine": name}, {c: (v, "i") for c, v in zip(cols, row[1:]) if v is not None}, row[0])
         if ln:
             out.append(ln)
     return out
@@ -324,7 +354,8 @@ def _send_dirty(db, lock, client):
             return None
         rid, what, mid, lo, hi, gen = row
         a, b = _chunk(what, lo, hi)
-        lines = earned_lines(db, a, b) if what == "earned" else power_lines(db, mid, a, b)
+        lines = (earned_lines(db, a, b) if what == "earned" else ssd_lines(db, mid, a, b) if what == "ssd"
+                 else power_lines(db, mid, a, b))
     if what == "earned":
         client.delete("bloom_earned", a, b - 1)
     if lines:
