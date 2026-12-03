@@ -54,6 +54,8 @@ services:
     build: .
     image: bloom-ledger:latest
     container_name: bloom-earnings
+    # Outbound-only poller: the default Docker bridge, so compose makes no per-stack network.
+    network_mode: bridge
     restart: unless-stopped
     command: ["/app/earnings-loop.sh"]
     user: "${BLOOM_UID:-99}:${BLOOM_GID:-100}"
