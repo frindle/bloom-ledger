@@ -225,8 +225,8 @@ ends, the dry run chooses again from the model the Mac is on.
 | `hours`, `agree_pct` | Time compared, and the share of it when the dry run was on the model the Mac served |
 | `rated_hours` | The part of `hours` the estimates cover: time when Darkbloom publishes a median for both sides' models on that chip |
 | `actual_micro` | What the ledger recorded for paid inference jobs in that time. Per Mac it is matched, not reported (`actual_estimated`) |
-| `served_est_micro` | Estimate: the models the Mac served, priced at Darkbloom's median for its chip |
-| `ledger_est_micro` | Estimate: the models the dry run chose, priced the same way |
+| `served_est_micro` | Median-priced estimate (shown as "As served, median-priced"; not earnings): the models the Mac served, priced at Darkbloom's median for its chip |
+| `ledger_est_micro` | Median-priced estimate ("Ledger's picks, median-priced"; not earnings): the models the dry run chose, priced the same way |
 | `diff_micro`, `diff_pct` | `ledger_est_micro` minus `served_est_micro` |
 | `ledger_switches`, `served_switches` | Switches the dry run made, and switches the Mac really made |
 | `ledger_down_s`, `ledger_down_micro`, `served_down_s`, `served_down_micro` | The load time charged for those switches, already taken off the two estimates |
@@ -236,9 +236,15 @@ Each Mac also has `latest` (the newest record) and `recent` (the last few record
 same). The home page shows the same numbers under "Shadow vs BloomGauge".
 
 Both estimates use Darkbloom's public medians, the same numbers the recommendation uses, so they compare the choice of
-model and not what your Macs really earn. A Mac serving several models is priced as its best-paid one, the figure the
-real decision weighs a move against. Read `diff_pct` as the size of the difference; `actual_micro` is the only figure
-that is real money.
+model and not what your Macs really earn. A Mac that earns more than the median (often about three times) shows
+estimates far below `actual_micro`. A Mac serving several models is priced as its best-paid one, the figure the real
+decision weighs a move against. Read `diff_pct` as the size of the difference; `actual_micro` is the only figure that is
+real money.
+
+The home page also shows, per Mac and in total, "Real vs median": `actual_micro` divided by `served_est_micro` (n/a when
+either is zero). "As served, scaled to real" and "Ledger's picks, scaled to real" are the two estimates multiplied by that
+ratio, so they sit on the same scale as Inference earned. The ratio is computed in the page, not returned by the API. The
+difference and its percentage stay unscaled, at median prices, as the basis of the comparison.
 
 Switch downtime: a switch on either side is charged the time each newly loaded model takes to load, at the rate of the
 set of models switched to. The time is the one Darkbloom measured on that Mac (the client reads `autopilot_state.load_history` from

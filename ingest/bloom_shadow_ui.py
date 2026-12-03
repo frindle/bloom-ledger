@@ -39,8 +39,9 @@ def script_js():
   const $ = id => document.getElementById(id);
   const sign = v => v > 0 ? "+" : v < 0 ? "−" : "";
   const usd = m => (m < 0 ? "−" : "") + "$" + (Math.abs(m) / 1e6).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-  const HEADS = ["Same model (hours compared)", "Switches: ledger / as served", "Inference earned", "As served (est.)",
-                 "Ledger's picks (est.)", "Difference (est.)"];
+  const HEADS = ["Same model (hours compared)", "Switches: ledger / as served", "Inference earned (real)",
+                 "As served, median-priced", "Ledger's picks, median-priced", "Real vs median", "As served, scaled to real",
+                 "Ledger's picks, scaled to real", "Difference, median-priced"];
   const SPANS = { "24h": "the last 24 hours", "7d": "the last 7 days", "all": "the whole time shadow has run" };
   let last = null, win = "24h";
   function cell(tag, text, cls, scope) {
@@ -50,6 +51,9 @@ def script_js():
     if (scope) c.scope = scope;
     return c;
   }
+  // Real earnings over the median-priced estimate of what the Mac served: how far above (or below) Darkbloom's median this Mac earns.
+  const ratio = w => w.actual_micro > 0 && w.served_est_micro > 0 ? w.actual_micro / w.served_est_micro : null;
+  const scaled = (v, r) => v == null || r == null ? "n/a" : usd(Math.round(v * r));
   const money = (v, mark) => v == null ? "n/a" : (mark ? "~" : "") + usd(v);
   function line(name, w, total) {
     const tr = document.createElement("tr");
@@ -65,6 +69,10 @@ def script_js():
     tr.append(cell("td", money(w.actual_micro, w.actual_estimated), "num"));
     tr.append(cell("td", money(w.served_est_micro), "num"));
     tr.append(cell("td", money(w.ledger_est_micro), "num"));
+    const r = ratio(w);
+    tr.append(cell("td", r == null ? "n/a" : r.toFixed(2) + "×", "num"));
+    tr.append(cell("td", scaled(w.served_est_micro, r), "num"));
+    tr.append(cell("td", scaled(w.ledger_est_micro, r), "num"));
     tr.append(cell("td", w.diff_micro == null ? "n/a" : sign(w.diff_micro) + usd(Math.abs(w.diff_micro))
       + (w.diff_pct == null ? "" : " (" + sign(w.diff_pct) + Math.abs(w.diff_pct) + "%)"), "num"));
     return tr;
@@ -113,15 +121,19 @@ def script_js():
     else if (!seen.length) note = "Nothing to compare yet. It starts with each Mac's next status report.";
     else if (!d.network.ok && d.network.error) note = d.network.error;
     $("shadow-note").textContent = note;
-    $("shadow-basis").textContent = "Figures marked est. are estimates. They price each model at Darkbloom's public median earnings "
-      + "a day for that Mac's chip, so they compare the choice of model, not what your Macs really earn. A Mac serving several "
+    $("shadow-basis").textContent = "Only Inference earned is real money. The median-priced columns price each model at Darkbloom's "
+      + "public median earnings a day for that Mac's chip, so they come out lower than real earnings when a Mac earns more than "
+      + "the median. They compare the choice of model, not what your Macs earn. Real vs median is Inference earned divided by the "
+      + "median-priced As served figure for the same time; the scaled columns multiply both median-priced figures by it, so they sit "
+      + "on the same scale as Inference earned (n/a when there is no earning to compare). The difference and its percentage stay "
+      + "at median prices, the basis of the comparison. A Mac serving several "
       + "models counts as its best-paid one. Each switch, on either "
       + "side, is charged the time the model takes to load: the time Darkbloom measured on that Mac, or " + d.assumed_load_s
       + " seconds where it has no measurement. The ledger's side follows the rules real automatic switching uses: it moves only "
       + "for a clearly better-paid model, only while the Mac is idle, and at most once every " + Math.round(d.min_gap_s / 60)
       + " minutes. It never moves a Mac that serves more than one model or has Darkbloom's own autopilot on: for that time its "
       + "side is the model the Mac served. Time when a Mac was not reporting or not serving a model is left out, and the "
-      + "estimates also leave out time "
+      + "median-priced figures also leave out time "
       + "when Darkbloom publishes no median for a model on that chip. Inference earned is what the ledger "
       + "recorded for paid jobs; ~ marks an amount matched to a Mac rather than reported for it."
       + (d.keep_s ? " Detail older than " + Math.round(d.keep_s / 86400) + " days is kept as totals only." : "");

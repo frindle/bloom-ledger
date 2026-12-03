@@ -112,3 +112,46 @@ def machine_fixed_cents(machine, entries, links, start, end, default_bp=None, le
         lease_biz = DP.business_cents(lease, (machine.get("business_use_bp") or {}).get(start[:4], 10000 if lease_bp is None else lease_bp))
         dep = dep_biz = 0
     return {"depreciation_cents": dep, "depreciation_business_cents": dep_biz, "lease_cents": lease, "lease_business_cents": lease_biz}
+
+
+def _hardware_owner(e, links, default_id):
+    """The machine a hardware entry belongs to: its link, else its machine_id, else the legacy M4 machine (default_id, may be None)."""
+    return links.get(str(e["id"]), e.get("machine_id")) or default_id
+
+
+def depreciation_by_machine(settings, entries, start, end, profiles=None):
+    """Gross depreciation (cents) per owned Mac for start..end, {machine_id: cents or None}; the key None holds hardware that no
+    Mac can be named for. Every cost is counted once, under exactly one key, so the values add up to the total.
+
+    Where each Mac's cost and in-service date come from, first match wins:
+      1. its machine record in settings["machines"] (its live hardware entries are the basis, else its purchase_cents);
+      2. the legacy settings (m4_in_service_date, dep_method, dep_life_months) applied to its hardware entries; hardware with
+         no machine at all belongs to the legacy M4 machine (settings m4_machine_id) when that is set;
+      3. its Settings profile (acquisition purchased/owned, purchase_cents, in_service), only when no entry names the Mac.
+    None means the Mac has no cost or no in-service date anywhere (shown as "not set"). A legacy M5 lease Mac with no cost is 0."""
+    links = settings.get("entry_machine_links") or {}
+    m4 = settings.get("m4_machine_id")
+    m5 = settings.get("m5_machine_id")
+    hardware = [e for e in entries if e.get("kind") == "cost" and e.get("category") == "hardware"]
+    owned_of = {e["id"]: _hardware_owner(e, links, m4) for e in hardware}
+    tied = [dict(e, machine_id=owned_of[e["id"]]) for e in hardware]
+    records = {m["id"]: m for m in settings.get("machines") or [] if m.get("ownership") == "owned"}
+    out = {}
+    for mid, m in records.items():
+        out[mid] = machine_fixed_cents(m, tied, links, start, end)["depreciation_cents"]
+    for mid in sorted({o for o in owned_of.values() if o} - set(records)):
+        out[mid] = owned_depreciation_cents(settings, tied, start, end, mid)
+    if any(o is None for o in owned_of.values()):
+        out[None] = owned_depreciation_cents(settings, [e for e in tied if e["machine_id"] is None], start, end)
+    for mid, p in sorted((profiles or {}).items()):
+        if mid in out or mid in records or p.get("acquisition") not in ("purchased", "owned"):
+            continue
+        if p.get("purchase_cents") and p.get("in_service"):
+            rec = {"id": mid, "ownership": "owned", "in_service": p["in_service"], "purchase_cents": p["purchase_cents"],
+                   "depreciation_method": settings.get("dep_method") or "macrs5"}
+            out[mid] = machine_fixed_cents(rec, [], None, start, end)["depreciation_cents"]
+    if m4 and m4 not in out:
+        out[m4] = None
+    if m5 and m5 not in out:
+        out[m5] = 0 if settings.get("m5_lease_monthly_cents") is not None else None
+    return out
