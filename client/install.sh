@@ -86,7 +86,12 @@ acceptable_host() {
   fi
 }
 
-unload() { launchctl bootout "gui/$UID_NUM/$1" >/dev/null 2>&1 || true; }
+# bootout can return before launchd has dropped the job: wait (up to 10 s) so it is gone when unload returns.
+unload() {
+  launchctl bootout "gui/$UID_NUM/$1" >/dev/null 2>&1 || true
+  _w=0
+  while launchctl print "gui/$UID_NUM/$1" >/dev/null 2>&1 && [ "$_w" -lt 10 ]; do _w=$((_w + 1)); sleep 1; done
+}
 
 if [ "$UNINSTALL" = 1 ]; then
   for j in $JOBS; do unload "$PREFIX.$j"; rm -f "$AGENTS/$PREFIX.$j.plist"; done
