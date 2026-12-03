@@ -699,6 +699,9 @@ class Handler(BaseHTTPRequestHandler):
                         ssd = json.loads(body).get("ssd")
                         t = time.time()
                         added = SSD.record(self.server.db, mid, ssd, t)
+                        if IFX.config() is not None and self.server.db.execute(
+                                "SELECT 1 FROM ssd_samples WHERE machine_id = ? AND sampled_at = ?", (mid, t)).fetchone():
+                            IFX.mark(self.server.db, "ssd", mid, int(t), int(t))
                         if added is not None:
                             IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid)))
                     except Exception as e:  # noqa: BLE001

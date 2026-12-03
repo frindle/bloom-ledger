@@ -8,6 +8,7 @@ import bloom_accounting_index as A
 import bloom_influx as F
 import bloom_ingest as I
 import bloom_now_store as NOW
+from server_fixture import web  # noqa: F401
 
 NOW_TS = 1793300000.0
 ENV = {"BLOOM_INFLUX_URL": "http://influx.test:8086", "BLOOM_INFLUX_ORG": "o", "BLOOM_INFLUX_BUCKET": "b",
@@ -65,7 +66,7 @@ class FakeInflux:
     """Keeps points the way Influx does: one per (measurement, tags, time), a later write replaces it."""
 
     def __init__(self, fail=False, on_write=None):
-        self.points, self.fail, self.on_write, self.writes, self.deletes = {}, fail, on_write, 0, []
+        self.points, self.fail, self.on_write, self.writes, self.deletes, self.lines = {}, fail, on_write, 0, [], []
 
     def write(self, lines):
         if self.fail:
@@ -75,6 +76,7 @@ class FakeInflux:
             hook, self.on_write = self.on_write, None
             hook()
         for ln in lines:
+            self.lines.append(ln)
             key, fields = parse(ln)
             self.points[key] = fields
 
@@ -202,3 +204,116 @@ def test_out_of_time_leaves_the_rest_for_the_next_pass(tmp_path):
     assert res["more"] and res["sent"] == 0
     assert F.flush(db, lock, now=NOW_TS, client=fake, env=ENV)["more"] is False
     assert len(fake.of("bloom_power")) == 8
+
+
+def ssd_row(db, machine, t, written, **health):
+    import bloom_ssd_store as S
+    S.ensure(db)
+    cols = ("machine_id", "sampled_at", "boot", "bytes_written") + tuple(health)
+    db.execute("INSERT OR REPLACE INTO ssd_samples (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
+               (machine, t, 1793000000, written) + tuple(health.values()))
+    db.commit()
+
+
+def test_ssd_samples_are_sent_once_and_null_health_is_left_out(tmp_path):
+    db, _ = ledger(tmp_path)
+    ssd_row(db, "m1", NOW_TS, 5000, percentage_used=3, available_spare=100, capacity_bytes=1000000)
+    fake, lock = FakeInflux(), threading.Lock()
+    assert F.flush(db, lock, now=NOW_TS, client=fake, env=ENV)["state"] == "ok"
+    pts = fake.of("bloom_ssd")
+    assert list(pts.values()) == [{"boot": 1793000000, "bytes_written": 5000, "percentage_used": 3,
+                                   "available_spare": 100, "capacity_bytes": 1000000}]
+    assert list(pts)[0][2] == int(NOW_TS)
+    (raw,) = [ln for ln in fake.lines if ln.startswith("bloom_ssd")]   # counters go out as Influx integers, not floats
+    assert "bytes_written=5000i" in raw and "boot=1793000000i" in raw
+    w = fake.writes
+    assert F.flush(db, lock, now=NOW_TS + 60, client=fake, env=ENV)["sent"] == 0 and fake.writes == w
+    ssd_row(db, "m1", NOW_TS + 300, 9000, percentage_used=3)       # a new row: only it is sent
+    F.mark(db, "ssd", "m1", NOW_TS + 300, NOW_TS + 300)
+    assert F.flush(db, lock, now=NOW_TS + 400, client=fake, env=ENV)["sent"] == 1
+    assert len(fake.of("bloom_ssd")) == 2
+
+
+def test_ssd_machine_tag_uses_the_profile_name(tmp_path):
+    import bloom_machine_profiles as MPR
+    db, _ = ledger(tmp_path)
+    ssd_row(db, "m1", NOW_TS, 5000)
+    ssd_row(db, "m2", NOW_TS, 7000)
+    fake = FakeInflux()
+    F.flush(db, threading.Lock(), now=NOW_TS, client=fake, env=ENV)
+    expect = {MPR.names(db).get("m1", "m1"), MPR.names(db).get("m2", "m2")}
+    assert {dict(k[1])["machine"] for k in fake.of("bloom_ssd")} == expect
+    assert F.tag_name(db, "m1") in expect
+
+
+def test_ssd_history_before_the_watermark_is_not_resent_and_old_copies_backfill(tmp_path):
+    db, _ = ledger(tmp_path)
+    for i in range(3):
+        ssd_row(db, "m1", NOW_TS + i * 300, 1000 * (i + 1))
+    fake, lock = FakeInflux(), threading.Lock()
+    F.flush(db, lock, now=NOW_TS, client=fake, env=ENV)
+    assert len(fake.of("bloom_ssd")) == 3
+    F.mark(db, "ssd", "m1", NOW_TS + 600, NOW_TS + 600)             # only the newest row changed
+    w = fake.writes
+    assert F.flush(db, lock, now=NOW_TS + 700, client=fake, env=ENV)["sent"] == 1 and fake.writes == w + 1
+    # a copy that was seeded before bloom_ssd existed gets the SSD history once
+    db.execute("DELETE FROM influx_state WHERE k = 'seeded_ssd'")
+    db.commit()
+    fake2 = FakeInflux()
+    F.flush(db, lock, now=NOW_TS + 800, client=fake2, env=ENV)
+    assert len(fake2.of("bloom_ssd")) == 3
+    F.flush(db, lock, now=NOW_TS + 900, client=fake2, env=ENV)
+    assert fake2.writes == 1
+
+
+def test_ssd_backfill_is_chunked_like_power(tmp_path, monkeypatch):
+    db, _ = ledger(tmp_path)
+    monkeypatch.setattr(F, "POWER_CHUNK_S", 600)
+    for i in range(6):
+        ssd_row(db, "m1", NOW_TS + i * 300, 1000 * (i + 1))
+    fake, lock = FakeInflux(), threading.Lock()
+    assert F.flush(db, lock, now=NOW_TS, client=fake, env=ENV, budget_s=-1)["more"]
+    assert fake.writes == 0
+    assert F.flush(db, lock, now=NOW_TS, client=fake, env=ENV)["more"] is False
+    assert len(fake.of("bloom_ssd")) == 6 and fake.writes == 3      # two samples per 600 s piece
+
+
+# ---- the live status post marks a stored SSD sample for the copy
+
+def _status_with_ssd(written):
+    return json.dumps({"darkbloom": {"state": "idle", "serving": [], "models": [], "slots": []}, "memory": {"total_gb": 96},
+                       "ssd": {"bytes_written": written, "boot": 1793000000, "percentage_used": 3}}).encode()
+
+
+def _ssd_dirty(db):
+    F.ensure(db)
+    return db.execute("SELECT lo, hi, gen FROM influx_dirty WHERE what = 'ssd' AND machine_id = 'mac1'").fetchone()
+
+
+def _influx_env(monkeypatch, on):
+    for k, v in ENV.items():
+        if on:
+            monkeypatch.setenv(k, v)
+        else:
+            monkeypatch.delenv(k, raising=False)
+
+
+def test_status_post_with_an_ssd_part_marks_the_sample_when_influx_is_on(web, monkeypatch):  # noqa: F811
+    import bloom_ssd_store as S
+    _influx_env(monkeypatch, True)
+    assert web("POST", "/v1/status/now", _status_with_ssd(5000), "mac1-token")[0] == 200
+    (t,) = web.db.execute("SELECT sampled_at FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()
+    lo, hi, gen = _ssd_dirty(web.db)
+    assert lo == hi == int(t)
+    # a second post inside MIN_GAP_S stores no sample, so the mark does not move
+    assert web("POST", "/v1/status/now", _status_with_ssd(9000), "mac1-token")[0] == 200
+    assert web.db.execute("SELECT COUNT(*) FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()[0] == 1
+    assert _ssd_dirty(web.db) == (lo, hi, gen)
+    assert S.MIN_GAP_S > 1
+
+
+def test_status_post_with_an_ssd_part_stores_it_but_marks_nothing_when_influx_is_off(web, monkeypatch):  # noqa: F811
+    _influx_env(monkeypatch, False)
+    assert web("POST", "/v1/status/now", _status_with_ssd(5000), "mac1-token")[0] == 200
+    assert web.db.execute("SELECT COUNT(*) FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()[0] == 1
+    assert _ssd_dirty(web.db) is None
