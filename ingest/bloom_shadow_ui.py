@@ -123,8 +123,8 @@ def script_js():
     $("shadow-note").textContent = note;
     $("shadow-basis").textContent = "Only Inference earned is real money. The median-priced columns price each model at Darkbloom's "
       + "public median earnings a day for that Mac's chip, so they come out lower than real earnings when a Mac earns more than "
-      + "the median. They compare the choice of model, not what your Macs earn. Real vs median is Inference earned divided by the "
-      + "median-priced As served figure for the same time; the scaled columns multiply both median-priced figures by it, so they sit "
+      + "the median. They compare the choice of model, not what your Macs earn. Real vs median is Inference earned (all the time in the "
+      + "window) divided by the median-priced As served figure (only the time the Mac was reporting and serving a model with a published median); the scaled columns multiply both median-priced figures by it, so they sit "
       + "on the same scale as Inference earned (n/a when there is no earning to compare). The difference and its percentage stay "
       + "at median prices, the basis of the comparison. A Mac serving several "
       + "models counts as its best-paid one. Each switch, on either "

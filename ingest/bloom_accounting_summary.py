@@ -68,7 +68,7 @@ def depreciation_cents(db, settings, start, end, machine=None):
     import bloom_machine_profiles as MPR
     by = FX.depreciation_by_machine(settings, AE.current_entries(db), start, end, MPR.list_profiles(db))
     if machine is not None:
-        return by.get(machine)
+        return by.get(machine, 0 if machine == settings.get("m5_machine_id") else None)   # the legacy lease Mac owns nothing
     vals = [v for v in by.values() if v is not None]
     return sum(vals) if vals else None
 

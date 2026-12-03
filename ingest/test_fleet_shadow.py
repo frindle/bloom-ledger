@@ -558,3 +558,15 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     dom = run_home(tmp_path, empty)
     assert find(dom, "shadow-note")["text"] == "Nothing to compare yet. It starts with each Mac's next status report."
     assert table_rows(dom) == [["mac1", "No status yet", "", "", "", "", "", "", "", ""]]
+
+
+def test_real_vs_median_is_n_a_when_nothing_was_served_at_a_published_median(tmp_path):
+    db = books(tmp_path)
+    run_day(db, "mac1", POSTS)
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, completion_tokens, source_machine, owner_machine)"
+               " VALUES ('e1', ?, 1000000, 'job', 1, 'up', 'mac1')", (NOW + 100,))
+    d = SH.summary(db, NOW + 1020, ["mac1"], {"mac1": "Studio One"})
+    for m in d["machines"]:
+        m["windows"]["24h"]["served_est_micro"] = 0           # earned money, but no rated time to price: no ratio, so no scaling
+    row = table_rows(run_home(tmp_path, d))[0]
+    assert row[3] == "~$1.00" and row[6:9] == ["n/a", "n/a", "n/a"]
