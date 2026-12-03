@@ -8,6 +8,7 @@ import bloom_accounting_index as A
 import bloom_influx as F
 import bloom_ingest as I
 import bloom_now_store as NOW
+from server_fixture import web  # noqa: F401
 
 NOW_TS = 1793300000.0
 ENV = {"BLOOM_INFLUX_URL": "http://influx.test:8086", "BLOOM_INFLUX_ORG": "o", "BLOOM_INFLUX_BUCKET": "b",
@@ -65,7 +66,7 @@ class FakeInflux:
     """Keeps points the way Influx does: one per (measurement, tags, time), a later write replaces it."""
 
     def __init__(self, fail=False, on_write=None):
-        self.points, self.fail, self.on_write, self.writes, self.deletes = {}, fail, on_write, 0, []
+        self.points, self.fail, self.on_write, self.writes, self.deletes, self.lines = {}, fail, on_write, 0, [], []
 
     def write(self, lines):
         if self.fail:
@@ -75,6 +76,7 @@ class FakeInflux:
             hook, self.on_write = self.on_write, None
             hook()
         for ln in lines:
+            self.lines.append(ln)
             key, fields = parse(ln)
             self.points[key] = fields
 
@@ -222,6 +224,8 @@ def test_ssd_samples_are_sent_once_and_null_health_is_left_out(tmp_path):
     assert list(pts.values()) == [{"boot": 1793000000, "bytes_written": 5000, "percentage_used": 3,
                                    "available_spare": 100, "capacity_bytes": 1000000}]
     assert list(pts)[0][2] == int(NOW_TS)
+    (raw,) = [ln for ln in fake.lines if ln.startswith("bloom_ssd")]   # counters go out as Influx integers, not floats
+    assert "bytes_written=5000i" in raw and "boot=1793000000i" in raw
     w = fake.writes
     assert F.flush(db, lock, now=NOW_TS + 60, client=fake, env=ENV)["sent"] == 0 and fake.writes == w
     ssd_row(db, "m1", NOW_TS + 300, 9000, percentage_used=3)       # a new row: only it is sent
@@ -272,3 +276,44 @@ def test_ssd_backfill_is_chunked_like_power(tmp_path, monkeypatch):
     assert fake.writes == 0
     assert F.flush(db, lock, now=NOW_TS, client=fake, env=ENV)["more"] is False
     assert len(fake.of("bloom_ssd")) == 6 and fake.writes == 3      # two samples per 600 s piece
+
+
+# ---- the live status post marks a stored SSD sample for the copy
+
+def _status_with_ssd(written):
+    return json.dumps({"darkbloom": {"state": "idle", "serving": [], "models": [], "slots": []}, "memory": {"total_gb": 96},
+                       "ssd": {"bytes_written": written, "boot": 1793000000, "percentage_used": 3}}).encode()
+
+
+def _ssd_dirty(db):
+    F.ensure(db)
+    return db.execute("SELECT lo, hi, gen FROM influx_dirty WHERE what = 'ssd' AND machine_id = 'mac1'").fetchone()
+
+
+def _influx_env(monkeypatch, on):
+    for k, v in ENV.items():
+        if on:
+            monkeypatch.setenv(k, v)
+        else:
+            monkeypatch.delenv(k, raising=False)
+
+
+def test_status_post_with_an_ssd_part_marks_the_sample_when_influx_is_on(web, monkeypatch):  # noqa: F811
+    import bloom_ssd_store as S
+    _influx_env(monkeypatch, True)
+    assert web("POST", "/v1/status/now", _status_with_ssd(5000), "mac1-token")[0] == 200
+    (t,) = web.db.execute("SELECT sampled_at FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()
+    lo, hi, gen = _ssd_dirty(web.db)
+    assert lo == hi == int(t)
+    # a second post inside MIN_GAP_S stores no sample, so the mark does not move
+    assert web("POST", "/v1/status/now", _status_with_ssd(9000), "mac1-token")[0] == 200
+    assert web.db.execute("SELECT COUNT(*) FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()[0] == 1
+    assert _ssd_dirty(web.db) == (lo, hi, gen)
+    assert S.MIN_GAP_S > 1
+
+
+def test_status_post_with_an_ssd_part_stores_it_but_marks_nothing_when_influx_is_off(web, monkeypatch):  # noqa: F811
+    _influx_env(monkeypatch, False)
+    assert web("POST", "/v1/status/now", _status_with_ssd(5000), "mac1-token")[0] == 200
+    assert web.db.execute("SELECT COUNT(*) FROM ssd_samples WHERE machine_id = 'mac1'").fetchone()[0] == 1
+    assert _ssd_dirty(web.db) is None
