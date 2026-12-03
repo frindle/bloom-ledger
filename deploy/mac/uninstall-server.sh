@@ -19,6 +19,9 @@ if [ "${1:-}" = "--delete-data" ]; then
   fi
 fi
 launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+# bootout can return before launchd has dropped the job: wait (up to 10 s) so the job is gone when this returns.
+w=0
+while launchctl print "gui/$(id -u)/$LABEL" >/dev/null 2>&1 && [ "$w" -lt 10 ]; do w=$((w + 1)); sleep 1; done
 rm -f "$PLIST"
 if [ "${1:-}" = "--delete-data" ]; then
   echo "bloom-ledger: deleting $DATA"
