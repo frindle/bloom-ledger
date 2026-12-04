@@ -156,9 +156,9 @@ def test_sandbox_job_count_comes_from_the_use_block_not_the_sampler(tmp_path):
     mac(view, "office-max")["use"]["sandbox_jobs_now"] = 1
     out = run(tmp_path, view)
     sbx = cell(out, "studio-b", "c-sbx")["text"]
-    assert "2 jobs now" in sbx and "41%" in sbx and "$0.42 today" in sbx, sbx
+    assert "2 running" in sbx and "41%" in sbx and "$0.42 today" in sbx, sbx
     assert "7 jobs" not in row(out, "studio-b")["text"]
-    assert "No jobs now" in cell(out, "studio-a", "c-sbx")["text"] and "1 job now" in cell(out, "office-max", "c-sbx")["text"]
+    assert "Idle" in cell(out, "studio-a", "c-sbx")["text"] and "1 running" in cell(out, "office-max", "c-sbx")["text"]
 
 
 def test_use_shows_how_busy_each_mac_was_and_how_it_compares(tmp_path):
@@ -333,3 +333,34 @@ def test_copy_is_sentence_case_without_arrows_or_middle_dots(tmp_path):
     labels = texts(rack, "lab") + heads
     assert all(s[:1].isupper() and s != s.upper() for s in labels if s), labels
     assert "earned across" not in section["text"] and "Since " not in section["text"]
+
+
+def sbx_view(**sn):
+    v = fleet()
+    m = v["machines"][0]
+    m["use"]["sandbox_jobs_now"] = sn.get("jobs") or 0
+    m["use"]["sandbox_now"] = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None,
+                               "mode": None, "age_s": None, **sn}
+    return v, m["machine_id"]
+
+
+def test_sandbox_column_shows_running_jobs_and_slots(tmp_path):
+    v, mid = sbx_view(jobs=2, linux_used=3, linux_total=3, macos_used=0, macos_total=2, mode="accepting", age_s=4)
+    r = row(run(tmp_path, v), mid)
+    assert "2 running" in texts(r, "spill")
+    assert "Linux 3/3 · macOS 0/2 in use" in texts(r, "usub")
+
+
+def test_sandbox_column_idle_and_mode(tmp_path):
+    v, mid = sbx_view(jobs=0, linux_used=0, linux_total=3, mode="paused")
+    r = row(run(tmp_path, v), mid)
+    assert texts(r, "spill") == ["Idle", "paused"]
+    assert "Linux 0/3 in use" in texts(r, "usub")
+
+
+def test_status_page_has_the_sandbox_card_and_live_column():
+    import bloom_web as W
+    html = W.status_page()
+    assert "<h2>Sandbox</h2>" in html and html.index("<h2>Macs</h2>") < html.index("<h2>Sandbox</h2>") < html.index("<h2>Alerts</h2>")
+    assert 'id="sbx-rows"' in html and "Live data" in html and "Linux slots" in html and "macOS slots" in html
+    assert "Jobs, 24 h" in html and "/v1/status/now" in html and "setInterval(loadLive, 15000)" in html

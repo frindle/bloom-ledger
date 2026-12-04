@@ -196,7 +196,49 @@ def earned_today(db, ids, today, settings, day_tz="UTC"):
 USE_WINDOW_H = 24
 
 
-def use_for(db, mid, now, snap=None):
+SANDBOX_FRESH_S = 180   # a Sandbox agent reading older than this is not "now"; the per-minute sampler value is used instead
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _count(v):
+    return _num(v) and v >= 0
+
+
+def _used(slots, kind):
+    """(used, total) for one slot kind from {"free", "total"}; (None, None) when either number is missing or negative."""
+    s = slots.get(kind) if isinstance(slots, dict) else None
+    if not isinstance(s, dict) or not _count(s.get("total")) or not _count(s.get("free")):
+        return None, None
+    return max(0, int(s["total"] - s["free"])), int(s["total"])
+
+
+def sandbox_now(snap, post_age=0):
+    """{jobs, linux_used, linux_total, macos_used, macos_total, mode, age_s} from the snapshot's sandbox block; None for
+    any part that is missing. used = total - free, never below 0. jobs is the larger of the agent's jobs_running and the
+    slots in use: the agent can report 0 jobs while its slots are busy, and busy slots are what the Sandbox page shows.
+    age_s is how old the agent's reading is now: its age when the Mac posted plus post_age, the post's own age. jobs,
+    the slot figures and the mode are given only for a fresh reading (age_s known and at most SANDBOX_FRESH_S): an older
+    one says nothing about now. Negative numbers count as missing."""
+    sb = snap.get("sandbox") if isinstance(snap, dict) else None
+    sb = sb if isinstance(sb, dict) else {}
+    age = int(sb["status_age_s"]) + max(0, int(post_age or 0)) if _count(sb.get("status_age_s")) else None
+    fresh = age is not None and age <= SANDBOX_FRESH_S
+    slots = sb.get("slots") if fresh else None
+    lu, lt = _used(slots, "linux")
+    mu, mt = _used(slots, "macos")
+    counts = [int(sb["jobs_running"])] if fresh and _count(sb.get("jobs_running")) else []
+    if lu is not None or mu is not None:
+        counts.append((lu or 0) + (mu or 0))
+    return {"jobs": max(counts) if counts else None,
+            "linux_used": lu, "linux_total": lt, "macos_used": mu, "macos_total": mt,
+            "mode": sb["mode"] if fresh and isinstance(sb.get("mode"), str) and sb["mode"] else None,
+            "age_s": age}
+
+
+def use_for(db, mid, now, snap=None, post_age=0):
     """{"window_h", "minutes", "busy_frac", "sandbox_frac", "sandbox_jobs_now"} from the Mac's reported minutes in the last
     24 h: busy_frac = share of minutes in which Darkbloom produced tokens, sandbox_frac = share with a Sandbox job running.
     None when the Mac has no reported minute in the window (the page then says "No figures yet")."""
@@ -207,8 +249,11 @@ def use_for(db, mid, now, snap=None):
         return None
     sa = (snap or {}).get("sampler") if isinstance(snap, dict) else None
     jobs = sa.get("sandbox_jobs") if isinstance(sa, dict) else None
+    live = sandbox_now(snap, post_age)
+    if live["jobs"] is not None:   # only set for a fresh reading
+        jobs = live["jobs"]
     return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
-            "sandbox_jobs_now": int(jobs) if isinstance(jobs, (int, float)) and not isinstance(jobs, bool) else 0}
+            "sandbox_jobs_now": int(jobs) if _num(jobs) else 0, "sandbox_now": live}
 
 
 def view(db, now, known=(), profiles=None, today=None, settings=None):
@@ -261,7 +306,7 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
             except sqlite3.OperationalError:
                 notes = []
         try:
-            use = use_for(db, mid, now, snap if at is not None and now - at <= STALE_S else None)
+            use = use_for(db, mid, now, snap if at is not None and now - at <= STALE_S else None, post_age=age or 0)
         except sqlite3.OperationalError:   # no minutes table yet
             use = None
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),

@@ -226,6 +226,19 @@ def now_js():
     m.append(track, el("span", "mnum", pct(frac)));
     return m;
   }
+  // The live Sandbox state: a pill with the running jobs (or Idle), and the mode when the Mac is not accepting work.
+  function sandboxNow(u, jobs) {
+    if (jobs == null) return sub("No figures yet");
+    const sn = (u && u.sandbox_now) || {}, wrap = el("span", "sbx-now");
+    wrap.appendChild(el("span", "spill" + (jobs > 0 ? " on" : ""), jobs > 0 ? jobs + " running" : "Idle"));
+    if (sn.mode && sn.mode !== "accepting") wrap.appendChild(el("span", "spill warn", sn.mode));
+    return wrap;
+  }
+  function slotLine(sn) {
+    const part = (name, used, tot) => used == null || tot == null ? null : name + " " + used + "/" + tot;
+    const parts = [part("Linux", sn.linux_used, sn.linux_total), part("macOS", sn.macos_used, sn.macos_total)].filter(Boolean);
+    return parts.length ? parts.join(" \u00b7 ") + " in use" : "";
+  }
   function cell(cls, name, kids) {
     const c = el("span", "c " + cls);
     c.appendChild(el("span", "lab", name));
@@ -344,7 +357,7 @@ def now_js():
       if (sb) {
         const sl = sb.slots || {}, slotText = k => sl[k] && sl[k].total != null ? (sl[k].free == null ? "?" : sl[k].free) + " of " + sl[k].total + " free" : "unknown";
         line(dl, "Sandbox", sb.state === "on" ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
-          plural(sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
+          plural(m.use && m.use.sandbox_jobs_now != null ? m.use.sandbox_jobs_now : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
           : sb.state === "off" ? "agent not reporting (last status " + span(sb.status_age_s) + " ago)"
           : sb.state === "missing" ? "installed but no status file" : "status unreadable", sb.state !== "on" || sb.session !== "connected");
         if (sb.state === "on") {
@@ -437,7 +450,7 @@ def now_js():
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
-        sub(jobs == null ? "No figures yet" : jobs ? plural(jobs, "job", "jobs") + " now" : "No jobs now"), sub(t ? money(t.sandbox_micro) + " today" : "")]),
+        sandboxNow(u, jobs), sub(u && u.sandbox_now ? slotLine(u.sandbox_now) : ""), sub(t ? money(t.sandbox_micro) + " today" : "")]),
       cell("c-earn", HEADS[5], [el("span", "uearn-n" + (t ? "" : " quiet"), t ? money(t.earned_micro) : "n/a"),
         sub(t ? (t.net_micro == null ? "No power price set" : money(t.net_micro) + " after power") : "")]));
     const ctl = el("div", "uctl");
@@ -1280,6 +1293,9 @@ def style_block():
         '  .umeter { display: flex; align-items: center; gap: .5rem; min-height: 1.4rem; } .mnum { min-width: 2.4rem; text-align: right; font-weight: 650; }\n'
         '  .mtrack { flex: 1 1 auto; max-width: 8rem; height: .5rem; border-radius: 2px; background: var(--idle); overflow: hidden; } .mfill { display: block; height: 100%; }\n'
         '  .m-db { background: var(--gpu); } .m-sbx { background: var(--sandbox); }\n'
+        '  .sbx-now { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-height: 1.4rem; }\n'
+        '  .spill { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: var(--small); font-weight: 600; border: 1px solid currentColor; color: var(--muted); }\n'
+        '  .spill.on { color: var(--sandbox); background: color-mix(in srgb, var(--sandbox) 12%, transparent); } .spill.warn { color: var(--waiting); }\n'
         '  .uearn-n { display: block; font-size: 1.25rem; line-height: 1.12; font-weight: 650; } .uearn-n.quiet { font-size: 1rem; line-height: 1.4; font-weight: 400; color: var(--muted); }\n'
         '  .uctl { padding: .25rem var(--pad) .5rem 0; } .uctl .unoctl { padding-top: .55rem; }\n'
         '  .rack .usw { display: inline-flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 6px; cursor: pointer; }\n'
