@@ -213,13 +213,17 @@ def _used(slots, kind):
 
 def sandbox_now(snap):
     """{jobs, linux_used, linux_total, macos_used, macos_total, mode, age_s} from the snapshot's sandbox block; None for
-    any part that is missing. used = total - free, never below 0."""
+    any part that is missing. used = total - free, never below 0. jobs is the larger of the agent's jobs_running and the
+    slots in use: the agent can report 0 jobs while its slots are busy, and busy slots are what the Sandbox page shows."""
     sb = snap.get("sandbox") if isinstance(snap, dict) else None
     sb = sb if isinstance(sb, dict) else {}
     slots = sb.get("slots")
     lu, lt = _used(slots, "linux")
     mu, mt = _used(slots, "macos")
-    return {"jobs": int(sb["jobs_running"]) if _num(sb.get("jobs_running")) else None,
+    counts = [int(sb["jobs_running"])] if _num(sb.get("jobs_running")) else []
+    if lu is not None or mu is not None:
+        counts.append((lu or 0) + (mu or 0))
+    return {"jobs": max(counts) if counts else None,
             "linux_used": lu, "linux_total": lt, "macos_used": mu, "macos_total": mt,
             "mode": sb["mode"] if isinstance(sb.get("mode"), str) and sb["mode"] else None,
             "age_s": int(sb["status_age_s"]) if _num(sb.get("status_age_s")) else None}

@@ -78,3 +78,16 @@ def test_slot_math_and_missing_slots(tmp_path):
     assert (sn["macos_used"], sn["macos_total"]) == (None, None)
     sn = post_use(tmp_path, {"jobs_running": 1, "status_age_s": 1})["sandbox_now"]
     assert sn["linux_used"] is None and sn["macos_total"] is None and sn["mode"] is None and sn["jobs"] == 1
+
+
+def test_busy_slots_count_when_the_agent_reports_no_jobs(tmp_path):
+    # The agent can say jobs_running 0 while two Linux slots are taken: the Mac is running work, so it is not Idle.
+    slots = {"linux": {"free": 2, "total": 4}, "macos": {"free": 1, "total": 1}}
+    use = post_use(tmp_path, {"jobs_running": 0, "status_age_s": 5, "slots": slots}, sampler=0)
+    assert use["sandbox_jobs_now"] == 2 and use["sandbox_now"]["jobs"] == 2
+    # Slots alone (no jobs_running) still give a live count; a higher jobs_running still wins.
+    assert post_use(tmp_path, {"status_age_s": 5, "slots": slots}, sampler=0)["sandbox_jobs_now"] == 2
+    assert post_use(tmp_path, {"jobs_running": 4, "status_age_s": 5, "slots": slots}, sampler=0)["sandbox_jobs_now"] == 4
+    # All slots free and no jobs: Idle.
+    free = {"linux": {"free": 4, "total": 4}, "macos": {"free": 1, "total": 1}}
+    assert post_use(tmp_path, {"jobs_running": 0, "status_age_s": 5, "slots": free}, sampler=3)["sandbox_jobs_now"] == 0
