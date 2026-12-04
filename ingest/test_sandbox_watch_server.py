@@ -232,12 +232,20 @@ def test_status_build_adds_the_note_to_the_machine_row(rig, tmp_path):
 
 # ---------------------------------------------------------------- review fixes (PR 57)
 @pytest.mark.parametrize("url", ["https://evil.example\\@darkbloom.dev/device?code=X", "https://u@darkbloom.dev/x",
-                                 "https://darkbloom.dev/a b", "https://darkbloom.dev/a\nb", "https://sub.darkbloom.dev/x"])
+                                 "https://darkbloom.dev/a b", "https://darkbloom.dev/a\nb", "https://darkbloom.dev:8443/x",
+                                 "https://x.darkbloom.dev.evil.example/x"])
 def test_link_check_rejects_browser_confusable_urls(url):
     raw = block([dict(alert(), url=url)])
     raw["reenroll"] = {"state": "approval", "tries_24h": 1, "code": "ABCD-1234", "link": url}
     out = SW.clean(raw)
     assert "url" not in out["alerts"][0] and "link" not in out["reenroll"]
+
+
+def test_the_real_device_link_host_is_kept():
+    url = "https://api-sandbox.darkbloom.dev/device?code=ABCD-1234"
+    raw = block([])
+    raw["reenroll"] = {"state": "approval", "tries_24h": 1, "code": "ABCD-1234", "link": url}
+    assert SW.clean(raw)["reenroll"]["link"] == url
 
 
 def test_a_held_alert_is_never_cleared(rig):

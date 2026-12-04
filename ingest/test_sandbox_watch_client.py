@@ -338,7 +338,8 @@ BAD_LINKS = ["https://evil.example\\@darkbloom.dev/device?code=ABCD-1234",
              "https://darkbloom.dev/device?code=ABCD-1234 x",
              "https://darkbloom.dev/dev\nice?code=ABCD-1234",
              "https://darkbloom.dev/device\t?code=ABCD-1234",
-             "https://sub.darkbloom.dev/device?code=ABCD-1234",
+             "https://darkbloom.dev.evil.example/device?code=ABCD-1234",
+             "https://DARKBLOOM.dev/device?code=ABCD-1234",
              "http://darkbloom.dev/device?code=ABCD-1234"]
 
 
@@ -353,6 +354,13 @@ def test_link_check_rejects_userinfo_backslash_whitespace_and_other_hosts(mac, u
 
 def test_the_good_link_still_passes():
     assert W._darkbloom_url(LINK)
+
+
+def test_the_real_device_link_host_passes():
+    """Darkbloom's setup prints its device link on api-sandbox.darkbloom.dev; a subdomain must pass or no approval link is sent."""
+    url = "https://api-sandbox.darkbloom.dev/device?code=ABCD-1234"
+    assert W._darkbloom_url(url)
+    assert W.parse_reenroll_log("Approve this Mac in your browser:\n  " + url + "\n")["links"] == [("ABCD-1234", url)]
 
 
 def _run_to_running(mac):
@@ -445,7 +453,7 @@ def test_print_never_removes_the_reenroll_marker(mac):
     assert marker.exists()
     mac.log(BAD_LOG + "2026-12-01T00:10:00Z session_established id=1\n")
     mac.ops.running = False
-    out = mac.step(60, dry=True)                                   # setup gone, not enrolled: a real run would clear it
+    mac.step(60, dry=True)                                   # setup gone, not enrolled: a real run would clear it
     assert marker.exists()
     before = (mac.here.parent / W.STATE_NAME).read_text()
     mac.step(60, dry=True)

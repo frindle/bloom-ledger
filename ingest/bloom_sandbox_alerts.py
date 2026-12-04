@@ -42,7 +42,8 @@ def _text(v, n):
 
 
 def _link(v):
-    """https://darkbloom.dev/... only: it becomes a Pushover URL, so nothing else is accepted. Userinfo, a port, backslashes,
+    """https on darkbloom.dev or one of its subdomains only (the device link is on api-sandbox.darkbloom.dev): it becomes a
+    Pushover URL, so nothing else is accepted. Userinfo, a port, backslashes,
     whitespace and control characters are refused first (a browser and urlsplit read `evil\\@darkbloom.dev` differently)."""
     from urllib.parse import urlsplit
     if not isinstance(v, str) or len(v) > 300:
@@ -53,7 +54,7 @@ def _link(v):
         u = urlsplit(v)
     except ValueError:
         return None
-    return v if u.scheme == "https" and u.netloc == "darkbloom.dev" else None
+    return v if u.scheme == "https" and re.fullmatch(r"(?:[a-z0-9-]+\.)*darkbloom\.dev", u.netloc) else None
 
 
 def clean(v):
