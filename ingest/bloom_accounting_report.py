@@ -146,12 +146,18 @@ def _db_path(db):
         return ""
 
 
+_FP_EARN_SQL = ("SELECT " + IX.EARN_MACHINE_SQL + ", ts / 86400, COUNT(*), COALESCE(SUM(micro_usd), 0), COALESCE(SUM(owner_machine IS NOT NULL), 0),"
+               " MAX(rowid) FROM earnings WHERE ts >= ? AND ts < ? GROUP BY 1, 2")
+_EARN_ROWS_SQL = "SELECT ts, micro_usd, completion_tokens, kind, " + IX.EARN_MACHINE_SQL + " FROM earnings WHERE ts >= ? AND ts < ?"
+_POWER_ROWS_SQL = ("SELECT machine_id, ts, wh, power_ok, tokens_delta, other_work, sandbox_jobs, dbk_state, active_frac, "
+                   + ", ".join(("net_scope",) + NET_COLUMNS + USAGE_COLUMNS) + " FROM power_minutes WHERE ts >= ? AND ts < ? ORDER BY rowid")   # stored order: float sums add in the order an unindexed scan gives
+
+
 def _fingerprints(db, lo, hi, mset):
     """{key: {day number: fingerprint}} for the days in [lo, hi), key None = all machines. One grouped scan per table."""
     earn, power = {}, {}
     for mk, day, n, micro, owned, top in db.execute(
-            "SELECT " + IX.EARN_MACHINE_SQL + ", ts / 86400, COUNT(*), COALESCE(SUM(micro_usd), 0), COALESCE(SUM(owner_machine IS NOT NULL), 0),"
-            " MAX(rowid) FROM earnings WHERE ts >= ? AND ts < ? GROUP BY 1, 2", (lo, hi)):
+            _FP_EARN_SQL, (lo, hi)):
         v = (n, micro, owned, top)
         if mk in mset:
             earn.setdefault(mk, {})[day] = v
@@ -187,7 +193,7 @@ def _compute(db, zone, rlo, rhi, want, keys, settings, cost):
     def day_of(ts):
         return dt.datetime.fromtimestamp(ts, zone).date().isoformat()
     for ts, micro, tokens, kind, mk in db.execute(
-            "SELECT ts, micro_usd, completion_tokens, kind, " + IX.EARN_MACHINE_SQL + " FROM earnings WHERE ts >= ? AND ts < ?", (rlo, rhi)):
+            _EARN_ROWS_SQL, (rlo, rhi)):
         d = day_of(ts)
         if d not in want:
             continue
@@ -196,10 +202,8 @@ def _compute(db, zone, rlo, rhi, want, keys, settings, cost):
             row["earned_micro"] += micro
             row[stream_of_kind(kind) + "_micro"] += micro
             row["tokens"] += tokens or 0
-    psql = ("SELECT machine_id, ts, wh, power_ok, tokens_delta, other_work, sandbox_jobs, dbk_state, active_frac, "
-            + ", ".join(("net_scope",) + NET_COLUMNS + USAGE_COLUMNS) + " FROM power_minutes WHERE ts >= ? AND ts < ? ORDER BY rowid")   # stored order: float sums add in the order an unindexed scan gives
     nnet = len(NET_COLUMNS)
-    for mid, ts, wh, ok, tok, other, sbx, state, frac, scope, *rest in db.execute(psql, (rlo, rhi)):
+    for mid, ts, wh, ok, tok, other, sbx, state, frac, scope, *rest in db.execute(_POWER_ROWS_SQL, (rlo, rhi)):
         d = day_of(ts)
         if d not in want:
             continue
