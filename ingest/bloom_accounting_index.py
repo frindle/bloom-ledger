@@ -9,6 +9,7 @@ import re
 import time
 
 import bloom_accounting_owner as OWN
+import bloom_escalate as ESC
 import bloom_accounting_localwork as LW
 
 TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors", "local_work")
@@ -161,16 +162,53 @@ def resolve_since(db, since_ts=None):
         return 0
 
 
+_reporter = None
+
+
+def _bad_line_signal(line):
+    """(signal, shape) for an earnings line parse_earnings_line rejected. Shape = keys and value types only, never a value."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return "line-not-json", "not json\n"
+    if not isinstance(e, dict):
+        return "line-not-object", ESC.shape_json(e)
+    try:
+        dt.datetime.fromisoformat(str(e.get("created_at")).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return "created-at-unparseable", ESC.shape_json(e)
+    amt = e.get("amount_micro_usd")
+    if isinstance(amt, bool) or not isinstance(amt, int) or amt < 0:
+        return "amount-invalid", ESC.shape_json(e)
+    return "id-missing", ESC.shape_json(e)
+
+
+def report_bad_earnings_line(line):
+    """Report one rejected line to the escalation queue (off unless ESCALATION_* is set). Never raises."""
+    global _reporter
+    try:
+        if _reporter is None:
+            _reporter = ESC.from_env("darkbloom-ingest") or False
+        if _reporter:
+            signal, shape = _bad_line_signal(line)
+            _reporter.note("parse", signal, shape)
+    except Exception:
+        pass
+
+
 def store_earnings(db, machine_id, sha, payload, since_ts=None, span=None):
     """Parse an earnings JSONL payload into the earnings table; returns (stored, bad)."""
     since_ts = resolve_since(db, since_ts)
     stored = bad = 0
+    first_bad = None
     for line in payload.splitlines():
         if not line.strip():
             continue
         row = parse_earnings_line(line)
         if row is None:
             bad += 1
+            if first_bad is None:
+                first_bad = line
         elif row["ts"] >= since_ts:
             cur = db.execute("INSERT OR IGNORE INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens,"
                              " source_machine, provider_id, provider_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -179,6 +217,7 @@ def store_earnings(db, machine_id, sha, payload, since_ts=None, span=None):
             stored += cur.rowcount
             _widen(span, row["ts"])
     if bad:
+        report_bad_earnings_line(first_bad)
         db.execute("INSERT OR REPLACE INTO acct_parse_errors (machine_id, sha256, n) VALUES (?, ?, ?)", (machine_id, sha, bad))
     db.commit()
     return stored, bad
