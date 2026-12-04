@@ -841,6 +841,7 @@
         } catch (e) { showError(csErr, "Can't reach the ledger."); }
       });
       box.append(document.createElement("br"), csLabel, cs, csSave, csErr);
+      renderGaugeWarnings(box, m);
       renderActions(box, m, data.actions || [], data.how || "");
       panelBox.appendChild(box);
     }
@@ -858,6 +859,8 @@
     if (o === "ok") return "done";
     if (o === "failed") return "failed";
     if (o === "rejected") return "rejected by the Mac";
+    if (o === "skipped:agent-changes-off") return "not done: turn on BloomGauge > More > Settings > Let your agent make changes on this Mac";
+    if (o === "skipped:no-bloomgauge") return "not done: BloomGauge was not found on this Mac";
     return o.indexOf("skipped:") === 0 ? "skipped (" + o.slice(8) + ")" : "no result";
   }
 
@@ -871,6 +874,22 @@
       if (!res.ok) showError(panelError, res.body && res.body.error ? "Couldn't do that: " + res.body.error + "." : explain(res));
     } catch (e) { showError(panelError, "Can't reach the ledger."); }
     fetchPins();
+  }
+
+  // BloomGauge: what this Mac reports about its plan, each problem with the Screen Sharing link to fix it in BloomGauge's window.
+  function renderGaugeWarnings(box, m) {
+    const g = m.gauge;
+    if (!g) return;
+    const say = [];
+    if (g.agent_changes === false) say.push("Agent changes are off. Turn on BloomGauge > More > Settings > Let your agent make changes on this Mac.");
+    if (g.selected != null && g.available != null && g.selected < g.available) say.push(g.selected + " of " + g.available + " models in plan.");
+    if (g.blocked) say.push(g.blocked + (g.blocked === 1 ? " model is" : " models are") + " blocked by switch rules.");
+    const link = ((m.screen || {}).links || [])[0];
+    for (const t of say) {
+      const p = document.createElement("p"); p.className = "note gauge-warn"; p.textContent = t + " ";
+      if (link) { const a = document.createElement("a"); a.href = link.href; a.textContent = "Fix it in BloomGauge (" + link.label + ")"; p.appendChild(a); }
+      box.appendChild(p);
+    }
   }
 
   function renderActions(box, m, actions, how) {
@@ -895,8 +914,19 @@
       p.textContent = "Last action: " + label(rm.last.name) + (rm.last.arg != null ? " (" + rm.last.arg + ")" : "") + ", " + outcomeText(rm.last) + (rm.last.seconds != null ? " (" + rm.last.seconds + " s)" : "") + ".";
       box.appendChild(p);
     }
+    const gm = document.createElement("p"); gm.className = "note gauge-mode"; gm.append(document.createTextNode("BloomGauge mode: "));
+    const cur = (m.gauge || {}).mode;
+    for (const [name, word] of [["bloomgauge-auto", "Auto"], ["bloomgauge-manual", "Manual"]]) {
+      const b = button(word, (cur === name.slice(11) ? "primary" : ""), () => runAction(m, name, null));
+      b.setAttribute("aria-pressed", cur === name.slice(11) ? "true" : "false");
+      b.title = (actions.find(a => a.name === name) || {}).runs || "";
+      if (rm.waiting) b.disabled = true;
+      gm.append(b, document.createTextNode(" "));
+    }
+    gm.append(document.createTextNode(cur ? "Now: " + (cur === "auto" ? "Auto" : "Manual (local work)") + "." : "Not set from here yet."));
+    box.appendChild(gm);
     const list = document.createElement("div"); list.className = "row-actions";
-    for (const a of actions) {
+    for (const a of actions.filter(x => x.name.indexOf("bloomgauge-") !== 0)) {
       const key = m.id + "|" + a.name;
       const wrap = document.createElement("span"); wrap.className = "action";
       let num = null;

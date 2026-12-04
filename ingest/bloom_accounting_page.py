@@ -192,8 +192,12 @@ def now_js():
     return base ? base + ", " + gb + " GB" : gb + " GB memory";
   }
   // When the mismatch corrects itself. The ledger's own sentence when it sent one.
-  function etaText(a) {
-    const e = a.eta || {}, s = e.seconds;
+  function etaText(a, st) {
+    const e = a.eta || {}, s = e.seconds, g = (st && st.gauge) || {}, h = (st && st.host) || {};
+    if (e.state !== "offline") {
+      if (g.mode === "manual") return "Manual (local work)";
+      if (h.bloomgauge_auto === true || g.automatic === "on") return "BloomGauge Manager is switching";
+    }
     if (e.text) return e.text;
     if (e.state === "dwell") return s != null ? "Switches in about " + left(s) : "Switches after its minimum time on the current model";
     if (e.state === "waiting") return "Switches once this Mac is idle";
@@ -318,7 +322,7 @@ def now_js():
       if (last) line(dl, "Last switch", [last.outcome, modelNames(a, last.models), stamp(last.at), last.seconds != null ? "took " + left(last.seconds) : ""].filter(Boolean).join(", "));
       if (ctl && (ctl.on_disk || []).length) line(dl, "On disk", modelNames(a, ctl.on_disk));
       one.append(el("h3", "dh", "Automatic switching"), dl);
-      if (a && a.control === "unavailable" && (a.match || !(a.eta && a.eta.text)))
+      if (a && a.control === "unavailable" && !(st && st.host && st.host.bloomgauge_auto === true) && (a.match || !(a.eta && a.eta.text)))
         one.appendChild(el("p", "meta", "To allow it, run the installer on this Mac again with --auto-switch."));
     }
     if (!st) { two.appendChild(el("p", "meta", "Nothing else to show until this Mac reports.")); }
@@ -454,7 +458,7 @@ def now_js():
     };
     let band = null;
     if (!st) band = bandOf("manual", "This Mac has not reported yet", "Run the installer from Setup on this Mac and it will appear here with its figures.");
-    else if (mis) band = bandOf(TONE[(a.eta || {}).state] || "manual", etaText(a), a.why);
+    else if (mis) band = bandOf(TONE[(a.eta || {}).state] || "manual", etaText(a, st), a.why);
     const d = details(m); d.id = did; d.hidden = !isOpen;
     btn.addEventListener("click", () => {
       const now = btn.getAttribute("aria-expanded") !== "true";

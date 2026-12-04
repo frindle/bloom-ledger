@@ -6,7 +6,10 @@ never a shell string, and only Darkbloom's own CLI (and, for pause / resume / sc
 
 Never in this table and never reachable by any input: darkbloom start, any --force, stop, uninstall, logout, unenroll, update,
 report, local, cluster, switch (model switching stays in bloom_control), payout / withdraw / wallet / key commands, editing any
-file, Sandbox install, managed-disk, provider-hold, slots / cache / workspace sizing."""
+file, Sandbox install, managed-disk, provider-hold, slots / cache / workspace sizing.
+
+The two bloomgauge-* actions are the exception to "argv list": they run no command. The Mac client asks BloomGauge's own
+agent tool (client/bloom_gauge.py) to turn its Manager on or off, and never picks a model."""
 import re
 
 TIMEOUT_S = 60
@@ -16,9 +19,10 @@ OUTCOME_RE = re.compile(r"^(ok|failed|rejected|skipped:[a-z-]{1,40})\Z")
 DB, SB = "darkbloom", "darkbloom-sandbox"
 
 
-def _a(label, steps, arg=None, confirm=False):
-    """steps: [(tool, argv builder taking the number)]; arg: (unit, lowest, highest) or None."""
-    return {"label": label, "steps": steps, "arg": arg, "confirm": confirm,
+def _a(label, steps, arg=None, confirm=False, gauge=None):
+    """steps: [(tool, argv builder taking the number)]; arg: (unit, lowest, highest) or None; gauge: "auto" or "manual" for
+    the in-process BloomGauge actions (no steps)."""
+    return {"label": label, "steps": steps, "arg": arg, "confirm": confirm, "gauge": gauge,
             "restart": any(argv(0) == ["restart"] for _, argv in steps)}
 
 
@@ -37,7 +41,11 @@ ACTIONS = {
     "sandbox-pause": _a("Pause Sandbox", [(SB, lambda n: ["pause"])]),
     "sandbox-resume": _a("Resume Sandbox", [(SB, lambda n: ["resume"])]),
     "sandbox-schedule-off": _a("Turn the Sandbox schedule off", [(SB, lambda n: ["schedule", "off"])]),
+    "bloomgauge-auto": _a("BloomGauge: automatic (Manager on)", [], gauge="auto"),
+    "bloomgauge-manual": _a("BloomGauge: manual (local work)", [], gauge="manual"),
 }
+GAUGE_TEXT = {"auto": "BloomGauge Manager on (through BloomGauge's own agent tool)",
+              "manual": "BloomGauge Manager off, keeps the current model (through BloomGauge's own agent tool)"}
 
 
 def valid(name, arg=None):
@@ -63,6 +71,8 @@ def display(name, arg=None):
     a = ACTIONS.get(name)
     if a is None:
         return None
+    if a["gauge"]:
+        return GAUGE_TEXT[a["gauge"]]
     steps = build(name, arg if arg is not None or a["arg"] is None else a["arg"][1])
     return " && ".join(" ".join([t] + av) for t, av in steps) if steps else None
 
