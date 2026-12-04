@@ -33,6 +33,10 @@ import bloom_power_lib as P
 CONFIG_NAME = "control.json"
 STATE_NAME = "sandbox-watch.json"
 MARKER_NAME = "sandbox-maintenance.json"
+CLAIM_NAME = "sandbox-healer.json"        # per-Mac claim {"healer": "bin"|"ledger"|"bloomgauge"}: who may fix this Mac's Sandbox
+HEALER = "ledger"
+OWNER_FIX = "bl-autofix"                  # marker owners are ours alone; the other healer's "autofix"/"reenroll" stay foreign
+OWNER_REENROLL = "bl-reenroll"
 REENROLL_LOG = "sandbox-reenroll.log"
 AGENT_JOB = "io.darkbloom.sandbox.agent"
 
@@ -111,6 +115,15 @@ def _load(path, default=None):
         return default
 
 
+def claim_allows(paths):
+    """True when this Mac may be healed by the ledger: no claim file (opt-in only) or a claim naming "ledger". A claim naming another
+    healer, or one that cannot be read or is not valid, means detect only."""
+    if not os.path.lexists(str(paths.claim)):
+        return True
+    c = _load(paths.claim)
+    return isinstance(c, dict) and c.get("healer") == HEALER
+
+
 def _dict(v):
     return v if isinstance(v, dict) else {}
 
@@ -187,6 +200,7 @@ class Paths:
         self.controller = self.agent / "controller"
         self.binary = self.sandbox / "app/DarkbloomSandbox.app/Contents/MacOS/darkbloom-sandbox"
         self.marker = self.home / MARKER_NAME
+        self.claim = self.home / CLAIM_NAME
         self.setup_bin = self.home / "bin" / "darkbloom"
         self.setup_log = self.home / REENROLL_LOG
 
@@ -219,7 +233,7 @@ def set_marker(paths, seconds, reason, owner, now):
 
 def clear_marker(paths, owner):
     m = _load(paths.marker)
-    if isinstance(m, dict) and m.get("owner") != owner:
+    if not isinstance(m, dict) or m.get("owner") != owner:     # only our own marker; a foreign or unreadable one stays
         return
     try:
         paths.marker.unlink()
@@ -617,14 +631,14 @@ def _tier3(paths, obs, act, state, ops, now, dry):
             why = "cooldown"
         if not why and not dry:
             state["fixes"].append(now)
-            set_marker(paths, FIX_MARKER_S, "slot auto-fix", "autofix", now)
+            set_marker(paths, FIX_MARKER_S, "slot auto-fix", OWNER_FIX, now)
             _save(paths, state)                    # the attempt counts even if we crash mid-way
             ok, msg = run_recovery(paths, obs, ops, now)
             state["last_fix"] = {"what": "slot-recovery", "outcome": "ok" if ok else "failed", "at": _stamp(now)}
             if ok:
-                set_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", "autofix", now)
+                set_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", OWNER_FIX, now)
             else:
-                clear_marker(paths, "autofix")
+                clear_marker(paths, OWNER_FIX)
                 state["autofix_failed"] = msg
     if state.get("autofix_failed"):
         if recov:
@@ -668,7 +682,7 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
     if held < HOLD_S:
         return block("holding")
     m = read_marker(paths, now)
-    if m and m.get("owner") != "reenroll":             # our own marker from an earlier run never blocks the next try
+    if m and m.get("owner") != OWNER_REENROLL:             # our own marker from an earlier run never blocks the next try
         return block("held")
     if ops.setup_running():
         return block("held")
@@ -688,7 +702,7 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
     st["last_try"] = now
     if res == "LAUNCHED":
         st["run"] = {"launched_at": now, "slots": list(slots), "codes": [], "enrolled": False}
-        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", "reenroll", now)
+        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now)
         return block("running")
     st["last_fail"] = now
     return block("cooldown")
@@ -697,7 +711,7 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
 def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
     expired = now - run.get("launched_at", now) > RUN_MAX_S
     if not dry and not expired:
-        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", "reenroll", now)
+        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now)
     rl = parse_reenroll_log(_tail(paths.setup_log, 65536))
     links = list(rl["links"])
     ev = parse_enroll(obs["enroll"], now, run.get("launched_at"))
@@ -718,7 +732,7 @@ def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
         for k in ("run", "bad_since", "last_fail", "nosession"):
             st.pop(k, None)
         if not dry:
-            clear_marker(paths, "reenroll")
+            clear_marker(paths, OWNER_REENROLL)
         return block("idle")
     running = ops.setup_running()
     if running and expired:                          # setup has been alive past the cap: stuck, stop renewing the marker
@@ -726,7 +740,7 @@ def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
         st["stuck"] = now
         st.pop("run")
         if not dry:
-            clear_marker(paths, "reenroll")
+            clear_marker(paths, OWNER_REENROLL)
         act["reenroll_stuck"] = STUCK_MSG
         return block("held")
     if running:
@@ -739,14 +753,14 @@ def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
         st.pop("run")
         st.pop("bad_since", None)
         if not dry:
-            clear_marker(paths, "reenroll")
+            clear_marker(paths, OWNER_REENROLL)
         return block("cooldown")
     if now - run.get("enrolled_at", now) > ENROLLED_WAIT_S:
         st["nosession"] = now
         st.pop("run")
         st.pop("bad_since", None)
         if not dry:
-            clear_marker(paths, "reenroll")
+            clear_marker(paths, OWNER_REENROLL)
         return block("idle")
     return block("enrolled")
 
@@ -785,8 +799,9 @@ def step(home, here, snap, now=None, dry=False, ops=None, agent=None, alive=pid_
     obs = observe(paths, now, alive)
     track_versions(obs, state, now)
     act = evaluate(obs, state, now)
-    _tier3(paths, obs, act, state, ops, now, dry)
-    re_block = _reenroll(paths, obs, act, state, ops, now, dry)
+    detect = dry or not claim_allows(paths)       # another healer holds the claim (or it is unreadable): detect and report only
+    _tier3(paths, obs, act, state, ops, now, detect)
+    re_block = _reenroll(paths, obs, act, state, ops, now, detect)
     if state.get("reenroll", {}).get("nosession"):
         act["reenroll_nosession"] = "The Mac enrolled again but no session came up after %d min" % (ENROLLED_WAIT_S // 60)
     alerts, held = [], []

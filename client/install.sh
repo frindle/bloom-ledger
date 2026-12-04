@@ -26,7 +26,8 @@
 #                   unless given. Detects the Sandbox health problems, and only then: recovers stuck slots (at most 2 per 24 h)
 #                   and re-enrolls the Mac with `darkbloom sandbox setup` when the App Attest key stops signing (at most 6 per
 #                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
-#                   --force, start, update, report, uninstall or pause. Rerunning without it turns it off again
+#                   --force, start, update, report, uninstall or pause. Refused when ~/.darkbloom/sandbox-healer.json names another healer.
+#                   Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -72,6 +73,10 @@ done
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS"
 UID_NUM=$(id -u)
 [ "$UID_NUM" -ne 0 ] || die "run it as your normal user, not with sudo"
+if [ "$SANDBOX_HEAL" = 1 ] && [ -f "$DBK/sandbox-healer.json" ]; then
+  HEALER=$(sed -n 's/.*"healer"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DBK/sandbox-healer.json" | head -n 1)
+  [ "$HEALER" = "ledger" ] || die "--sandbox-heal refused: $DBK/sandbox-healer.json says this Mac's Sandbox is healed by \"${HEALER:-an unreadable claim}\", not the ledger"
+fi
 
 # acceptable_host HOST: a private/loopback/Tailscale (100.64/10) IPv4 literal, or a hostname. A public IP literal is refused.
 acceptable_host() {

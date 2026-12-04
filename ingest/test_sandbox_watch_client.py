@@ -497,3 +497,79 @@ def test_print_never_removes_the_reenroll_marker(mac):
 def test_uninstall_removes_the_watch_state_file():
     sh = (HERE.parent / "client" / "install.sh").read_text()
     assert 'sandbox-watch.json' in sh
+
+
+# ---------------------------------------------------------------- marker owners and the per-Mac healer claim
+def _claim(mac, content):
+    (mac.home / W.CLAIM_NAME).write_text(content if isinstance(content, str) else json.dumps(content))
+
+
+def _marker(mac):
+    return json.loads((mac.home / W.MARKER_NAME).read_text())
+
+
+def test_a_ledger_marker_never_carries_the_other_healers_owner(mac):
+    mac.step()
+    mac.step(300)                                                  # re-enroll launched, marker written
+    assert _marker(mac)["owner"] == "bl-reenroll" != "reenroll"
+
+
+def test_slot_recovery_marker_owner_is_ours(mac):
+    recov(mac)
+    mac.step()
+    assert mac.ops.term == 1 and _marker(mac)["owner"] == "bl-autofix" != "autofix"
+
+
+@pytest.mark.parametrize("claim", [{"healer": "bin"}, {"healer": "bloomgauge"}, {"healer": 7}, {}, [], "not json", ""])
+def test_a_claim_for_another_or_invalid_gives_detect_only(mac, claim):
+    _claim(mac, claim)
+    out = mac.step()
+    assert "app_attest" in mac.keys(out)                           # still detected and reported
+    out = mac.step(300)
+    assert mac.ops.launched == [] and not (mac.home / W.MARKER_NAME).exists()
+    assert out["reenroll"]["state"] == "holding"
+
+
+def test_a_claim_naming_the_ledger_or_no_claim_keeps_the_opt_in_behaviour(mac):
+    _claim(mac, {"healer": "ledger"})
+    mac.step()
+    mac.step(300)
+    assert mac.ops.launched == [(2, 1)] and _marker(mac)["owner"] == "bl-reenroll"
+
+
+def test_slot_recovery_is_detect_only_under_a_foreign_claim(mac):
+    _claim(mac, {"healer": "bin"})
+    snap = recov(mac)
+    out = mac.step()
+    assert mac.ops.term == 0 and mac.ops.kicks == 0 and snap.exists() and not (mac.home / W.MARKER_NAME).exists()
+    assert "slots_recovery" in mac.keys(out)
+
+
+def test_clear_marker_clears_only_its_own_owner(tmp_path):
+    paths = W.Paths(tmp_path, tmp_path / "agent")
+    for mine, other in (("bl-autofix", "autofix"), ("bl-reenroll", "reenroll"), ("bl-reenroll", "bl-autofix")):
+        W.set_marker(paths, 600, "x", other, NOW)
+        W.clear_marker(paths, mine)
+        assert paths.marker.exists()
+        W.set_marker(paths, 600, "x", mine, NOW + 1)
+        W.clear_marker(paths, mine)
+        assert not paths.marker.exists()
+
+
+def test_install_refuses_with_a_foreign_claim(tmp_path):
+    import shutil
+    import subprocess
+    sh = HERE.parent / "client" / "install.sh"
+    if not shutil.which("sh") or sys.platform != "darwin":
+        # install.sh stops at the macOS check on Linux, so check the guard text and run the extracted block
+        text = sh.read_text()
+        start = text.index('if [ "$SANDBOX_HEAL" = 1 ] && [ -f "$DBK/sandbox-healer.json" ]')
+        block = text[start:text.index("\nfi\n", start) + 4]
+        die = 'die() { echo "$*" >&2; exit 1; }\n'
+        for claim, rc in (('{"healer": "bin"}', 1), ('{"healer": "ledger"}', 0), ("junk", 1)):
+            d = tmp_path / ("h%d" % rc) / ".darkbloom"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "sandbox-healer.json").write_text(claim)
+            r = subprocess.run(["sh", "-c", die + block], env={"DBK": str(d), "SANDBOX_HEAL": "1", "PATH": os.environ["PATH"]},
+                               capture_output=True, text=True)
+            assert r.returncode == rc and (rc == 0 or ("refused" in r.stderr and len(r.stderr.strip().splitlines()) == 1))
