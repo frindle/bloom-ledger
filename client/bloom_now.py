@@ -253,6 +253,109 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
             "disks_online": None if not disks else all(x == "online" for x in disks)}
 
 
+WATCH_SAFE = re.compile(r"^/[A-Za-z0-9 ._/+@~,=-]{1,300}$")   # a path that goes into a plist unescaped
+MIN_GAP_S = 5.0                # two runs closer than this post once (WatchPaths plus StartInterval often fire together)
+THROTTLE_FILE = "ledger-now-last-run.json"
+OLD_THROTTLE_FILE = "now-last-run.json"   # the name before the ledger- prefix; moved once
+QUIET_S = 55.0                 # an unchanged status file does not post again until the last unchanged run is this old
+
+
+def watch_path(env=None, plist=P.SANDBOX_PLIST):
+    """The Sandbox agent's status.json to watch with launchd WatchPaths (the file sandbox_part reads), or None on a Mac
+    without the add-on or when the path has a character that would need escaping in a plist. The file need not exist yet:
+    a path from the agent's own LaunchAgent is returned even before it writes its first status. Read-only."""
+    try:
+        path, _ = P.resolve_sandbox_status(env, plist)
+        if path is None:
+            path = P.sandbox_plist_status(plist) if os.path.exists(os.path.expanduser(plist)) else None
+        text = str(path) if path is not None else ""
+    except Exception:  # noqa: BLE001
+        return None
+    return text if WATCH_SAFE.match(text) else None
+
+
+def _signature(path):
+    """The fields of the Sandbox agent's status.json that the ledger shows (mode, session, jobs running, slots, updating,
+    disks), as one string; None when the file cannot be read. Not the file's mtime or size and not its own timestamps: the
+    agent rewrites it about every 30 s, and a rewrite with the same figures is not a change."""
+    try:
+        d = json.loads(Path(path).read_text())
+        if not isinstance(d, dict):
+            return None
+        slots = _dict(d.get("slots"))
+        sl = {k: [_int(_dict(slots.get(k)).get("free"), 1000), _int(_dict(slots.get(k)).get("total"), 1000)] for k in ("linux", "macos")}
+        disks = [x.get("state") for x in d.get("disks") if isinstance(x, dict)] if isinstance(d.get("disks"), list) else []
+        return json.dumps([_s(d.get("mode"), 40), _s(d.get("session"), 40), _int(d.get("jobs_running"), 10 ** 6), sl,
+                           d.get("updating") is True, [x if isinstance(x, str) else None for x in disks]], sort_keys=True)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _migrate_throttle_file(home):
+    old, new = Path(home) / OLD_THROTTLE_FILE, Path(home) / THROTTLE_FILE
+    try:
+        if old.exists():
+            if not new.exists():
+                os.replace(old, new)
+            else:
+                old.unlink()
+    except OSError:
+        pass
+
+
+def changed_since_last_run(home, path):
+    """True when the Sandbox status file's signature now differs from the one the last run that went on recorded (a write
+    that landed while the run was going on, which launchd may not have reported). False when either is unknown."""
+    try:
+        _migrate_throttle_file(home)
+        was = json.loads((Path(home) / THROTTLE_FILE).read_text()).get("sig")
+    except (OSError, ValueError, AttributeError):
+        return False
+    now = _signature(path) if path else None
+    return was is not None and now is not None and now != was
+
+
+def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S, quiet=QUIET_S):
+    """True when this run should go on, False when it should stop. Two rules. A run within min_gap seconds of the last
+    run that went on stops, unless the Sandbox status file's signature (the fields the ledger shows, see
+    _signature) changed since, in which case it waits out the gap and goes on, so a real change is never lost, only held
+    for a few seconds. A run whose signature is unchanged stops when the last UNCHANGED run (the `tick` in the state file;
+    a run that went on because the signature changed does not move it) is under `quiet` seconds old, so the agent's
+    rewrite every 30 s with the same figures does not post, and a change-triggered run never makes the next 60 s interval
+    run skip (posts stay about a minute apart). With no status file
+    (no add-on) only the min_gap rule applies. The state is one small file in the client's home dir; a missing or bad one
+    means go on. Never raises."""
+    now = time.time() if now is None else now
+    _migrate_throttle_file(home)
+    f = Path(home) / THROTTLE_FILE
+    sig = _signature(path) if path else None
+    try:
+        last = json.loads(f.read_text())
+        at, was = float(last["at"]), last.get("sig")
+        tick = float(last["tick"]) if last.get("tick") is not None else at   # an old file has no tick: its run was the last
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        at, was, tick = None, None, None
+    changed = sig is not None and sig != was
+    if at is not None and 0 <= now - at < min_gap:
+        if sig is None or sig == was:
+            return False
+        sleep(min_gap - (now - at))
+        now = at + min_gap
+    elif tick is not None and 0 <= now - tick < quiet and sig is not None and sig == was:
+        return False
+    if at is not None and changed:
+        pass                                  # a change-triggered run: the quiet time still counts from the last unchanged run
+    else:
+        tick = now
+    try:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "tick": tick, "sig": sig}) + "\n")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+    return True
+
+
 PROVIDER_KEYS = {
     "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
     "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",
