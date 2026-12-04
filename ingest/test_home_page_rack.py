@@ -362,5 +362,5 @@ def test_status_page_has_the_sandbox_card_and_live_column():
     import bloom_web as W
     html = W.status_page()
     assert "<h2>Sandbox</h2>" in html and html.index("<h2>Macs</h2>") < html.index("<h2>Sandbox</h2>") < html.index("<h2>Alerts</h2>")
-    assert 'id="sbx-rows"' in html and "Live status" in html and "Linux slots" in html and "macOS slots" in html
+    assert 'id="sbx-rows"' in html and "Live data" in html and "Linux slots" in html and "macOS slots" in html
     assert "Jobs, 24 h" in html and "/v1/status/now" in html and "setInterval(loadLive, 15000)" in html

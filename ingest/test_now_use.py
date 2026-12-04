@@ -91,3 +91,22 @@ def test_busy_slots_count_when_the_agent_reports_no_jobs(tmp_path):
     # All slots free and no jobs: Idle.
     free = {"linux": {"free": 4, "total": 4}, "macos": {"free": 1, "total": 1}}
     assert post_use(tmp_path, {"jobs_running": 0, "status_age_s": 5, "slots": free}, sampler=3)["sandbox_jobs_now"] == 0
+
+
+def test_a_stale_reading_shows_no_jobs_or_slots(tmp_path):
+    # The agent stopped 15 min ago: its last slots (2 of 2 Linux busy) say nothing about now.
+    stale = {"state": "off", "status_age_s": 900, "jobs_running": None, "slots": {"linux": {"free": 0, "total": 2}}}
+    use = post_use(tmp_path, stale, sampler=0)
+    assert use["sandbox_jobs_now"] == 0
+    sn = use["sandbox_now"]
+    assert sn["jobs"] is None and sn["linux_used"] is None and sn["linux_total"] is None and sn["age_s"] == 900
+    use = post_use(tmp_path, {"jobs_running": 3, "status_age_s": 250, "slots": SLOTS}, sampler=1)
+    assert use["sandbox_jobs_now"] == 1 and use["sandbox_now"]["jobs"] is None and use["sandbox_now"]["macos_used"] is None
+
+
+def test_negative_numbers_count_as_missing(tmp_path):
+    sn = post_use(tmp_path, {"jobs_running": -3, "status_age_s": 5,
+                             "slots": {"linux": {"free": 1, "total": 2}, "macos": {"free": -5, "total": -2}}}, sampler=0)["sandbox_now"]
+    assert (sn["macos_used"], sn["macos_total"]) == (None, None)
+    assert sn["jobs"] == 1   # the one busy Linux slot; -3 is ignored
+    assert post_use(tmp_path, {"jobs_running": 2, "status_age_s": -1}, sampler=4)["sandbox_jobs_now"] == 4

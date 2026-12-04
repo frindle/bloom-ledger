@@ -203,10 +203,14 @@ def _num(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
+def _count(v):
+    return _num(v) and v >= 0
+
+
 def _used(slots, kind):
-    """(used, total) for one slot kind from {"free", "total"}; (None, None) when either number is missing."""
+    """(used, total) for one slot kind from {"free", "total"}; (None, None) when either number is missing or negative."""
     s = slots.get(kind) if isinstance(slots, dict) else None
-    if not isinstance(s, dict) or not _num(s.get("total")) or not _num(s.get("free")):
+    if not isinstance(s, dict) or not _count(s.get("total")) or not _count(s.get("free")):
         return None, None
     return max(0, int(s["total"] - s["free"])), int(s["total"])
 
@@ -214,19 +218,23 @@ def _used(slots, kind):
 def sandbox_now(snap):
     """{jobs, linux_used, linux_total, macos_used, macos_total, mode, age_s} from the snapshot's sandbox block; None for
     any part that is missing. used = total - free, never below 0. jobs is the larger of the agent's jobs_running and the
-    slots in use: the agent can report 0 jobs while its slots are busy, and busy slots are what the Sandbox page shows."""
+    slots in use: the agent can report 0 jobs while its slots are busy, and busy slots are what the Sandbox page shows.
+    jobs and the slot figures are given only for a fresh reading (an agent age known and at most SANDBOX_FRESH_S): an
+    older one says nothing about now. Negative numbers count as missing."""
     sb = snap.get("sandbox") if isinstance(snap, dict) else None
     sb = sb if isinstance(sb, dict) else {}
-    slots = sb.get("slots")
+    age = int(sb["status_age_s"]) if _count(sb.get("status_age_s")) else None
+    fresh = age is not None and age <= SANDBOX_FRESH_S
+    slots = sb.get("slots") if fresh else None
     lu, lt = _used(slots, "linux")
     mu, mt = _used(slots, "macos")
-    counts = [int(sb["jobs_running"])] if _num(sb.get("jobs_running")) else []
+    counts = [int(sb["jobs_running"])] if fresh and _count(sb.get("jobs_running")) else []
     if lu is not None or mu is not None:
         counts.append((lu or 0) + (mu or 0))
     return {"jobs": max(counts) if counts else None,
             "linux_used": lu, "linux_total": lt, "macos_used": mu, "macos_total": mt,
             "mode": sb["mode"] if isinstance(sb.get("mode"), str) and sb["mode"] else None,
-            "age_s": int(sb["status_age_s"]) if _num(sb.get("status_age_s")) else None}
+            "age_s": age}
 
 
 def use_for(db, mid, now, snap=None):
@@ -241,7 +249,7 @@ def use_for(db, mid, now, snap=None):
     sa = (snap or {}).get("sampler") if isinstance(snap, dict) else None
     jobs = sa.get("sandbox_jobs") if isinstance(sa, dict) else None
     live = sandbox_now(snap)
-    if live["jobs"] is not None and live["age_s"] is not None and live["age_s"] <= SANDBOX_FRESH_S:
+    if live["jobs"] is not None:   # only set for a fresh reading
         jobs = live["jobs"]
     return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
             "sandbox_jobs_now": int(jobs) if _num(jobs) else 0, "sandbox_now": live}

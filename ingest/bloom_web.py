@@ -163,7 +163,7 @@ def status_page():
     body = """<main><h1>Status</h1>
 <p id="overall" class="meta" role="status" aria-live="polite"><span class="bl-skel" style="display:inline-block;width:14rem">&nbsp;</span></p>
 <section class="bl-panel"><h2>Macs</h2><div style="overflow-x:auto"><table id="macs" style="width:100%%;min-width:40rem">
-<thead><tr><th scope="col">Mac</th><th scope="col">State</th><th scope="col">Live status</th><th scope="col">Last data</th><th scope="col">Files</th><th scope="col">What to do</th></tr></thead><tbody id="rows"></tbody></table></div>
+<thead><tr><th scope="col">Mac</th><th scope="col">State</th><th scope="col">Live data</th><th scope="col">Last data</th><th scope="col">Files</th><th scope="col">What to do</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p id="none" class="note" hidden>No Macs yet. <a href="/setup">Add a Mac</a> or use Machines in the header.</p></section>
 <section class="bl-panel"><h2>Sandbox</h2><div style="overflow-x:auto"><table id="sbx" style="width:100%%;min-width:40rem">
 <thead><tr><th scope="col">Mac</th><th scope="col">Mode</th><th scope="col">Jobs running</th><th scope="col">Linux slots</th><th scope="col">macOS slots</th><th scope="col">Updated</th><th scope="col">Jobs, 24 h</th></tr></thead><tbody id="sbx-rows"></tbody></table></div>
@@ -186,7 +186,7 @@ function renderSandbox(d){
   var ms = d.machines || [];
   ms.forEach(function(m){
     var sn = (m.use && m.use.sandbox_now) || {}, tr = document.createElement("tr");
-    var jobs = sn.jobs != null ? sn.jobs : (m.use ? m.use.sandbox_jobs_now : null);
+    var jobs = m.use ? m.use.sandbox_jobs_now : null;
     tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(td(sn.mode || "n/a")); tr.appendChild(td(jobs == null ? "n/a" : String(jobs)));
     tr.appendChild(td(slots(sn.linux_used, sn.linux_total))); tr.appendChild(td(slots(sn.macos_used, sn.macos_total)));
     tr.appendChild(td(m.age_s != null ? "updated " + ago(m.age_s) : "n/a"));
@@ -195,11 +195,11 @@ function renderSandbox(d){
   });
   $("sbx-none").hidden = ms.length > 0;
 }
-function loadLive(){ api("GET", "/v1/status/now").then(function(r){ if (r.status !== 200) return; LIVE = {}; (r.body.machines || []).forEach(function(m){ LIVE[m.machine_id] = m; }); renderSandbox(r.body); if (LAST) render(LAST); }).catch(function(){}); }
+function loadLive(){ api("GET", "/v1/status/now").then(function(r){ if (r.status !== 200) return; LIVE = {}; (r.body.machines || []).forEach(function(m){ LIVE[m.machine_id] = m; }); renderSandbox(r.body); if (LAST) render(LAST, true); }).catch(function(){}); }
 var LAST = null;
-function render(s){
+function render(s, keepErr){
   LAST = s;
-  $("err").textContent = "";
+  if (!keepErr) $("err").textContent = "";
   $("overall").textContent = s.overall.text;
   var rows = $("rows"); rows.textContent = "";
   s.machines.forEach(function(m){
