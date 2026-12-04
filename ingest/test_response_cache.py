@@ -27,7 +27,7 @@ def fixed_time(monkeypatch):
     monkeypatch.setattr(SV, "time", fake)
 
 
-def seed(web):
+def seed(web):  # noqa: F811
     web("POST", "/v1/status/now", STATUS, "mac1-token")
     web.db.execute("INSERT INTO objects (machine_id, kind, sha256, bytes, received_at, day) VALUES ('mac1', 'archive-run', 'ab', 1, ?, '2027-01-01')", (T - 100,))
     web.db.commit()
