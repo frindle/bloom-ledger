@@ -92,6 +92,7 @@ def test_endpoint_needs_a_token_keeps_latest_and_marks_stale(web):  # noqa: F811
     assert m["machine_id"] == "mac1" and m["status"]["darkbloom"]["state"] == "idle" and m["stale"] is False
     assert m["today"]["earned_micro"] == 0
     web.db.execute("UPDATE machine_now SET received_at = received_at - 500")
+    web.db.commit()
     assert json.loads(web("GET", "/v1/status/now")[2])["machines"][0]["stale"] is True
 
 

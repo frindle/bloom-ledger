@@ -120,6 +120,18 @@ class _SnapshotConn(sqlite3.Connection):
         pass
 
 
+def ensure_books_tables(db):
+    """Create the tables a read-only books build would otherwise create itself (a write a read snapshot cannot do). Hold DB_LOCK."""
+    AX.create_schema(db)
+    AE.create_entries_table(db)
+    ACF.create_settings_table(db)
+    SPD.create_table(db)
+    MPR.create_table(db)
+    db.execute(NOW.SCHEMA)
+    SH._ready(db)
+    db.commit()
+
+
 @contextlib.contextmanager
 def books_reader(db):
     """A connection of its own for the books exports (tally, invoice, withdrawals) that reads one snapshot without DB_LOCK.
@@ -140,6 +152,52 @@ def books_reader(db):
         conn.close()   # never wrote: closing ends the read transaction
 
 
+class ResponseCache:
+    """Finished GET answers kept for a few seconds, keyed on the full path and query. Any settings-style write bumps `gen` (every answer
+    is dropped); a status post bumps `status_gen` (status and live answers only), so the menu-bar view never lags a fresh row.
+    A key made under an older generation is never read again, so an answer built across a write is not served after it."""
+    TTL = 10.0
+
+    def __init__(self, clock=time.monotonic):
+        self._d, self._lock, self._clock = {}, threading.Lock(), clock
+        self.gen = self.status_gen = 0
+
+    def get(self, path, status_dep, build):
+        key = (path, self.gen, self.status_gen if status_dep else 0)
+        t = self._clock()
+        with self._lock:
+            hit = self._d.get(key)
+        if hit is not None and t - hit[0] <= self.TTL:
+            return hit[1]
+        val = build()
+        with self._lock:
+            if len(self._d) > 64:
+                self._d.clear()
+            self._d[key] = (t, val)
+        return val
+
+    def bumped(self, path):
+        if path == "/v1/status/now":
+            self.status_gen += 1
+        elif path != "/v1/objects":
+            self.gen += 1
+
+
+def warm_books(db, stop):
+    """Fill the frozen-day store with every closed day, once at start and again just after each UTC midnight, on a read snapshot
+    of its own. Nothing waits on it: a request that arrives first builds what it needs the same way and the store keeps it."""
+    while not stop.is_set():
+        try:
+            with DB_LOCK:
+                ensure_books_tables(db)
+            with books_reader(db) as rdb:
+                INV.build_invoice_months(rdb, time.time())
+        except Exception as e:   # a warm-up is a convenience; never take the server down
+            log("books warm-up failed: %s" % type(e).__name__)
+        now = time.time()
+        stop.wait(86400 - now % 86400 + 120)
+
+
 def log(msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}", flush=True)
 
@@ -157,6 +215,36 @@ class Handler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+
+    def snapshot(self, build):
+        """build(db) on a read snapshot of its own, never under DB_LOCK (the first call makes the tables a read would create).
+        If the snapshot cannot do something the builder needs (a write), that one build runs under the lock on the shared connection."""
+        srv = self.server
+        if not getattr(srv, "tables_ready", False):
+            with DB_LOCK:
+                ensure_books_tables(srv.db)
+            srv.tables_ready = True
+        try:
+            with books_reader(srv.db) as rdb:
+                return build(rdb)
+        except sqlite3.OperationalError:
+            with DB_LOCK:
+                return build(srv.db)
+
+    def cached(self, build, status_dep=False):
+        """Send build() -> (code, content type, body bytes) through the 10 s answer cache of this server."""
+        cache = self.server.__dict__.setdefault("resp_cache", ResponseCache())
+        code, ctype, data = cache.get(self.path, status_dep, build)
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    @staticmethod
+    def as_json(obj, code=200):
+        return code, "application/json", json.dumps(obj, sort_keys=True).encode()
 
     def reply(self, code, obj, headers=None):
         data = json.dumps(obj, sort_keys=True).encode()
@@ -423,13 +511,15 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             period = (q.get("period") or ["month"])[0]
             machine = (q.get("machine") or [None])[0] or None
-            with DB_LOCK:
-                today = (q.get("today") or [ACF.utc_today()])[0]
-                AX.create_schema(self.server.db)
-                try:
-                    self.reply(200, AS.build(self.server.db, today, period, machine))
-                except ValueError:
-                    self.reply(400, {"error": "bad period or date"})
+            today = (q.get("today") or [ACF.utc_today()])[0]
+            with DB_LOCK:   # only the table setup; the tally runs on a read snapshot of its own, so ingest never waits behind it
+                ensure_books_tables(self.server.db)
+            try:
+                with books_reader(self.server.db) as rdb:
+                    body = AS.build(rdb, today, period, machine)
+                self.reply(200, body)
+            except ValueError:
+                self.reply(400, {"error": "bad period or date"})
         elif self.path.split("?", 1)[0] == "/v1/accounting/day":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             date = (q.get("date") or [""])[0]
@@ -459,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] in ("/v1/tally/monthly", "/v1/tally/months"):
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = TL.tally_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -470,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] in ("/v1/invoice/monthly", "/v1/invoice/months"):
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = INV.invoice_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -481,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] == "/v1/withdrawals":
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = WD.withdrawals_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -491,36 +581,19 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] == "/v1/earnings/series":
-            with DB_LOCK:
-                AX.create_schema(self.server.db)
-                code, ctype, data = ES.series_response(self.server.db, self.path)
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
+            self.cached(lambda: self.snapshot(lambda db: ES.series_response(db, self.path)))
         elif self.path.split("?", 1)[0] == "/v1/earnings/machines":
-            with DB_LOCK:
-                AX.create_schema(self.server.db)
-                code, ctype, data = EM.machines_response(self.server.db, self.path)
-            self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-store")
-            self.end_headers()
-            self.wfile.write(data)
+            self.cached(lambda: self.snapshot(lambda db: EM.machines_response(db, self.path)))
         elif self.path in ("/", "/index.html", "/log"):
             self.send_html(DASHBOARD.read_bytes() if self.path == "/log" else PG.render_page())
         elif self.path == "/v1/alerts":
-            with DB_LOCK:
-                self.reply(200, AL.evaluate_alerts(self.server.db, time.time()))
+            self.cached(lambda: self.snapshot(lambda db: self.as_json(AL.evaluate_alerts(db, time.time()))))
         elif self.path == "/v1/live":
-            now = time.time()
-            with DB_LOCK:
-                AX.create_schema(self.server.db)
-                mac = LV.mac_view(self.server.db, now)
-            self.reply(200, LV.live(ROOT, mac, now))
+            def build_live():
+                now = time.time()
+                mac = self.snapshot(lambda db: LV.mac_view(db, now))
+                return self.as_json(LV.live(ROOT, mac, now))
+            self.cached(build_live, status_dep=True)
         elif self.path.split("?", 1)[0] == "/v1/ssd":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             try:
@@ -531,18 +604,18 @@ class Handler(BaseHTTPRequestHandler):
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
                 self.reply(200, SSD.view(self.server.db, ids, time.time(), days))
         elif self.path == "/v1/status/now":
-            with DB_LOCK:
+            def build_status():
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
                 now = time.time()
-                AX.create_schema(self.server.db)
                 today = ACF.utc_today()
-                self.reply(200, NOW.view(self.server.db, now, ids, MPR.list_profiles(self.server.db), today,
-                                         ACF.effective_settings(self.server.db, today)["values"]))
+                return self.snapshot(lambda db: self.as_json(NOW.view(db, now, ids, MPR.list_profiles(db), today,
+                                                                      ACF.effective_settings(db, today)["values"])))
+            self.cached(build_status, status_dep=True)
         elif self.path == "/v1/fleet/shadow":
-            with DB_LOCK:
+            def build_shadow():
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
-                AX.create_schema(self.server.db)
-                self.reply(200, SH.summary(self.server.db, time.time(), ids, MPR.names(self.server.db)))
+                return self.snapshot(lambda db: self.as_json(SH.summary(db, time.time(), ids, MPR.names(db))))
+            self.cached(build_shadow)
         elif self.path == "/v1/settings/pins":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
@@ -616,6 +689,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
 
     def do_POST(self):
+        try:
+            self.do_POST_inner()
+        finally:   # after the write, so no answer built before it is served again
+            self.server.__dict__.setdefault("resp_cache", ResponseCache()).bumped(self.path.split("?", 1)[0])
+
+    def do_POST_inner(self):
         if self.key_gate():
             return
         if self.post_new():
@@ -971,6 +1050,7 @@ def main():
     if IFX.config() is not None:
         log("influx copy on: %s" % urllib.parse.urlsplit(IFX.config()["url"]).netloc)
         threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()
+    threading.Thread(target=warm_books, args=(db, stop), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.db = db
     log(f"listening on :{PORT}, data {ROOT}")

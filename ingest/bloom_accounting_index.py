@@ -22,6 +22,7 @@ _DDL = (
     " usage_s REAL, dbk_cpu_ms INTEGER, dbk_cpu_mj INTEGER, dbk_gpu_ms INTEGER, sbx_cpu_ms INTEGER, sbx_cpu_mj INTEGER,"
     " sbx_gpu_ms INTEGER, own_cpu_ms INTEGER, own_cpu_mj INTEGER, own_gpu_ms INTEGER, sys_gpu_ms INTEGER, cpu_mj INTEGER,"
     " gpu_mj INTEGER, dbk_local INTEGER, heavy_procs TEXT, PRIMARY KEY (machine_id, ts))",
+    "CREATE INDEX IF NOT EXISTS power_minutes_ts ON power_minutes (ts)",   # day/month reads span every machine; the key leads with machine_id
     "CREATE TABLE IF NOT EXISTS sandbox_bridge (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, jobs INTEGER NOT NULL,"
     " PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS net_bridge (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, gpu_bytes_in INTEGER,"

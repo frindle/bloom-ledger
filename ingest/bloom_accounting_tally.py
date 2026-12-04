@@ -114,9 +114,15 @@ def _entry_row(e, bp):
             "deductible_cents": amt["expensed_micro"] // 10000, "effect": effect}
 
 
-def build_month(db, month, now, today=None):
+def build_month(db, month, now, today=None, store=None):
     """The tally dict for `month` (YYYY-MM); ValueError for a malformed month. `now` is epoch seconds, `today` the
-    YYYY-MM-DD the tax report truncates fixed costs at (default the real date)."""
+    YYYY-MM-DD the tax report truncates fixed costs at (default the real date). `store` is the frozen-day store of
+    RP.day_rows_multi (default: the process-wide one for a database file)."""
+    return build_month_rows(db, month, now, today, store)[0]
+
+
+def build_month_rows(db, month, now, today=None, store=None):
+    """(tally, all-machine day rows of the month): build_month plus the rows, for callers that need them too."""
     if not MONTH_RE.match(month):
         raise ValueError("bad month")
     today = today or CF.utc_today()
@@ -137,11 +143,15 @@ def build_month(db, month, now, today=None):
     ids = _machine_ids(db, lo, hi, settings, [mkey(e) for e in entries])
     # Month totals exactly as the tax report computes them (all machines).
     cost = RP.minute_costs(settings)   # one price per minute for the all-machines pass and each machine's
-    agg = TX.month_shares(y, RP.day_rows(db, day_tz, start, end, None, settings, cost), settings)[month]
+    # One pass over the month's minutes for all machines and each machine; days that closed long ago come from the frozen-day store.
+    by_machine = RP.day_rows_multi(db, day_tz, start, end, sorted(set(ids) | {m["id"] for m in settings.get("machines") or [] if m.get("id")}),
+                                   settings, cost, store, frozen_before=now - RP.GRACE_S)
+    day_rows = by_machine[None]
+    agg = TX.month_shares(y, day_rows, settings)[month]
     pre = TX.pre_tracking_micro(db, start, month + "-31", settings.get("m4_in_service_date"))
     agg["income_micro"] += pre
     records = {m["id"]: m for m in settings.get("machines") or []}
-    own = {mid: TX.own_month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
+    own = {mid: TX.own_month_shares(y, by_machine.get(mid, []), settings)[month]
            for mid in sorted(set(ids) | set(records))}
     mshares = {mid: {month: s} for mid, s in own.items()}
     fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares)[month]
@@ -199,7 +209,7 @@ def build_month(db, month, now, today=None):
     digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     totals = {c: (None if None in cols[c].values() else sum(cols[c].values())) for c in COLUMNS}
     return {"schema_version": SCHEMA_VERSION, "month": month, "timezone": day_tz, "day_boundary": CONVENTION, "rounding": ROUNDING,
-            "generated_at": P.utc_iso(now), "final": final, "hash": digest, "totals": totals, **body}
+            "generated_at": P.utc_iso(now), "final": final, "hash": digest, "totals": totals, **body}, day_rows
 
 
 def account_block(db, lo, hi, contribs):
