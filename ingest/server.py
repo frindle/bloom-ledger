@@ -81,6 +81,7 @@ import bloom_migrate as MIG  # noqa: E402
 import bloom_auth as AU  # noqa: E402
 import bloom_api_keys as AK  # noqa: E402
 import bloom_pushover as PO  # noqa: E402
+import bloom_sandbox_alerts as SWA  # noqa: E402
 import bloom_web as WEB  # noqa: E402
 import bloom_status as ST  # noqa: E402
 import bloom_integrations as IG  # noqa: E402
@@ -908,8 +909,9 @@ def scheduler(db, stop):
                     req = urllib.request.Request(WEBHOOK, data=json.dumps({"alerts": alerts}).encode(),
                                                  headers={"Content-Type": "application/json"}, method="POST")
                     urllib.request.urlopen(req, timeout=15).close()
-                PO.push_new_alerts(ROOT, last_alerts, alerts, PUSHOVER_TOKEN, PUSHOVER_USER, log=log)
+                PO.push_new_alerts(ROOT, last_alerts, [a for a in alerts if a.get("alert") != SWA.KIND], PUSHOVER_TOKEN, PUSHOVER_USER, log=log)
                 last_alerts = keys
+            SWA.tick(db, ROOT, now, PUSHOVER_TOKEN, PUSHOVER_USER, log=log, lock=DB_LOCK)   # its own pushes: once per alert/code, repeat, cleared
             sent = daily_push_tick(db)
             if sent:
                 log(f"daily push sent for {sent}")
