@@ -1,7 +1,6 @@
 """BloomGauge mode: the two remote actions, the kept mode, the re-apply rule, the health report and the pages that show it.
 BloomGauge's own agent tool is replaced by a stand-in module; every figure here is made up."""
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
