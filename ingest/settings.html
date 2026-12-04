@@ -886,7 +886,7 @@
     if (g.blocked) say.push(g.blocked + (g.blocked === 1 ? " model is" : " models are") + " blocked by switch rules.");
     const link = ((m.screen || {}).links || [])[0];
     for (const t of say) {
-      const p = document.createElement("p"); p.className = "note gauge-warn"; p.textContent = t + " ";
+      const p = document.createElement("p"); p.className = "note gauge-warn"; p.appendChild(document.createTextNode(t + " "));
       if (link) { const a = document.createElement("a"); a.href = link.href; a.textContent = "Fix it in BloomGauge (" + link.label + ")"; p.appendChild(a); }
       box.appendChild(p);
     }
