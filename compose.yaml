@@ -35,6 +35,8 @@ services:
       BLOOM_INFLUX_BUCKET: ${BLOOM_INFLUX_BUCKET:-}
       BLOOM_DIGEST_URL: ${BLOOM_DIGEST_URL:-}         # optional digest lines; token file: secrets/digest_token
       BLOOM_DIGEST_TZ: ${BLOOM_DIGEST_TZ:-}
+      BLOOM_SSD_ALERT_GB: ${BLOOM_SSD_ALERT_GB:-}     # SSD writes alert limit, GB per rolling 24 h (default 500)
+      BLOOM_SSD_LEASE_END: ${BLOOM_SSD_LEASE_END:-}
       BLOOM_ACCESS_TEAM_DOMAIN: ${BLOOM_ACCESS_TEAM_DOMAIN:-}
       BLOOM_ACCESS_AUD: ${BLOOM_ACCESS_AUD:-}
       BLOOM_KEYS: /keys

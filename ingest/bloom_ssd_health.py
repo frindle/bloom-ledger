@@ -120,20 +120,29 @@ def projection(span, latest, bytes_per_day, fleet=None, capacity_bytes=None):
     return out
 
 
-def warnings(latest, proj):
-    """The reasons this Mac's SSD needs a look (an empty list means none)."""
+def hard_warnings(latest):
+    """[(code, text)] for what the drive itself reports as trouble: the critical warning flag, media errors, a spare close to
+    its threshold, WEAR_WARN% or more used. No projection here: that is an estimate, not the drive's own word."""
     if not latest:
         return []
     out = []
     if latest.get("critical_warning"):
-        out.append("SSD critical warning flag set")
+        out.append(("critical", "SSD critical warning flag set"))
     if latest.get("media_errors"):
-        out.append("SSD media errors: %d" % latest["media_errors"])
+        out.append(("media", "SSD media errors: %d" % latest["media_errors"]))
     sp, th = latest.get("available_spare"), latest.get("available_spare_threshold")
     if sp is not None and th is not None and sp < 100 and sp < th + SPARE_MARGIN:   # a full spare is never a warning, even when the drive's threshold is 99
-        out.append("SSD spare %d%% close to its %d%% threshold" % (sp, th))
+        out.append(("spare", "SSD spare %d%% close to its %d%% threshold" % (sp, th)))
     if (latest.get("percentage_used") or 0) >= WEAR_WARN:
-        out.append("SSD %d%% worn" % latest["percentage_used"])
+        out.append(("worn", "SSD %d%% worn" % latest["percentage_used"]))
+    return out
+
+
+def warnings(latest, proj):
+    """The reasons this Mac's SSD needs a look (an empty list means none)."""
+    if not latest:
+        return []
+    out = [t for _c, t in hard_warnings(latest)]
     if proj and proj.get("days_to_100") is not None and proj["days_to_100"] < HORIZON_DAYS:
         out.append("SSD projected 100%% worn in %d days%s" % (proj["days_to_100"], " (estimate from other Macs' wear)" if proj.get("basis") == "fleet" else ""))
     return out
@@ -193,4 +202,84 @@ def overview(db, machine_id, now):
     rates = {"today_gb": out["gb_today"], "gb_per_day_7": out["gb_per_day_7"], "gb_per_day_30": out["gb_per_day_30"]}
     out.update(health=health, projection=proj, warnings=warnings(latest, proj),
                forecast=forecast(proj, latest, rate, now, lease_ends().get(machine_id), rates))
+    return out
+
+
+# ---- push alerts: an SSD written far too much (something writing nonstop), or the drive reporting trouble ----
+
+ALERT_GB = 500            # BLOOM_SSD_ALERT_GB: more than this written to a Mac's internal SSD in any rolling 24 h is an alert
+VERY_HIGH_X = 3           # a second alert, ssd-writes-very-high, while the 24 h figure is past this many times the limit
+HEALTH_FRESH_S = 7 * S.DAY   # a Mac that sent no SSD sample in this long gets no health alert from an old reading
+
+
+def alert_limits(env=None):
+    """(default GB, {machine_id: GB}) from BLOOM_SSD_ALERT_GB: "250", or "250,machine_id=400,machine_id=300" (per-Mac
+    limits; any part that is not a number above 0 is ignored). Unset or unreadable: ALERT_GB for every Mac."""
+    raw = str(os.environ.get("BLOOM_SSD_ALERT_GB", "") if env is None else env)
+    default, per = ALERT_GB, {}
+    for part in raw.split(","):
+        mid, eq, val = part.strip().rpartition("=") if "=" in part else ("", "", part.strip())
+        try:
+            gb = float(val)
+        except ValueError:
+            continue
+        if not gb > 0 or gb != gb or gb == float("inf"):
+            continue
+        if eq:
+            if mid.strip():
+                per[mid.strip()] = gb
+        else:
+            default = gb
+    return default, per
+
+
+def written_between(db, machine_id, lo, hi):
+    """Bytes written to the Mac's internal SSD between `lo` and `hi` (epoch seconds), from the samples: a piece between two
+    samples that is only partly inside counts in proportion to time, as on the page. None when no sample falls inside."""
+    S.ensure(db)
+    rows = [tuple(r) for r in db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ?"
+                                          " AND sampled_at > ? AND sampled_at <= ? ORDER BY sampled_at", (machine_id, lo, hi))]
+    if not rows:
+        return None
+    prev = db.execute("SELECT sampled_at, boot, bytes_written FROM ssd_samples WHERE machine_id = ? AND sampled_at <= ?"
+                      " ORDER BY sampled_at DESC LIMIT 1", (machine_id, lo)).fetchone()
+    total = 0.0
+    for t0, t1, n in S.pieces(([tuple(prev)] if prev else []) + rows):
+        a, b = max(t0, lo), min(t1, hi)
+        if b > a:
+            total += n * (b - a) / (t1 - t0)
+    return int(round(total))
+
+
+def _gb(n):
+    return ("%.1f" % n).rstrip("0").rstrip(".") if n < 10 else "%d" % round(n)
+
+
+def alerts(db, now, env=None):
+    """[{"alert", "machine_id", "level", "text", ...}] for every Mac with SSD trouble now. Each condition is its own alert
+    with a fixed level, so an alert only opens (and pushes) or closes: a condition that eases never pushes again.
+    ssd-writes-high: more than its limit (alert_limits) written in the last 24 h. Closes once the rolling 24 h is under it.
+    ssd-writes-very-high: alongside it, while the 24 h figure is past VERY_HIGH_X times the limit (a worse runaway).
+    ssd-health: one per trouble the drive itself reports (hard_warnings; level is its code) from a sample in the last
+      HEALTH_FRESH_S. The wear projection is left to the page and the digest."""
+    S.ensure(db)
+    default, per = alert_limits(env)
+    out = []
+    for (mid,) in db.execute("SELECT DISTINCT machine_id FROM ssd_samples ORDER BY machine_id").fetchall():
+        limit = per.get(mid, default)
+        day = written_between(db, mid, now - S.DAY, now)
+        if day is not None and day > limit * 1e9:
+            hour = written_between(db, mid, now - 3600, now) or 0
+            gb, gb_h = day / 1e9, hour / 1e9
+            base = {"machine_id": mid, "gb_24h": round(gb, 1), "gb_1h": round(gb_h, 1), "limit_gb": limit}
+            what = "SSD wrote %s GB in the last 24 h (alert above %s GB), %s GB of it in the last hour." % (_gb(gb), _gb(limit), _gb(gb_h))
+            look = " If it is still climbing, something is writing nonstop: on that Mac, Activity Monitor > Disk, sort by Bytes Written."
+            out.append(dict(base, alert="ssd-writes-high", level="high", text=what + look))
+            if gb > VERY_HIGH_X * limit:
+                out.append(dict(base, alert="ssd-writes-very-high", level="very-high",
+                                text=what + " That is more than %d times the limit." % VERY_HIGH_X + look))
+        _first, latest = first_and_latest(db, mid)
+        if latest and now - latest["sampled_at"] <= HEALTH_FRESH_S:
+            for code, text in hard_warnings(latest):
+                out.append({"alert": "ssd-health", "machine_id": mid, "level": code, "text": text + ". Check AppleCare."})
     return out

@@ -121,6 +121,7 @@
       : `${who}'s last ring snapshot is ${ago(a.age_s)} old. Run the archive before the ring rolls off.`;
     if (a.alert === "runaway-process") return `${a.level === "alert" ? "ALERT" : "Note"}: ${who}: ${a.text}`;
     if (a.alert === "settings-restore-failed") return a.text;
+    if (String(a.alert).indexOf("ssd-") === 0) return a.text;
     if (a.alert === "settings-drift") return a.text + (a.fix ? ` To put it back, run: ${a.fix}` : "");
     return `${who}: ${a.alert}`;
   }
