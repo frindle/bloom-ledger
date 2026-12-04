@@ -227,7 +227,7 @@ def test_panel_shows_mode_buttons_and_each_warning_with_the_fix_link(tmp_path):
     box = next(n for n in D.walk(res["dom"]) if n["class"] == "mac-panel")
     notes = [n["text"] for n in D.walk(box) if "gauge-warn" in (n["class"] or "")]
     assert len(notes) == 3
-    assert any(AGENT_OFF in t for t in notes) and any("2 of 5 models in plan." in t for t in notes) and any("3 models are blocked by switch rules." in t for t in notes)
+    assert any(AGENT_OFF in t for t in notes) and any("2 of 5 models in plan." in t for t in notes) and any("3 models are blocked by switch rules." in t for t in notes), notes
     assert sum(1 for n in D.walk(box) if n["tag"] == "a" and n.get("attrs", {}).get("href") == "vnc://192.0.2.10") >= 3
     mode = next(n for n in D.walk(box) if "gauge-mode" in (n["class"] or ""))
     assert "Auto" in mode["text"] and "Manual" in mode["text"] and "Now: Auto." in mode["text"]
