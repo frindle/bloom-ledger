@@ -15,8 +15,15 @@ A Mac that serves more than one model is priced at its best-paid model (serving_
 never switches it: `darkbloom switch` replaces everything the Mac serves, and the target is always one model. The same
 goes for a Mac whose Darkbloom autopilot is on, and for one where BloomGauge's Manager is choosing or did not clearly say
 it is off (switch_block). Shadow mode (bloom_shadow) uses these same functions.
+
+The fleet: Darkbloom's medians already include our own Macs, so the Mac-by-Mac pick can herd several of them onto one
+model and earn less than spreading them. target() and attach() therefore run bloom_fleet_plan.plan() over the latest
+status of every Mac the ledger has and, for a Mac the ledger may move, use the plan's pick instead of choose()'s (the plan
+keeping a Mac where it is means no target). A Mac that shares no model with another of ours gets exactly choose()'s pick.
+The per-Mac numbers stay Darkbloom's medians; `advice.fleet` carries the plan's expected rate for the pick, after sharing.
 """
 import hashlib
+import json
 import re
 
 import bloom_fleet_control as FC
@@ -237,8 +244,20 @@ def _eta(match, mode, stale, status, blocked):
     return e("waiting", "Switches at this Mac's next check, once it is idle.")
 
 
-def advise(status, described, net, mode="off", stale=False):
-    """(advice, target): the `advice` block for one Mac and, when it should be switched now, {"models", "why", "need_gb"}."""
+def _fleet_pick(cands, current, fleet, best, held):
+    """(candidate, held) after the fleet plan: its pick if it names a candidate row, else what choose() said."""
+    models = fleet.get("models") or []
+    if set(models) == set(current) and current:
+        rows = [c for c in cands if c["model"] in current and c["micro_per_day"] is not None]
+        return (max(rows, key=lambda c: c["micro_per_day"]), None) if rows else (best, held)
+    row = next((c for c in cands if len(models) == 1 and c["model"] == models[0]), None)
+    return (row, None) if row else (best, held)
+
+
+def advise(status, described, net, mode="off", stale=False, fleet=None):
+    """(advice, target): the `advice` block for one Mac and, when it should be switched now, {"models", "why", "need_gb"}.
+    `fleet` is this Mac's entry from bloom_fleet_plan.plan() (None: choose the Mac's model on its own). With it the pick is
+    the plan's: it may be a model other than the best-paid one, and a plan that keeps the Mac where it is gives no target."""
     status = status if isinstance(status, dict) else {}
     current = serving(status)
     chip, local = chip_of(status, described), local_models(status)
@@ -250,7 +269,7 @@ def advise(status, described, net, mode="off", stale=False):
         names.setdefault(m, (catalog.get(m) or {}).get("name") or m)
     shown = [c for i, c in enumerate(cands) if i < MAX_CANDIDATES or c["model"] in current]
     out = {"current": current, "recommended": [], "match": None, "names": names, "why": None, "gain_micro_per_day": None,
-           "basis": "network", "candidates": shown, "control": mode, "chip": chip}
+           "basis": "network", "candidates": shown, "control": mode, "chip": chip, "fleet": None}
 
     def done(why, target=None, blocked=None):
         out["why"] = why
@@ -263,6 +282,11 @@ def advise(status, described, net, mode="off", stale=False):
         return done("This Mac's chip is not known yet. Update its client, or put the chip (for example \"M4 Max\") in its"
                     " description in Settings.")
     best, held = choose(cands, current, net.get("capacity"))
+    alone_pick = best
+    if best is not None and fleet:
+        best, held = _fleet_pick(cands, current, fleet, best, held)
+        out["fleet"] = {"micro_per_day": fleet.get("rate_micro"), "gain_micro": fleet.get("fleet_gain_micro"),
+                        "peers": fleet.get("peers")}
     who, span = short_chip(chip) + " Macs", period_text(net.get("earnings"))
     if best is None:
         return done("No model has earnings from at least %d %s %s that also fits this Mac%s."
@@ -271,8 +295,19 @@ def advise(status, described, net, mode="off", stale=False):
     def pays(c):
         return "%s pays %s a median %s a day (%d Macs %s)" % (names[c["model"]], who, usd(c["micro_per_day"]), c["machines"], span)
 
+    def spread(text):
+        """The sentence that says the pick is the fleet plan's, when it is not the one-Mac pick."""
+        if not fleet or alone_pick is None or alone_pick["model"] == best["model"]:
+            return text
+        peers = (fleet.get("planned") or {}).get(alone_pick["model"], 0)
+        return "%s Spreads the fleet: %d of our Macs would serve %s, so %s%s." % (
+            text, peers, names[alone_pick["model"]], "this Mac keeps " if best["model"] in current else "it moves to ",
+            names[best["model"]]) + (" Expected %s a day after sharing." % usd(fleet.get("rate_micro")) if fleet.get("rate_micro") else "")
+
     if best["model"] in current:
         out["recommended"], out["match"] = list(current), True
+        if fleet and alone_pick["model"] != best["model"]:
+            return done(spread(pays(best) + "."))
         if held:
             return done("%s. %s pays %s, too little more to be worth a move." % (pays(best), names[held["model"]], usd(held["micro_per_day"])))
         skipped = next((c for c in cands if c["micro_per_day"] is not None and c["micro_per_day"] > best["micro_per_day"]
@@ -289,6 +324,7 @@ def advise(status, described, net, mode="off", stale=False):
         why = "%s. No %s reported earnings on %s %s." % (pays(best), who, " or ".join(names[m] for m in current), span)
     else:
         why = pays(best) + ". This Mac is not serving a model now."
+    why = spread(why)
     block = switch_block(status) if mode == "auto" else None
     target = None
     if mode == "auto" and not stale and not block and best["need_gb"]:
@@ -305,15 +341,63 @@ def described_for(db, machine_id):
         return None
 
 
+def _stamp(db, skip, now):
+    """[(machine_id, status, described, stale)] for every Mac the ledger has a fresh status for, from machine_now."""
+    import bloom_now_store as NOW
+    db.execute(NOW.SCHEMA)
+    names = {}
+    try:
+        import bloom_machine_profiles as MPR
+        names = {m: p.get("model") for m, p in MPR.list_profiles(db).items()}
+    except Exception:   # noqa: BLE001 - a missing description only means the chip must come from the Mac
+        pass
+    out = []
+    for mid, at, raw in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now"):
+        try:
+            st = json.loads(raw)
+        except ValueError:
+            continue
+        if mid not in skip and isinstance(st, dict):
+            out.append((mid, st, names.get(mid), now - at > NOW.STALE_S))
+    return out
+
+
+def fleet_mac(machine_id, status, described, net, movable, current=None):
+    """One Mac as bloom_fleet_plan.plan() takes it. `current`: the models to treat it as serving (default: what it reports)."""
+    current = serving(status) if current is None else list(current)
+    chip = chip_of(status, described)
+    total = (status.get("memory") or {}).get("total_gb")
+    cands = candidates(chip, net, total, local_models(status), current) if chip and net.get("earnings") else []
+    return {"machine_id": machine_id, "chip": chip, "current": current, "candidates": cands, "movable": bool(movable and chip)}
+
+
+def fleet_plan(items, net, modes):
+    """The fleet plan for [(machine_id, status, described, stale)], `modes` being FC.modes(db). A Mac is movable when it
+    would get a target today: fresh, opted in, set to auto and not switch_block'd. A stale Mac is not serving, so it is left out."""
+    import bloom_fleet_plan as FP
+    if not net.get("ok") or not net.get("earnings"):
+        return {}
+    macs = []
+    for mid, st, described, stale in items:
+        if stale or not isinstance(st, dict):
+            continue
+        auto = FC.enabled_on_mac(st) and modes.get(mid, "off") == "auto"
+        macs.append(fleet_mac(mid, st, described, net, auto and not switch_block(st), None))
+    return FP.plan(macs, net)
+
+
 def target(db, machine_id, status, now, described=None):
     """The `target` for the reply to this Mac's status post, or None. Only for a Mac that opted in and is set to `auto`,
-    and only while Darkbloom's numbers are fresh."""
+    and only while Darkbloom's numbers are fresh. The pick comes from the fleet plan (the latest status of every other Mac)."""
     if FC.control_for(db, machine_id, status) != "auto":
         return None
     net = NET.snapshot(db, now)
     if not net["ok"]:
         return None
-    t = advise(status, described_for(db, machine_id) if described is None else described, net, "auto", False)[1]
+    desc = described_for(db, machine_id) if described is None else described
+    items = [(machine_id, status, desc, False)] + _stamp(db, {machine_id}, now)
+    entry = fleet_plan(items, net, FC.modes(db)).get(machine_id)
+    t = advise(status, desc, net, "auto", False, entry)[1]
     if t:
         t["id"] = hashlib.sha256((machine_id + "|" + "|".join(t["models"])).encode()).hexdigest()[:16]
     return t
@@ -322,13 +406,16 @@ def target(db, machine_id, status, now, described=None):
 def attach(db, now, machines):
     """Add `advice` to each row of GET /v1/status/now and return the top-level `fleet` block."""
     net = NET.snapshot(db, now)
+    modes = FC.modes(db)
+    plan = fleet_plan([(m["machine_id"], m.get("status"), m.get("chip"), bool(m.get("stale"))) for m in machines], net, modes)
     families = {}
     for m in machines:
         st = m.get("status") if isinstance(m.get("status"), dict) else None
         if st is None:
             m["advice"] = None
             continue
-        m["advice"] = advise(st, m.get("chip"), net, FC.control_for(db, m["machine_id"], st), bool(m.get("stale")))[0]
+        m["advice"] = advise(st, m.get("chip"), net, FC.control_for(db, m["machine_id"], st), bool(m.get("stale")),
+                             plan.get(m["machine_id"]))[0]
         if m["advice"]["chip"]:
             families.setdefault(m["advice"]["chip"], []).append(m["machine_id"])
     return {"network": {"ok": net["ok"], "as_of": net["as_of"], "error": net["error"]},
