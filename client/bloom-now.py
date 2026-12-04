@@ -4,11 +4,12 @@
   bloom-now.py            build one snapshot and POST it to <ingest>/v1/status/now
   bloom-now.py --print    print the snapshot that would be sent (no token needed, nothing sent)
 
-Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom, except the three opt-ins in control.json: model switching (bloom_control.py), restoring
-pinned settings (bloom_restore.py) and the control-panel actions (bloom_act.py), each limited to the commands named there. Failures are silent: the next minute tries again."""
+Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom, except the four opt-ins in control.json: model switching (bloom_control.py), restoring
+pinned settings (bloom_restore.py), the control-panel actions (bloom_act.py) and the Sandbox watch (bloom_sandbox_watch.py: slot recovery, re-enroll), each limited to the commands named there. Failures are silent: the next minute tries again."""
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,6 +18,7 @@ import bloom_control as C  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
 import bloom_now as N  # noqa: E402
 import bloom_restore as R  # noqa: E402
+import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
 
 
@@ -42,6 +44,10 @@ def main(argv=None):
         if done:
             snap["action"] = done
     except Exception:  # noqa: BLE001 - actions must never stop the status post
+        pass
+    try:   # opt-in (control.json "sandbox_heal"): watch this Mac's Sandbox, recover slots, re-enroll; the ledger raises the alerts
+        snap["sandbox_watch"] = W.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
+    except Exception:  # noqa: BLE001 - the watch must never stop the status post
         pass
     if "--print" in argv:
         print(json.dumps(snap, indent=2, sort_keys=True))
