@@ -208,7 +208,7 @@ def overview(db, machine_id, now):
 # ---- push alerts: an SSD written far too much (something writing nonstop), or the drive reporting trouble ----
 
 ALERT_GB = 500            # BLOOM_SSD_ALERT_GB: more than this written to a Mac's internal SSD in any rolling 24 h is an alert
-VERY_HIGH_X = 3           # level "very-high" (a second push) once the 24 h figure passes this many times the limit
+VERY_HIGH_X = 3           # a second alert, ssd-writes-very-high, while the 24 h figure is past this many times the limit
 HEALTH_FRESH_S = 7 * S.DAY   # a Mac that sent no SSD sample in this long gets no health alert from an old reading
 
 
@@ -256,11 +256,12 @@ def _gb(n):
 
 
 def alerts(db, now, env=None):
-    """[{"alert", "machine_id", "level", "text", ...}] for every Mac with SSD trouble now:
-    ssd-writes-high: more than its limit (alert_limits) written in the last 24 h; level "high", or "very-high" past
-      VERY_HIGH_X times the limit (so a worse runaway pushes again). Clears once the rolling 24 h drops under the limit.
-    ssd-health: the drive's own trouble (hard_warnings) from a sample in the last HEALTH_FRESH_S; level is the codes, so a
-      new kind of trouble pushes again. The wear projection is left to the page and the digest."""
+    """[{"alert", "machine_id", "level", "text", ...}] for every Mac with SSD trouble now. Each condition is its own alert
+    with a fixed level, so an alert only opens (and pushes) or closes: a condition that eases never pushes again.
+    ssd-writes-high: more than its limit (alert_limits) written in the last 24 h. Closes once the rolling 24 h is under it.
+    ssd-writes-very-high: alongside it, while the 24 h figure is past VERY_HIGH_X times the limit (a worse runaway).
+    ssd-health: one per trouble the drive itself reports (hard_warnings; level is its code) from a sample in the last
+      HEALTH_FRESH_S. The wear projection is left to the page and the digest."""
     S.ensure(db)
     default, per = alert_limits(env)
     out = []
@@ -270,16 +271,15 @@ def alerts(db, now, env=None):
         if day is not None and day > limit * 1e9:
             hour = written_between(db, mid, now - 3600, now) or 0
             gb, gb_h = day / 1e9, hour / 1e9
-            out.append({"alert": "ssd-writes-high", "machine_id": mid,
-                        "level": "very-high" if gb > VERY_HIGH_X * limit else "high",
-                        "gb_24h": round(gb, 1), "gb_1h": round(gb_h, 1), "limit_gb": limit,
-                        "text": "SSD wrote %s GB in the last 24 h (alert above %s GB), %s GB of it in the last hour. Something"
-                                " may be writing nonstop: on that Mac, Activity Monitor > Disk, sort by Bytes Written."
-                                % (_gb(gb), _gb(limit), _gb(gb_h))})
+            base = {"machine_id": mid, "gb_24h": round(gb, 1), "gb_1h": round(gb_h, 1), "limit_gb": limit}
+            what = "SSD wrote %s GB in the last 24 h (alert above %s GB), %s GB of it in the last hour." % (_gb(gb), _gb(limit), _gb(gb_h))
+            look = " If it is still climbing, something is writing nonstop: on that Mac, Activity Monitor > Disk, sort by Bytes Written."
+            out.append(dict(base, alert="ssd-writes-high", level="high", text=what + look))
+            if gb > VERY_HIGH_X * limit:
+                out.append(dict(base, alert="ssd-writes-very-high", level="very-high",
+                                text=what + " That is more than %d times the limit." % VERY_HIGH_X + look))
         _first, latest = first_and_latest(db, mid)
         if latest and now - latest["sampled_at"] <= HEALTH_FRESH_S:
-            hard = hard_warnings(latest)
-            if hard:
-                out.append({"alert": "ssd-health", "machine_id": mid, "level": ",".join(c for c, _t in hard),
-                            "text": "; ".join(t for _c, t in hard) + ". Check AppleCare."})
+            for code, text in hard_warnings(latest):
+                out.append({"alert": "ssd-health", "machine_id": mid, "level": code, "text": text + ". Check AppleCare."})
     return out

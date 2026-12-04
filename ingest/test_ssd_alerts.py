@@ -79,13 +79,34 @@ def test_a_reboot_is_not_a_spike_and_a_silent_mac_has_no_write_alert():
     assert SH.written_between(db2, "gone", NOW - DAY, NOW) is None and not writes(db2)
 
 
-def test_very_high_past_three_times_the_limit_is_a_new_key():
+def test_very_high_past_three_times_the_limit_is_a_second_alert():
     db = sqlite3.connect(":memory:")
     steady(db, "m", 30)          # 720 GB in 24 h
-    a = writes(db)[0]
-    assert a["level"] == "very-high"
-    b = writes(db, "250")[0]
-    assert b["level"] == "high" and AL.alert_key(a) != AL.alert_key(b)
+    got = [a for a in SH.alerts(db, NOW, "200") if a["alert"].startswith("ssd-writes")]
+    assert [(a["alert"], a["level"]) for a in got] == [("ssd-writes-high", "high"), ("ssd-writes-very-high", "very-high")]
+    assert "more than 3 times the limit" in got[1]["text"]
+    assert [a["alert"] for a in SH.alerts(db, NOW, "250") if a["alert"].startswith("ssd-writes")] == ["ssd-writes-high"]
+
+
+def test_a_runaway_pushes_when_it_starts_and_when_it_gets_worse_never_as_it_eases():
+    db = sqlite3.connect(":memory:")
+    start = NOW - 40 * HOUR
+    w = steady(db, "m", 1, end=start)
+    t = start
+    for rate, hours in ((250, 8), (1, 32)):                   # a runaway for 8 h that then stops
+        for _ in range(hours * 6):
+            t += 600
+            w += rate * GB / 6
+            S.record(db, "m", dict(health(), boot=BOOT, bytes_written=int(w)), t)
+    opened, prev = [], set()
+    for k in range(0, 40 * 2 + 1):                            # the scheduler's pass, every 30 min here
+        now = start + k * 1800
+        keys = {AL.alert_key(a): a["alert"] for a in SH.alerts(db, now, "500") if a["alert"].startswith("ssd-writes")}
+        opened += [(round((now - start) / HOUR, 1), keys[x]) for x in keys if x not in prev]
+        prev = set(keys)
+    assert [a for _h, a in opened] == ["ssd-writes-high", "ssd-writes-very-high"], opened
+    assert opened[0][0] <= 2.5 and opened[1][0] <= 6.5
+    assert not prev                                           # and all of it closed once the day rolled past
 
 
 def test_the_default_limit_misses_a_busy_day_but_catches_a_runaway_within_hours():
@@ -118,15 +139,23 @@ def test_the_env_var_is_read_when_no_value_is_passed(monkeypatch):
     assert [a for a in SH.alerts(db, NOW) if a["alert"] == "ssd-writes-high"]
 
 
-def test_health_alert_from_the_drives_own_flags_only():
+def test_health_alert_from_the_drives_own_flags_only_one_per_trouble():
     db = sqlite3.connect(":memory:")
     steady(db, "ok", 1, hours=2)
     steady(db, "bad", 1, hours=2, media_errors=3, percentage_used=81)
     steady(db, "spare", 1, hours=2, available_spare=12, available_spare_threshold=10)
-    got = {a["machine_id"]: a for a in SH.alerts(db, NOW) if a["alert"] == "ssd-health"}
-    assert set(got) == {"bad", "spare"}
-    assert got["bad"]["level"] == "media,worn" and got["bad"]["text"] == "SSD media errors: 3; SSD 81% worn. Check AppleCare."
-    assert got["spare"]["level"] == "spare"
+    got = [(a["machine_id"], a["level"], a["text"]) for a in SH.alerts(db, NOW) if a["alert"] == "ssd-health"]
+    assert got == [("bad", "media", "SSD media errors: 3. Check AppleCare."), ("bad", "worn", "SSD 81% worn. Check AppleCare."),
+                   ("spare", "spare", "SSD spare 12% close to its 10% threshold. Check AppleCare.")]
+
+
+def test_one_trouble_clearing_does_not_push_the_others_again():
+    db = sqlite3.connect(":memory:")
+    steady(db, "m", 1, hours=2, end=NOW - HOUR, critical_warning=1, media_errors=2)
+    before = {AL.alert_key(a) for a in SH.alerts(db, NOW - HOUR) if a["alert"] == "ssd-health"}
+    S.record(db, "m", dict(health(media_errors=2), boot=BOOT, bytes_written=2000 * GB), NOW)
+    after = {AL.alert_key(a) for a in SH.alerts(db, NOW) if a["alert"] == "ssd-health"}
+    assert len(before) == 2 and len(after) == 1 and after <= before
 
 
 def test_no_health_alert_from_a_stale_reading_or_a_projection():
@@ -154,7 +183,10 @@ def test_evaluate_alerts_names_the_mac_and_pushes_once(tmp_path):
     assert PO.push_new_alerts(tmp_path, keys, got, sender=send, now=NOW + 300) == 0
 
 
-def test_dashboard_shows_the_text():
+def test_every_page_shows_the_text_of_ssd_alerts():
     from pathlib import Path
-    html = (Path(__file__).resolve().parent / "dashboard.html").read_text()
-    assert 'a.alert === "ssd-writes-high" || a.alert === "ssd-health") return a.text' in html
+    here = Path(__file__).resolve().parent
+    assert 'if (String(a.alert).indexOf("ssd-") === 0) return a.text' in (here / "dashboard.html").read_text()
+    assert 'a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0 ? a.text' in (here / "bloom_web.py").read_text()
+    assert ('a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0) txt = a.text'
+            in (here / "bloom_accounting_page.py").read_text())
