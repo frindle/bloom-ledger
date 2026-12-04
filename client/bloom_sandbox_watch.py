@@ -314,7 +314,19 @@ def parse_slots(agent_json):
         return None
 
 
-LINK_NETLOC_RE = re.compile(r"(?:[a-z0-9-]+\.)*darkbloom\.dev")   # darkbloom.dev or a subdomain (api-sandbox.darkbloom.dev serves the device link); no userinfo, no port
+LINK_HOST = "darkbloom.dev"
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
+
+
+def _darkbloom_host(netloc):
+    """darkbloom.dev or a subdomain of it (the device link is on api-sandbox.darkbloom.dev). Lower-case letters, digits, dots and
+    dashes only, so userinfo (@) and a port (:) never pass; no regex, so no slow match on long input."""
+    if not netloc or any(c not in _HOST_CHARS for c in netloc):
+        return False
+    if netloc == LINK_HOST:
+        return True
+    head = netloc[:-len(LINK_HOST) - 1]
+    return netloc.endswith("." + LINK_HOST) and all(head.split("."))
 
 
 def _darkbloom_url(url):
@@ -328,7 +340,7 @@ def _darkbloom_url(url):
         u = urlsplit(url)
     except ValueError:
         return False
-    return u.scheme == "https" and bool(LINK_NETLOC_RE.fullmatch(u.netloc))
+    return u.scheme == "https" and _darkbloom_host(u.netloc)
 
 
 def parse_enroll(enroll, now, started_at=None):

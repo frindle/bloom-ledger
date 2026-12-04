@@ -41,6 +41,20 @@ def _text(v, n):
     return v[:n] if isinstance(v, str) and v.strip() else None
 
 
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
+
+
+def _darkbloom_host(netloc):
+    """darkbloom.dev or a subdomain of it. Lower-case letters, digits, dots and dashes only, so userinfo (@) and a port (:)
+    never pass; no regex, so no slow match on long input."""
+    if not netloc or any(c not in _HOST_CHARS for c in netloc):
+        return False
+    if netloc == "darkbloom.dev":
+        return True
+    head = netloc[:-len("darkbloom.dev") - 1]
+    return netloc.endswith(".darkbloom.dev") and all(head.split("."))
+
+
 def _link(v):
     """https on darkbloom.dev or one of its subdomains only (the device link is on api-sandbox.darkbloom.dev): it becomes a
     Pushover URL, so nothing else is accepted. Userinfo, a port, backslashes,
@@ -54,7 +68,7 @@ def _link(v):
         u = urlsplit(v)
     except ValueError:
         return None
-    return v if u.scheme == "https" and re.fullmatch(r"(?:[a-z0-9-]+\.)*darkbloom\.dev", u.netloc) else None
+    return v if u.scheme == "https" and _darkbloom_host(u.netloc) else None
 
 
 def clean(v):
