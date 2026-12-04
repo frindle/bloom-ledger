@@ -37,17 +37,46 @@ jobs:
           git diff --name-only --diff-filter=d "${{ github.event.pull_request.base.sha }}" HEAD -- '*.py' > changed.txt
           echo "changed Python files: $(wc -l < changed.txt)"
 
-      # Pull requests: lint only the files the PR touches, so old code never blocks a PR.
-      # Pushes to main: lint everything but only report.
+      # Old code is not ruff-clean. A pull request fails only when a changed file has MORE ruff findings than it
+      # had on the base commit, so old findings in a touched file never block. Pushes to main only report.
       - name: ruff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           if [ -f ruff.toml ] || [ -f .ruff.toml ] || [ -f pyproject.toml ]; then sel=""; else sel="--select E9,F"; fi
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            [ -s changed.txt ] || { echo "no Python changes"; exit 0; }
-            xargs ruff check $sel --output-format=github < changed.txt
-          else
+          if [ "${{ github.event_name }}" != pull_request ]; then
             ruff check $sel --output-format=github . || echo "::warning::ruff findings on main (report only)"
+            exit 0
           fi
+          [ -s changed.txt ] || { echo "no Python changes"; exit 0; }
+          xargs -d '\n' ruff check $sel --output-format=json < changed.txt > head.json || true
+          while IFS= read -r f; do git cat-file -e "$BASE:$f" 2>/dev/null && printf '%s\n' "$f"; done < changed.txt > existed.txt
+          echo '[]' > base.json
+          if [ -s existed.txt ]; then
+            xargs -d '\n' git checkout "$BASE" -- < existed.txt
+            xargs -d '\n' ruff check $sel --output-format=json < existed.txt > base.json || true
+            git checkout HEAD -- .
+          fi
+          python3 - <<'PY'
+          import collections, json
+          def load(path):
+              found = collections.defaultdict(list)
+              for m in json.load(open(path)):
+                  found[m["filename"]].append(m)
+              return found
+          head, base = load("head.json"), load("base.json")
+          worse = 0
+          for f, ms in head.items():
+              was = len(base.get(f, []))
+              if len(ms) <= was:
+                  print(f"ok (no new findings): {f} {len(ms)} (base {was})")
+                  continue
+              worse += 1
+              print(f"::error file={f}::ruff findings {was} -> {len(ms)}")
+              for m in ms:
+                  print(f"  {f}:{m['location']['row']} {m['code']} {m['message']}")
+          raise SystemExit(1 if worse else 0)
+          PY
 
       # Report only: the repo is not mypy-clean today.
       - name: mypy (changed files, report only)
@@ -55,7 +84,7 @@ jobs:
         continue-on-error: true
         run: |
           [ -s changed.txt ] || exit 0
-          xargs mypy --ignore-missing-imports --follow-imports=silent < changed.txt
+          xargs -d '\n' mypy --ignore-missing-imports --follow-imports=silent < changed.txt
 
       # Rules are downloaded from the registry; no account or token, metrics off, no code uploaded.
       - name: semgrep
