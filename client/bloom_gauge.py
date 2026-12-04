@@ -6,7 +6,8 @@ BloomGauge's own agent tool (agent_mcp.py, inside the app bundle), loaded as a m
 set_manager() for the one write, and that write only works while the app's "Let your agent make changes" setting is on.
 
   auto    the Manager is on. While control.json has remote_actions true, bloom-now turns it back on when BloomGauge reports it
-          off (after a reboot, say), at most once every 15 minutes, and logs it.
+          off and BloomGauge itself turned it off (not the owner, an agent or this Mac's queue), at most once every 15 minutes,
+          and logs it. See reapply for every case it leaves alone.
   manual  the Manager is off and the current model stays put, for local work. Nothing is ever re-applied.
 
 The chosen mode is kept in bloomgauge-mode.json next to the client ({"mode", "since"}; bloom_update never replaces it). Only
@@ -14,6 +15,8 @@ counts and short words go to the ledger (health)."""
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -30,6 +33,15 @@ MCP_CANDIDATES = (
     "/Applications/BloomGauge Beta.app/Contents/Resources/agent_mcp.py",
     "/Applications/BloomGauge.app/Contents/Resources/agent_mcp.py",
 )
+LOG_LIMIT = 200
+# BloomGauge's own reasons on a mode.change row of its activity log; any other reason is a request (owner, agent, queue).
+APP_WHYS = ("blocked", "startup", "recovery", "auto", "autopilot", "pick-done")
+MANAGER_REQUEST_WHATS = ("manager", "follow")
+HOLDS_DIR = "holds"
+QUEUE_MODE_FILE = (".ollama-dispatch", "bloomgauge-control.mode")
+QUEUE_MODES = ("on", "shadow")
+CLUSTER_TIMEOUT_S = 5
+CLUSTER_BLOCKING_RC = (0, 3, 5, 7)   # serving, loading / not serving / unknown, other Mac away, pairing unreadable
 AGENT_OFF = "Turn on BloomGauge > More > Settings > Let your agent make changes on this Mac"
 
 
@@ -121,10 +133,118 @@ def _manager_state(d):
     return False if mode == "off" else None
 
 
-def reapply(home, client_dir, now=None, mod=None):
+def _off_source(mod):
+    """Who turned the Manager off, from the newest Manager-off row of BloomGauge's activity log: "app" (a mode.change to off
+    with one of BloomGauge's own reasons), "request" (a mode.change to off for any other reason, or an agent or owner request
+    row that may have turned it off) or None when the log is unreadable, empty or has no such row."""
+    try:
+        d = mod.get("/api/activity/log", {"kind": "manager", "limit": LOG_LIMIT})
+        rows = d.get("events") if isinstance(d, dict) else None
+        if not isinstance(rows, list):
+            return None
+        best, src = None, None
+        for e in rows:
+            at = e.get("at") if isinstance(e, dict) else None
+            if not isinstance(at, (int, float)) or isinstance(at, bool):
+                continue
+            f = e.get("fields") if isinstance(e.get("fields"), dict) else {}
+            kind = e.get("event")
+            if kind == "mode.change" and f.get("to") == "off":
+                cand = "app" if f.get("why") in APP_WHYS else "request"
+            elif kind == "control.request" and f.get("what") == "manager" and f.get("on") != "yes":
+                cand = "request"
+            elif kind == "agent.request" and f.get("what") in MANAGER_REQUEST_WHATS:
+                cand = "request"
+            else:
+                continue
+            if best is None or at >= best:
+                best, src = at, cand
+        return src
+    except Exception:  # noqa: BLE001 - an unreadable log is unknown
+        return None
+
+
+def _held(client_dir, now):
+    """True while an unexpired hold marker is in <client_dir>/holds/*.json ({"owner", "reason", "until" epoch seconds}). An
+    unreadable marker counts as held; an expired one is ignored (never deleted here)."""
+    d = Path(client_dir) / HOLDS_DIR
+    try:
+        if not d.is_dir():
+            return False
+        names = sorted(d.glob("*.json"))
+    except OSError:
+        return True
+    for p in names:
+        try:
+            until = json.loads(p.read_text()).get("until")
+            if isinstance(until, bool) or not isinstance(until, (int, float)):
+                return True
+            if until > now:
+                return True
+        except (OSError, ValueError, AttributeError):
+            return True
+    return False
+
+
+def _queue_owns(user):
+    """True on a Mac where the dispatch queue's control mode file reads on or shadow: the queue owns this Manager."""
+    try:
+        return (Path(user).joinpath(*QUEUE_MODE_FILE).read_text().strip().lower()) in QUEUE_MODES
+    except OSError:
+        return False
+
+
+def _darkbloom_bin(user):
+    for b in (shutil.which("darkbloom"), str(Path(user) / ".darkbloom" / "bin" / "darkbloom")):
+        if b and os.access(b, os.X_OK):
+            return b
+    return None
+
+
+def _cluster_blocks(user, run=None):
+    """A reason word when this Mac's pair is up or may be (`darkbloom cluster status --json` exits 0, 3, 5 or 7), or when
+    that cannot be asked while a cluster setup is here; None when there is no cluster setup or the pair is stopped or absent.
+    Runs the read-only command only when the cluster launch agent or ~/.darkbloom/cluster exists."""
+    try:
+        u = Path(user)
+        if not ((u / ".darkbloom" / "cluster").exists() or list((u / "Library" / "LaunchAgents").glob("io.darkbloom.*cluster*.plist"))):
+            return None
+    except OSError:
+        return "cluster-unknown"
+    binary = _darkbloom_bin(user)
+    if binary is None:
+        return "cluster-unknown"
+    try:
+        if run is None:
+            rc = subprocess.run([binary, "cluster", "status", "--json"], capture_output=True, text=True, timeout=CLUSTER_TIMEOUT_S).returncode
+        else:
+            rc = run([binary, "cluster", "status", "--json"], CLUSTER_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - a timeout or a missing binary: unknown, so leave it
+        return "cluster-unknown"
+    return "cluster-" + str(rc) if rc in CLUSTER_BLOCKING_RC else None
+
+
+def _skip(home, st, now, word, left_off=False):
+    """Note why the Manager is left off: logged once per change (not every tick); left_off marks a reason nobody knows, which
+    health reports so the panel can say it."""
+    if st.get("gauge_skip") != word:
+        _log(home, now, "left the Manager off: " + word)
+    st["gauge_skip"] = word
+    st["gauge_left_off"] = word if left_off else None
+    _save_state(home, st)
+    return None
+
+
+def reapply(home, client_dir, now=None, mod=None, user=None, run=None):
     """Desired state: in auto mode, turn the Manager back on when BloomGauge reports it off, at most once per REAPPLY_GAP_S
-    (counted from the last try, a failed one too). Never in manual mode or with no mode chosen. -> the outcome word, or None
-    when nothing was tried. The caller checks control.json remote_actions. Never raises."""
+    (counted from the last try, a failed one too). Never in manual mode or with no mode chosen. And only when ALL hold:
+      - the newest Manager-off row of BloomGauge's activity log is its own (a mode.change to off with a BloomGauge reason), not
+        an owner's or an agent's; an unreadable, empty or off-less log means unknown, and unknown is left alone (health reports
+        it as left_off "unknown-off");
+      - no unexpired hold marker is in <client_dir>/holds/;
+      - this Mac's pair is not up (`darkbloom cluster status --json` exit 0, 3, 5 or 7; asked only when a cluster setup is here);
+      - this Mac's dispatch queue does not own the Manager (its control mode reads on or shadow).
+    -> the outcome word, or None when nothing was tried. The caller checks control.json remote_actions. Never raises."""
     now = time.time() if now is None else now
     try:
         chosen = load_mode(client_dir)
@@ -135,9 +255,26 @@ def reapply(home, client_dir, now=None, mod=None):
         if isinstance(last, (int, float)) and 0 <= now - last < REAPPLY_GAP_S:
             return None
         mod = mod or load_client()
-        if mod is None or _manager_state(mod.get("/api/optimizer/control")) is not False:
+        if mod is None:
             return None
+        if _manager_state(mod.get("/api/optimizer/control")) is not False:
+            if st.get("gauge_skip") or st.get("gauge_left_off"):   # the Manager is on again: the next off is a new change
+                st["gauge_skip"] = st["gauge_left_off"] = None
+                _save_state(home, st)
+            return None
+        user = Path.home() if user is None else user
+        if _queue_owns(user):
+            return _skip(home, st, now, "queue-owns")
+        if _held(client_dir, now):
+            return _skip(home, st, now, "hold")
+        src = _off_source(mod)
+        if src != "app":
+            return _skip(home, st, now, "owner-or-agent-off" if src == "request" else "unknown-off", left_off=src is None)
+        why = _cluster_blocks(user, run)
+        if why:
+            return _skip(home, st, now, why)
         st["gauge_reapplied_at"] = now
+        st["gauge_skip"] = st["gauge_left_off"] = None
         _save_state(home, st)
         out = _manager_set(mod, True)
         _log(home, now, "re-applied the Manager: " + out)
@@ -233,7 +370,7 @@ def model_rows(mod, home, selected, now, sleep=time.sleep):
 def health(client_dir, mod=None, home=None, now=None, sleep=time.sleep):
     """What goes to the ledger, counts and short words only (read-only): {"mode": auto|manual|None, "agent_changes": bool,
     "selected": models in the plan, "available": models that can run here, "automatic": on|off|None, "pinned": bool,
-    "blocked": models the switch rules do not allow, "models": per-model numbers (model_rows)}. None when BloomGauge is not there or does not answer."""
+    "blocked": models the switch rules do not allow, "models": per-model numbers (model_rows), "left_off": "unknown-off" while the Manager is off for a reason nobody knows}. None when BloomGauge is not there or does not answer."""
     mod = mod or load_client()
     if mod is None:
         return None
@@ -251,7 +388,8 @@ def health(client_dir, mod=None, home=None, now=None, sleep=time.sleep):
     mgr = d.get("manager") if isinstance(d.get("manager"), dict) else {}
     state = _manager_state(d)
     chosen = load_mode(client_dir)
-    return {"mode": chosen["mode"] if chosen else None, "agent_changes": agent,
+    left = _state(home).get("gauge_left_off") if home else None
+    return {"mode": chosen["mode"] if chosen else None, "agent_changes": agent, "left_off": left if state is False and left == "unknown-off" else None,
             "selected": len(sel) if isinstance(sel, list) else None, "available": sum(1 for m in models if m.get("available") is True),
             "automatic": None if state is None else "on" if state else "off", "pinned": mgr.get("pinned") is True,
             "blocked": max(0, total - allowed) if total is not None and allowed is not None else None,

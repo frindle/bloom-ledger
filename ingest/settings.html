@@ -888,6 +888,7 @@
     if (!g) return;
     const say = [];
     if (g.agent_changes === false) say.push("Agent changes are off. Turn on BloomGauge > More > Settings > Let your agent make changes on this Mac.");
+    if (g.left_off === "unknown-off") say.push("The Manager is off and nothing says why, so it is left off.");
     if (g.selected != null && g.available != null && g.selected < g.available) say.push(g.selected + " of " + g.available + " models in plan.");
     if (g.blocked) say.push(g.blocked + (g.blocked === 1 ? " model is" : " models are") + " blocked by switch rules.");
     const link = ((m.screen || {}).links || [])[0];

@@ -1,6 +1,8 @@
 """BloomGauge mode: the two remote actions, the kept mode, the re-apply rule, the health report and the pages that show it.
 BloomGauge's own agent tool is replaced by a stand-in module; every figure here is made up."""
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -22,15 +24,24 @@ class Unavailable(Exception):
     pass
 
 
+def off_row(event, at=NOW - 60, **fields):
+    return {"event": event, "at": at, "fields": fields if event != "mode.change" else dict({"to": "off"}, **fields)}
+
+
 class Gauge:
     """Stands in for agent_mcp: get(), set_manager(), Unavailable. Records every write."""
 
-    def __init__(self, agent=True, manager=False, refusals=0):
+    def __init__(self, agent=True, manager=False, refusals=0, events="app"):
         self.agent, self.manager, self.refusals, self.writes, self.paths = agent, manager, refusals, [], []
+        self.events = [off_row("mode.change", why="auto")] if events == "app" else events   # the newest Manager-off rows of the log
         self.Unavailable = Unavailable
 
     def get(self, path, params=None):
         self.paths.append(path)
+        if path == "/api/activity/log":
+            if isinstance(self.events, Exception):
+                raise self.events
+            return {"events": self.events} if self.events is not None else {"nope": 1}
         if path == "/api/agent-access":
             return {"enabled": self.agent}
         if path == "/api/optimizer/control":
@@ -156,6 +167,173 @@ def test_manual_mode_or_no_mode_never_reapplies(tmp_path):
     for i in range(3):
         assert G.reapply(home, c, NOW + i * 3600, g) is None
     assert g.writes == [] and g.paths == []                    # it did not even look
+
+
+# ---- the reapply guard: who turned it off, holds, the pair, the queue
+def guarded(tmp_path, events="app", holds=None, queue=None, cluster=None, run=None, manager=False):
+    """-> (home, client dir, user home, gauge, run log) for one reapply call; `cluster` is "dir" or "plist" to put a cluster setup there."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    home, c = client(tmp_path)
+    user = tmp_path / "user"
+    (user / ".darkbloom" / "bin").mkdir(parents=True)
+    (user / "Library" / "LaunchAgents").mkdir(parents=True)
+    exe = user / ".darkbloom" / "bin" / "darkbloom"
+    exe.write_text("#!/bin/sh\n")
+    exe.chmod(0o755)
+    G.save_mode(c, "auto", NOW)
+    for name, body in (holds or {}).items():
+        (c / "holds").mkdir(exist_ok=True)
+        (c / "holds" / name).write_text(body)
+    if queue:
+        (user / ".ollama-dispatch").mkdir()
+        (user / ".ollama-dispatch" / "bloomgauge-control.mode").write_text(queue + "\n")
+    if cluster == "dir":
+        (user / ".darkbloom" / "cluster").mkdir()
+    if cluster == "plist":
+        (user / "Library" / "LaunchAgents" / "io.darkbloom.cluster.plist").write_text("x")
+    calls = []
+
+    def fake_run(cmd, timeout):
+        calls.append((cmd, timeout))
+        if isinstance(run, Exception):
+            raise run
+        return run
+    return home, c, user, Gauge(manager=manager, events=events), calls, fake_run
+
+
+def try_reapply(tmp_path, **kw):
+    home, c, user, g, calls, fake_run = guarded(tmp_path, **kw)
+    out = G.reapply(home, c, NOW, g, user=user, run=fake_run if kw.get("run") is not None else None)
+    return out, home, g, calls
+
+
+def test_the_owner_turning_it_off_is_left_alone(tmp_path):
+    out, home, g, _ = try_reapply(tmp_path, events=[off_row("control.request", what="manager", on="no"), off_row("mode.change", at=NOW - 59, why="manager")])
+    assert out is None and g.writes == []
+    assert "left the Manager off: owner-or-agent-off" in (home / G.LOG_NAME).read_text()
+
+
+def test_an_agent_turning_it_off_is_left_alone(tmp_path):
+    out, _, g, _ = try_reapply(tmp_path, events=[off_row("agent.request", what="manager"), off_row("mode.change", at=NOW - 59, why="agent")])
+    assert out is None and g.writes == []
+
+
+def test_a_request_row_newer_than_the_app_row_wins(tmp_path):
+    out, _, g, _ = try_reapply(tmp_path, events=[off_row("mode.change", at=NOW - 500, why="blocked"), off_row("agent.request", at=NOW - 10, what="follow")])
+    assert out is None and g.writes == []
+
+
+def test_the_apps_own_off_is_reapplied(tmp_path):
+    for why in G.APP_WHYS:
+        out, _, g, _ = try_reapply(tmp_path / why, events=[off_row("mode.change", why=why), off_row("control.request", at=NOW - 900, what="manager", on="no")])
+        assert out == "ok" and g.writes == [{"on": True}], why
+
+
+def test_empty_unreadable_or_off_less_log_means_unknown_and_leaves_it(tmp_path):
+    for name, ev in (("empty", []), ("raises", ValueError("down")), ("garbage", None),
+                     ("on-only", [{"event": "mode.change", "at": NOW - 5, "fields": {"to": "on", "why": "auto"}}]),
+                     ("no-time", [{"event": "mode.change", "fields": {"to": "off", "why": "auto"}}])):
+        out, home, g, _ = try_reapply(tmp_path / name, events=ev)
+        assert out is None and g.writes == [], name
+        assert "left the Manager off: unknown-off" in (home / G.LOG_NAME).read_text(), name
+        assert G.health(home / "c", mod=g, home=home, now=NOW, sleep=lambda s: None) is not None
+
+
+def test_unknown_off_is_reported_in_health_and_a_skip_is_logged_once(tmp_path):
+    home, c, user, g, _, _ = guarded(tmp_path, events=[])
+    for i in range(3):
+        assert G.reapply(home, c, NOW + i, g, user=user) is None
+    assert (home / G.LOG_NAME).read_text().count("left the Manager off") == 1
+    h = G.health(c, mod=g, home=home, now=NOW, sleep=lambda s: None)
+    assert h["left_off"] == "unknown-off" and h["automatic"] == "off"
+    g.manager = True                                         # it came back on: the report clears, a later off is a new change
+    assert G.reapply(home, c, NOW + 5, g, user=user) is None
+    assert G.health(c, mod=g, home=home, now=NOW, sleep=lambda s: None)["left_off"] is None
+    g.manager = False
+    G.reapply(home, c, NOW + 6, g, user=user)
+    assert (home / G.LOG_NAME).read_text().count("left the Manager off") == 2
+
+
+def test_a_known_owner_off_is_not_an_alert(tmp_path):
+    home, c, user, g, _, _ = guarded(tmp_path, events=[off_row("mode.change", why="manager")])
+    G.reapply(home, c, NOW, g, user=user)
+    assert G.health(c, mod=g, home=home, now=NOW, sleep=lambda s: None)["left_off"] is None
+
+
+def test_a_fresh_hold_marker_stops_the_reapply(tmp_path):
+    marker = json.dumps({"owner": "queue", "reason": "pair", "until": NOW + 60})
+    out, home, g, _ = try_reapply(tmp_path, holds={"queue.json": marker})
+    assert out is None and g.writes == [] and "left the Manager off: hold" in (home / G.LOG_NAME).read_text()
+
+
+def test_an_expired_hold_marker_is_ignored_and_kept(tmp_path):
+    old = json.dumps({"owner": "queue", "reason": "pair", "until": NOW - 1})
+    out, home, g, _ = try_reapply(tmp_path, holds={"queue.json": old})
+    assert out == "ok" and (tmp_path / "client" / "holds" / "queue.json").read_text() == old
+
+
+def test_an_unreadable_hold_marker_holds(tmp_path):
+    for name, body in (("bad", "not json"), ("list", "[1]"), ("no-until", "{}"), ("text-until", '{"until": "soon"}')):
+        out, _, g, _ = try_reapply(tmp_path / name, holds={"x.json": body})
+        assert out is None and g.writes == [], name
+    out, _, g, _ = try_reapply(tmp_path / "mixed", holds={"a.json": json.dumps({"until": NOW - 5}), "b.json": "{"})
+    assert out is None
+
+
+def test_a_hold_directory_that_cannot_be_read_holds(tmp_path):
+    home, c, user, g, _, _ = guarded(tmp_path)
+    (c / "holds").write_text("a file where the folder should be")
+    assert G.reapply(home, c, NOW, g, user=user) == "ok"      # not a folder: no markers
+    (c / "holds").unlink()
+    (c / "holds").mkdir()
+    (c / "holds" / "m.json").mkdir()                          # a marker that cannot be read
+    assert G.reapply(home, c, NOW + 1000, g, user=user) is None
+
+
+def test_the_cluster_exit_codes(tmp_path):
+    for rc in range(8):
+        out, _, g, calls = try_reapply(tmp_path / str(rc), cluster="dir", run=rc)
+        want_left = rc in (0, 3, 5, 7)
+        assert (out is None) == want_left and (g.writes == []) == want_left, rc
+        assert len(calls) == 1 and calls[0][0][1:] == ["cluster", "status", "--json"] and 0 < calls[0][1] <= 10
+    out, home, _, _ = try_reapply(tmp_path / "log", cluster="plist", run=5)
+    assert "left the Manager off: cluster-5" in (home / G.LOG_NAME).read_text()
+
+
+def test_a_cluster_status_that_times_out_or_fails_leaves_it(tmp_path):
+    for name, err in (("timeout", subprocess.TimeoutExpired("darkbloom", 5)), ("oserror", OSError("gone"))):
+        out, home, g, _ = try_reapply(tmp_path / name, cluster="dir", run=err)
+        assert out is None and g.writes == [], name
+        assert "cluster-unknown" in (home / G.LOG_NAME).read_text()
+
+
+def test_no_cluster_files_means_the_command_is_never_run(tmp_path):
+    out, _, g, calls = try_reapply(tmp_path, run=0)
+    assert out == "ok" and calls == []
+
+
+def test_a_cluster_setup_with_no_darkbloom_binary_leaves_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(G.shutil, "which", lambda name: None)
+    home, c, user, g, _, _ = guarded(tmp_path, cluster="dir")
+    (user / ".darkbloom" / "bin" / "darkbloom").unlink()
+    assert G.reapply(home, c, NOW, g, user=user, run=lambda cmd, t: 6) is None and g.writes == []
+
+
+def test_the_queue_owning_the_manager_stops_the_reapply(tmp_path):
+    for mode in ("on", "shadow"):
+        out, home, g, _ = try_reapply(tmp_path / mode, queue=mode)
+        assert out is None and g.writes == [], mode
+        assert "left the Manager off: queue-owns" in (home / G.LOG_NAME).read_text()
+    out, _, g, _ = try_reapply(tmp_path / "off", queue="off")
+    assert out == "ok"
+    out, _, g, _ = try_reapply(tmp_path / "none")
+    assert out == "ok"
+
+
+def test_skips_do_not_start_the_fifteen_minute_wait(tmp_path):
+    home, c, user, g, _, _ = guarded(tmp_path, holds={"q.json": json.dumps({"until": NOW + 10})})
+    assert G.reapply(home, c, NOW, g, user=user) is None
+    assert G.reapply(home, c, NOW + 11, g, user=user) == "ok"
 
 
 # ---- the health report
