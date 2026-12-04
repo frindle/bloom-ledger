@@ -4,8 +4,6 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 import bloom_actions as AC
 import bloom_now_store as NOW_STORE
 import bloom_remote as RM
@@ -218,9 +216,9 @@ def panel(tmp_path, gauge, mode="on", waiting=None):
     m = {"id": "studio-a", "name": "Studio A", "reports": True, "screen_share": "", "clamshell_url": "", "gauge": gauge,
          "screen": {"state": "links", "links": [{"label": "Screen Sharing (home)", "href": "vnc://192.0.2.10"}], "text": "n"},
          "remote": {"mac_allows": True, "mode": mode, "waiting": waiting, "last": None}}
-    data = {"machines": [], "health": {"version": "v", "time": 1793300000, "data_bytes": 1, "objects": 1},
-            "panel": {"machines": [m], "actions": AC.catalog(), "how": "h"}}
-    return D.run_page(tmp_path, {"/v1/settings": {"status": 200, "body": data}})
+    data = {"machines": [], "panel": {"machines": [m], "actions": AC.catalog(), "how": "h"}}
+    base = {"machines": [], "health": {"version": "v", "time": 1793300000, "data_bytes": 1, "objects": 1}}
+    return D.run_page(tmp_path, {"/v1/settings": {"status": 200, "body": base}, "/v1/settings/pins": {"status": 200, "body": data}})
 
 
 def test_panel_shows_mode_buttons_and_each_warning_with_the_fix_link(tmp_path):
