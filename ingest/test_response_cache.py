@@ -33,7 +33,7 @@ def seed(web):
     web.db.commit()
 
 
-def test_every_endpoint_gives_the_same_bytes_with_and_without_the_cache(web, fixed_time):
+def test_every_endpoint_gives_the_same_bytes_with_and_without_the_cache(web, fixed_time):  # noqa: F811
     seed(web)
     cache = web.srv.resp_cache
     cache.TTL = 0.0   # no answer is ever reused: every call builds
@@ -44,7 +44,7 @@ def test_every_endpoint_gives_the_same_bytes_with_and_without_the_cache(web, fix
         assert {p: web("GET", p) for p in PATHS} == plain
 
 
-def test_a_fresh_status_post_is_in_the_next_get(web, fixed_time):
+def test_a_fresh_status_post_is_in_the_next_get(web, fixed_time):  # noqa: F811
     web.srv.resp_cache.TTL = 10.0
     first = json.loads(web("GET", "/v1/status/now")[2])
     assert first["machines"][0]["age_s"] is None
@@ -57,7 +57,7 @@ def test_a_fresh_status_post_is_in_the_next_get(web, fixed_time):
     assert web("GET", "/v1/live")[0] == 200 and live_before is not None
 
 
-def test_answers_are_reused_and_a_settings_write_drops_them(web, monkeypatch):
+def test_answers_are_reused_and_a_settings_write_drops_them(web, monkeypatch):  # noqa: F811
     web.srv.resp_cache.TTL = 10.0
     n = []
     real = AL.evaluate_alerts
@@ -75,7 +75,7 @@ def test_answers_are_reused_and_a_settings_write_drops_them(web, monkeypatch):
     assert len(n) == 4
 
 
-def test_no_polled_endpoint_builds_under_db_lock(web, monkeypatch):
+def test_no_polled_endpoint_builds_under_db_lock(web, monkeypatch):  # noqa: F811
     web.srv.resp_cache.TTL = 10.0
     seed(web)
     probe = ProbeLock()
@@ -86,7 +86,7 @@ def test_no_polled_endpoint_builds_under_db_lock(web, monkeypatch):
         assert web("GET", p)[0] == 200, p
 
 
-def test_a_post_runs_alongside_a_slow_build(web, monkeypatch):
+def test_a_post_runs_alongside_a_slow_build(web, monkeypatch):  # noqa: F811
     started, release = threading.Event(), threading.Event()
     real = AL.evaluate_alerts
 

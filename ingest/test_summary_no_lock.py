@@ -8,7 +8,7 @@ from lock_probe import ProbeLock
 from server_fixture import web  # noqa: F401
 
 
-def test_summary_and_invoice_do_not_hold_the_lock(web, monkeypatch):
+def test_summary_and_invoice_do_not_hold_the_lock(web, monkeypatch):  # noqa: F811
     probe = ProbeLock()
     monkeypatch.setattr(SV, "DB_LOCK", probe)
     monkeypatch.setattr(AS, "build", probe.guard(AS.build))
@@ -20,7 +20,7 @@ def test_summary_and_invoice_do_not_hold_the_lock(web, monkeypatch):
     assert web("GET", "/v1/accounting/summary?period=decade&today=2026-10-31")[0] == 400
 
 
-def test_a_post_is_not_held_up_by_a_slow_summary(web, monkeypatch):
+def test_a_post_is_not_held_up_by_a_slow_summary(web, monkeypatch):  # noqa: F811
     import threading
     import time
     started, release = threading.Event(), threading.Event()
