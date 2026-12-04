@@ -156,7 +156,8 @@ _POWER_ROWS_SQL = ("SELECT machine_id, ts, wh, power_ok, tokens_delta, other_wor
 def _fingerprints(db, lo, hi, mset):
     """{key: {day number: fingerprint}} for the days in [lo, hi), key None = all machines. One grouped scan per table."""
     earn, power = {}, {}
-    for mk, day, n, micro, owned, top in db.execute(
+    # constant SQL built at import, parameters bound with ?
+    for mk, day, n, micro, owned, top in db.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             _FP_EARN_SQL, (lo, hi)):
         v = (n, micro, owned, top)
         if mk in mset:
@@ -192,7 +193,8 @@ def _compute(db, zone, rlo, rhi, want, keys, settings, cost):
 
     def day_of(ts):
         return dt.datetime.fromtimestamp(ts, zone).date().isoformat()
-    for ts, micro, tokens, kind, mk in db.execute(
+    # constant SQL built at import, parameters bound with ?
+    for ts, micro, tokens, kind, mk in db.execute(  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             _EARN_ROWS_SQL, (rlo, rhi)):
         d = day_of(ts)
         if d not in want:
@@ -203,7 +205,8 @@ def _compute(db, zone, rlo, rhi, want, keys, settings, cost):
             row[stream_of_kind(kind) + "_micro"] += micro
             row["tokens"] += tokens or 0
     nnet = len(NET_COLUMNS)
-    for mid, ts, wh, ok, tok, other, sbx, state, frac, scope, *rest in db.execute(_POWER_ROWS_SQL, (rlo, rhi)):
+    # constant SQL built at import, parameters bound with ?
+    for mid, ts, wh, ok, tok, other, sbx, state, frac, scope, *rest in db.execute(_POWER_ROWS_SQL, (rlo, rhi)):  # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         d = day_of(ts)
         if d not in want:
             continue
