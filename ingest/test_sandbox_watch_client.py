@@ -316,7 +316,7 @@ def test_the_snapshot_field_never_carries_ids_paths_or_keys(mac):
     state = json.loads((mac.here.parent / W.STATE_NAME).read_text())
     for secret in (HOST, str(mac.home), str(mac.agent), str(mac.here), "KEY-SECRET", state["salt"]):
         assert secret not in text, secret
-    assert set(out) <= {"enabled", "alerts", "reenroll", "maintenance", "last_fix"}
+    assert set(out) <= {"enabled", "alerts", "reenroll", "maintenance", "last_fix", "held"}
     assert (mac.here.parent / W.STATE_NAME).stat().st_mode & 0o777 == 0o600
     assert HOST not in json.dumps(state)                           # the state file holds only a salted hash
 
@@ -328,3 +328,130 @@ def test_a_host_change_is_reported_without_either_id(mac):
     out = mac.step(60)
     assert "host_id_changed" in mac.keys(out)
     assert "host-" not in json.dumps(out)
+
+
+# ---------------------------------------------------------------- review fixes (PR 57)
+BAD_LINKS = ["https://evil.example\\@darkbloom.dev/device?code=ABCD-1234",
+             "https://evil.example\\.darkbloom.dev/device?code=ABCD-1234",
+             "https://user@darkbloom.dev/device?code=ABCD-1234",
+             "https://darkbloom.dev:8443/device?code=ABCD-1234",
+             "https://darkbloom.dev/device?code=ABCD-1234 x",
+             "https://darkbloom.dev/dev\nice?code=ABCD-1234",
+             "https://darkbloom.dev/device\t?code=ABCD-1234",
+             "https://sub.darkbloom.dev/device?code=ABCD-1234",
+             "http://darkbloom.dev/device?code=ABCD-1234"]
+
+
+@pytest.mark.parametrize("url", BAD_LINKS)
+def test_link_check_rejects_userinfo_backslash_whitespace_and_other_hosts(mac, url):
+    assert not W._darkbloom_url(url)
+    mac.write("enroll.json", {"state": "waiting_for_approval", "user_code": "ABCD-1234",
+                              "verification_uri_complete": url, "updated_at": mac.t})
+    assert W.parse_enroll(json.loads((mac.agent / "enroll.json").read_text()), mac.t) is None
+    assert W.parse_reenroll_log("Open " + url.replace(" ", "").replace("\n", "")) ["links"] == [] or "\\" not in url
+
+
+def test_the_good_link_still_passes():
+    assert W._darkbloom_url(LINK)
+
+
+def _run_to_running(mac):
+    mac.step()
+    mac.step(300)
+    mac.ops.running = True
+
+
+def test_a_run_is_capped_the_marker_stops_renewing_and_the_stuck_alert_is_raised(mac):
+    _run_to_running(mac)
+    for _ in range(W.RUN_MAX_S // 60 - 2):
+        out = mac.step(60)
+    assert out.get("maintenance") is True and "reenroll_stuck" not in mac.keys(out)
+    out = mac.step(180)                                            # past the cap, setup still alive
+    assert "reenroll_stuck" in mac.keys(out) and "maintenance" not in out
+    assert out["reenroll"]["state"] == "held"
+    out = mac.step(60)
+    assert "reenroll_stuck" in mac.keys(out) and "maintenance" not in out and "app_attest" in mac.keys(out)
+    assert len(mac.ops.launched) == 1
+    mac.ops.running = False                                        # setup finally ends: stuck alert goes, the normal flow resumes
+    out = mac.step(60)
+    assert "reenroll_stuck" not in mac.keys(out)
+
+
+def test_hidden_alerts_are_listed_as_held(mac):
+    def status(version):
+        mac.write("status.json", {"updated_at": mac.t, "session": "connected", "mode": "accepting", "jobs_running": 0,
+                                  "disks": [{"state": "offline"}], "version": version})
+    mac.log("")
+    status("1.0")
+    assert "disk_offline" in mac.keys(mac.step())
+    W.set_marker(W.Paths(mac.home, mac.agent), 600, "x", "someone", mac.t)
+    out = mac.step(10)
+    assert "disk_offline" not in mac.keys(out) and "disk_offline" in out["held"] and out["maintenance"] is True
+    (mac.home / W.MARKER_NAME).unlink()
+    status("2.0")                                                  # version change: 30 min grace, no maintenance flag
+    out = mac.step(1)
+    assert "disk_offline" not in mac.keys(out) and "disk_offline" in out["held"] and "maintenance" not in out
+
+
+def test_host_id_changed_stays_up_for_the_latch_period(mac):
+    mac.log("")
+    mac.step()
+    mac.write("enroll.json", {"host_id": "host-BBBB-2222"})
+    assert "host_id_changed" in mac.keys(mac.step(60))
+    for _ in range(W.HOST_LATCH_S // 60 - 2):
+        assert "host_id_changed" in mac.keys(mac.step(60))
+    out = mac.step(W.HOST_LATCH_S)
+    assert "host_id_changed" not in mac.keys(out)
+
+
+@pytest.mark.parametrize("name,val", [("status.json", {"updated_at": NOW, "session": "connected", "mode": "accepting",
+                                                       "jobs_running": "x", "slots": [1, 2], "disks": 5}),
+                                      ("status.json", {"updated_at": NOW, "slots": {"linux": "x", "mac": None}, "disks": "no"}),
+                                      ("process.json", [1, 2]), ("enroll.json", [1]), ("agent.json", [1]),
+                                      ("agent.json", {"workers": [], "disks": 3}), ("agent.json", {"disks": {"a": 1}}),
+                                      ("agent.json", {"workers": {"linux_arm64": {"slots": 1e999}, "macos_arm64": {"slots": 1}}})])
+def test_a_malformed_field_never_drops_the_block(mac, name, val):
+    mac.write(name, val)
+    os.utime(mac.agent / "status.json", (mac.t, mac.t))
+    (mac.home / "provider-run.json").write_text("[1]")
+    out = mac.step(1)
+    assert out["enabled"] is True and "reenroll" in out and isinstance(out["alerts"], list)
+
+
+def test_every_field_malformed_at_once_and_provider_run_a_list(mac):
+    mac.write("status.json", [1])
+    mac.write("process.json", [1])
+    mac.write("enroll.json", [1])
+    mac.write("agent.json", [1])
+    (mac.home / "provider-run.json").write_text('["x"]')
+    out = mac.step(1)
+    assert out["enabled"] is True and "status_stale" in mac.keys(out)
+
+
+def test_zero_slots_in_agent_json_use_the_saved_good_counts(mac):
+    mac.log("2026-12-01T00:00:00Z agent_starting v1\n2026-12-01T00:00:01Z session_established id=1\n")
+    mac.step()                                                     # healthy: remembers 2/1
+    mac.log(BAD_LOG)
+    mac.write("agent.json", {"workers": {"linux_arm64": {"slots": 0}, "macos_arm64": {"slots": 0}}, "disks": []})
+    mac.step(1)
+    mac.step(300)
+    assert mac.ops.launched == [(2, 1)]
+
+
+def test_print_never_removes_the_reenroll_marker(mac):
+    mac.step()
+    mac.step(300)                                                  # real run: launched, marker written
+    marker = mac.home / W.MARKER_NAME
+    assert marker.exists()
+    mac.log(BAD_LOG + "2026-12-01T00:10:00Z session_established id=1\n")
+    mac.ops.running = False
+    out = mac.step(60, dry=True)                                   # setup gone, not enrolled: a real run would clear it
+    assert marker.exists()
+    before = (mac.here.parent / W.STATE_NAME).read_text()
+    mac.step(60, dry=True)
+    assert (mac.here.parent / W.STATE_NAME).read_text() == before
+
+
+def test_uninstall_removes_the_watch_state_file():
+    sh = (HERE.parent / "client" / "install.sh").read_text()
+    assert 'sandbox-watch.json' in sh

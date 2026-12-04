@@ -43,6 +43,7 @@ SLOTS_STUCK_S = 600
 AGENT_DOWN_S = 180
 DISCONNECTED_S = 600
 HOST_CHANGE_WINDOW_S = 24 * 3600
+HOST_LATCH_S = 15 * 60          # host_id_changed stays in the post this long (the server checks about every 300 s)
 FIX_MAX_PER_DAY = 2
 FIX_WINDOW_S = 24 * 3600
 FIX_COOLDOWN_S = 30 * 60
@@ -60,6 +61,7 @@ MAX_TRIES = 6
 WINDOW_S = 24 * 3600
 ENROLLED_WAIT_S = 20 * 60
 RUN_MARKER_S = 600
+RUN_MAX_S = 30 * 60             # a re-enroll run still alive after this is stuck: the marker is no longer renewed
 ENROLL_MAX_AGE_S = 30 * 60
 ENROLL_SKEW_S = 60
 
@@ -85,8 +87,10 @@ CONDS = {
     "autofix_limit": ("critical", "Sandbox slot auto-fix limit reached"),
     "reenroll_cap": ("critical", "Sandbox re-enroll gave up"),
     "reenroll_nosession": ("critical", "Sandbox re-enrolled but no session"),
+    "reenroll_stuck": ("critical", "Sandbox re-enroll is stuck"),
 }
-FIX_CONDS = ("autofix_failed", "autofix_limit")   # about the fix itself: the marker and grace never hide them
+STUCK_MSG = "The re-enroll command has been running for over %d min without finishing; automatic alerts are back on" % (RUN_MAX_S // 60)
+FIX_CONDS = ("autofix_failed", "autofix_limit", "reenroll_stuck")   # about the fix itself: the marker and grace never hide them
 MAX_ALERTS = 12
 
 
@@ -105,6 +109,25 @@ def _load(path, default=None):
         return json.loads(Path(path).read_text())
     except (OSError, ValueError):
         return default
+
+
+def _dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def _list(v):
+    return v if isinstance(v, list) else []
+
+
+def _num(v):
+    """An int from an int or an integral float (not a bool, not text), else None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return v
+    if isinstance(v, float) and v == v and abs(v) < 1e15 and v == int(v):
+        return int(v)
+    return None
 
 
 def _tail(path, nbytes):
@@ -245,11 +268,9 @@ def usual_gap(finishes):
 
 def _slot_sum(status, field):
     tot = 0
-    for v in (status.get("slots") or {}).values():
-        try:
-            tot += int(v.get(field, 0))
-        except (TypeError, ValueError, AttributeError):
-            pass
+    for v in _dict(status.get("slots")).values():
+        n = _num(_dict(v).get(field, 0))
+        tot += n or 0
     return tot
 
 
@@ -288,18 +309,26 @@ def parse_slots(agent_json):
     try:
         w = agent_json["workers"]
         lin, mac = int(w["linux_arm64"]["slots"]), int(w["macos_arm64"]["slots"])
-        return (lin, mac) if lin >= 0 and mac >= 0 else None
-    except (KeyError, TypeError, ValueError):
+        return (lin, mac) if lin >= 0 and mac >= 0 and lin + mac > 0 else None    # 0/0 counts as missing
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
+LINK_HOST = "darkbloom.dev"
+
+
 def _darkbloom_url(url):
+    """https://darkbloom.dev/... only. Anything with userinfo, a port, a backslash, whitespace or a control character is
+    refused before the parser looks at it (browsers and urlsplit disagree about `\\` and `@`)."""
+    if not isinstance(url, str) or len(url) > 300:
+        return False
+    if any(c == "\\" or c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in url):
+        return False
     try:
         u = urlsplit(url)
-        host = u.hostname or ""
     except ValueError:
         return False
-    return u.scheme == "https" and (host == "darkbloom.dev" or host.endswith(".darkbloom.dev"))
+    return u.scheme == "https" and u.netloc == LINK_HOST
 
 
 def parse_enroll(enroll, now, started_at=None):
@@ -375,7 +404,11 @@ class RealOps:
 # ---------------------------------------------------------------- observation and conditions
 def observe(paths, now, alive=pid_alive):
     status = _load(paths.status)
-    st = status if isinstance(status, dict) else None
+    st = dict(status) if isinstance(status, dict) else None
+    if st is not None:                        # a bad field is skipped (None / empty), never fatal
+        st["slots"] = {k: v for k, v in _dict(st.get("slots")).items() if isinstance(v, dict)}
+        st["disks"] = _list(st.get("disks"))
+        st["jobs_running"] = _num(st.get("jobs_running", 0))
     mt = _mtime(paths.status)
     ts = None
     if st:
@@ -384,15 +417,15 @@ def observe(paths, now, alive=pid_alive):
         except (TypeError, ValueError):
             ts = None
     stamps = [x for x in (mt, ts) if x]
-    proc = _load(paths.agent / "process.json") or {}
-    pid = proc.get("pid") if isinstance(proc.get("pid"), int) else None
+    proc = _dict(_load(paths.agent / "process.json"))
+    pid = proc.get("pid") if isinstance(proc.get("pid"), int) and not isinstance(proc.get("pid"), bool) else None
     enroll = _load(paths.agent / "enroll.json")
     enroll = enroll if isinstance(enroll, dict) else {}
-    host = (enroll or _load(paths.agent / "state/enrollment.json") or {}).get("host_id")
+    host = (enroll or _dict(_load(paths.agent / "state/enrollment.json"))).get("host_id")
     agent_json = _load(paths.agent / "agent.json")
     agent_json = agent_json if isinstance(agent_json, dict) else {}
-    roots = [d.get("images_root") for d in (agent_json.get("disks") or []) if isinstance(d, dict)]
-    prov = _load(paths.home / "provider-run.json") or {}
+    roots = [d.get("images_root") for d in _list(agent_json.get("disks")) if isinstance(d, dict)]
+    prov = _dict(_load(paths.home / "provider-run.json"))
     log = parse_log(_tail(paths.log, LOG_TAIL_BYTES))
     reasons = [b["reason"] for b in (st or {}).values() if isinstance(b, dict) and isinstance(b.get("reason"), str)]
     return {"status": st, "status_age": now - max(stamps) if stamps else None,
@@ -439,7 +472,7 @@ def evaluate(obs, state, now):
         act["disconnected"] = "The agent has had no session for %d min" % (d // 60)
     if obs["log"]["recovery"]:
         act["slots_recovery"] = "%d slot(s) report that they need recovery" % len(obs["log"]["recovery"])
-    stuck = bool(fresh and total_slots(st) > 0 and free_slots(st) == 0 and int(st.get("jobs_running") or 0) == 0
+    stuck = bool(fresh and total_slots(st) > 0 and free_slots(st) == 0 and st.get("jobs_running") == 0
                  and st.get("mode") == "accepting")
     d = track("slots_stuck", stuck)
     if d is not None and d >= SLOTS_STUCK_S:
@@ -452,11 +485,13 @@ def evaluate(obs, state, now):
         state["host_hash"] = h
     hc = state.get("host_changed_at")
     if hc and now - hc < HOST_CHANGE_WINDOW_S:
-        if state.get("host_alert_seen") and fresh and st.get("session") == "connected":
-            state.pop("host_changed_at", None)       # reported once and the new host has a session: nothing to do
+        seen = state.get("host_alert_seen")
+        if seen and now - float(seen) >= HOST_LATCH_S and fresh and st.get("session") == "connected":
+            state.pop("host_changed_at", None)       # reported for the latch period and the new host has a session: done
             state.pop("host_alert_seen", None)
         else:
-            state["host_alert_seen"] = True
+            if not seen:
+                state["host_alert_seen"] = now       # the alert stays up HOST_LATCH_S so a server check (about 300 s) sees it
             act["host_id_changed"] = ("The Mac enrolled again as a new Sandbox host. Approve it in the Darkbloom console if it "
                                       "asks; the old host can then be removed there")
     if obs["log"]["app_attest"]:
@@ -464,13 +499,13 @@ def evaluate(obs, state, now):
                              "again. Self-heal does that automatically: the only thing needed from you is the approval tap on "
                              "the device-link notification")
     off = obs["log"]["disk_off"] or bool(obs["disk_paths_missing"])
-    if fresh and any(isinstance(x, dict) and x.get("state") not in (None, "online") for x in (st.get("disks") or [])):
+    if fresh and any(isinstance(x, dict) and x.get("state") not in (None, "online") for x in st.get("disks", [])):
         off = True
     if off:
         act["disk_offline"] = "The Sandbox work disk is offline"
     thr = usual_gap(obs["finishes"])
     if fresh and thr and obs["finishes"] and st.get("mode") == "accepting" and st.get("session") == "connected" \
-            and int(st.get("jobs_running") or 0) == 0 and free_slots(st) > 0 and obs["agent_alive"] is not False:
+            and st.get("jobs_running") == 0 and free_slots(st) > 0 and obs["agent_alive"] is not False:
         silent = now - obs["finishes"][-1]
         if silent > thr:
             act["no_jobs"] = "No completed job for %.1f h (usual-gap threshold %.1f h)" % (silent / 3600, thr / 3600)
@@ -605,6 +640,11 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
         if cur and sum(cur) > 0:
             st["good_slots"] = list(cur)
         return block("idle")
+    if st.get("stuck"):
+        if ops.setup_running():                       # the stuck setup is still alive: keep the alert up, start nothing else
+            act["reenroll_stuck"] = STUCK_MSG
+            return block("held")
+        st.pop("stuck", None)
     if run:
         return _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block)
     if not ls["bad"]:
@@ -642,7 +682,8 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
 
 
 def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
-    if not dry:
+    expired = now - run.get("launched_at", now) > RUN_MAX_S
+    if not dry and not expired:
         set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", "reenroll", now)
     rl = parse_reenroll_log(_tail(paths.setup_log, 65536))
     links = list(rl["links"])
@@ -663,9 +704,18 @@ def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
             st["good_slots"] = list(cur)
         for k in ("run", "bad_since", "last_fail", "nosession"):
             st.pop(k, None)
-        clear_marker(paths, "reenroll")
+        if not dry:
+            clear_marker(paths, "reenroll")
         return block("idle")
     running = ops.setup_running()
+    if running and expired:                          # setup has been alive past the cap: stuck, stop renewing the marker
+        st["last_fail"] = now
+        st["stuck"] = now
+        st.pop("run")
+        if not dry:
+            clear_marker(paths, "reenroll")
+        act["reenroll_stuck"] = STUCK_MSG
+        return block("held")
     if running:
         if run.get("link") and not run["enrolled"]:
             return block("approval", code=run["code"], link=run["link"])
@@ -675,13 +725,15 @@ def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
         st["last_fail"] = now
         st.pop("run")
         st.pop("bad_since", None)
-        clear_marker(paths, "reenroll")
+        if not dry:
+            clear_marker(paths, "reenroll")
         return block("cooldown")
     if now - run.get("enrolled_at", now) > ENROLLED_WAIT_S:
         st["nosession"] = now
         st.pop("run")
         st.pop("bad_since", None)
-        clear_marker(paths, "reenroll")
+        if not dry:
+            clear_marker(paths, "reenroll")
         return block("idle")
     return block("enrolled")
 
@@ -724,13 +776,16 @@ def step(home, here, snap, now=None, dry=False, ops=None, agent=None, alive=pid_
     re_block = _reenroll(paths, obs, act, state, ops, now, dry)
     if state.get("reenroll", {}).get("nosession"):
         act["reenroll_nosession"] = "The Mac enrolled again but no session came up after %d min" % (ENROLLED_WAIT_S // 60)
-    alerts = []
+    alerts, held = [], []
     for c in sorted(act):
         if suppression(c, obs, state, now, paths):
+            held.append(c)                         # still active, only hidden: the server must not call it cleared
             continue
         sev, title = CONDS[c]
         alerts.append({"key": c, "severity": sev, "title": title, "message": act[c]})
     out = {"enabled": True, "alerts": alerts[:MAX_ALERTS], "reenroll": re_block}
+    if held:
+        out["held"] = held[:MAX_ALERTS]
     if read_marker(paths, now):
         out["maintenance"] = True
     if state.get("last_fix"):

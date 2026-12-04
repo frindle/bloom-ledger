@@ -7,7 +7,7 @@ A Mac whose control.json has {"sandbox_heal": true} adds a `sandbox_watch` block
   - turns it into open alerts for /status, the Home page and /v1/alerts (open_alerts), one per key, nothing for a Mac whose
     snapshot is stale (machine-silent covers that) or whose self-heal is off,
   - sends the phone pushes (tick): a new alert once, again at most every 6 h while it stays open, one short "cleared" push for an
-    alert that paged (not for a "notice"; held while the Mac reports a maintenance marker), and a re-enroll device link once per
+    alert that paged (not for a "notice"; held while the Mac reports a maintenance marker or lists the key as held), and a re-enroll device link once per
     code with the link as the Pushover URL. The title starts with the Mac's display name. Pushes go through bloom_pushover
     (saved keys, the send_alerts switch, the per-hour cap); a push that is not sent is tried again on the next pass.
 State is in the ledger database (tables sandbox_watch_open and sandbox_watch_links), so a restart does not repeat a push."""
@@ -42,16 +42,18 @@ def _text(v, n):
 
 
 def _link(v):
-    """An https darkbloom.dev address only: it becomes a Pushover URL, so nothing else is accepted."""
+    """https://darkbloom.dev/... only: it becomes a Pushover URL, so nothing else is accepted. Userinfo, a port, backslashes,
+    whitespace and control characters are refused first (a browser and urlsplit read `evil\\@darkbloom.dev` differently)."""
     from urllib.parse import urlsplit
     if not isinstance(v, str) or len(v) > 300:
         return None
+    if any(c == "\\" or c.isspace() or ord(c) < 32 or ord(c) >= 127 for c in v):
+        return None
     try:
         u = urlsplit(v)
-        host = u.hostname or ""
     except ValueError:
         return None
-    return v if u.scheme == "https" and (host == "darkbloom.dev" or host.endswith(".darkbloom.dev")) else None
+    return v if u.scheme == "https" and u.netloc == "darkbloom.dev" else None
 
 
 def clean(v):
@@ -79,6 +81,9 @@ def clean(v):
     out = {"enabled": v.get("enabled") is True, "alerts": alerts, "reenroll": re_out}
     if v.get("maintenance") is True:
         out["maintenance"] = True
+    held = [k for k in (v.get("held") if isinstance(v.get("held"), list) else []) if isinstance(k, str) and KEY_RE.match(k)]
+    if held:
+        out["held"] = held[:MAX_ALERTS]
     fx = v.get("last_fix")
     if isinstance(fx, dict) and fx.get("what") in FIX_WHAT and fx.get("outcome") in FIX_OUTCOMES:
         out["last_fix"] = {"what": fx["what"], "outcome": fx["outcome"], "at": _text(fx.get("at"), 30) or ""}
@@ -127,20 +132,6 @@ def machine_note(db, now):
     return {m: "Sandbox: " + "; ".join(t) + "." for m, t in notes.items()}
 
 
-def watch_state(db, mid):
-    """{"enabled": bool|None, "reenroll": state, "last_fix": {...}|None} from a Mac's latest snapshot, for the Settings page.
-    enabled is None when the Mac's client does not report the block yet (an older client)."""
-    try:
-        row = db.execute("SELECT snapshot FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
-        blk = (json.loads(row[0]) or {}).get("sandbox_watch") if row else None
-    except (sqlite3.OperationalError, ValueError):
-        blk = None
-    if not isinstance(blk, dict):
-        return {"enabled": None, "reenroll": None, "last_fix": None}
-    return {"enabled": blk.get("enabled") is True, "reenroll": (blk.get("reenroll") or {}).get("state"),
-            "last_fix": blk.get("last_fix")}
-
-
 # ---------------------------------------------------------------- pushes
 def _names(db):
     try:
@@ -184,9 +175,10 @@ def tick(db, root, now, env_token="", env_user="", sender=None, log=lambda m: No
                     todo.append(("new", mid, key, who, a["title"], a["severity"], a["message"], None))
                 elif not row[4] or (row[3] is None or now - row[3] >= REPEAT_S):
                     todo.append(("repeat", mid, key, who, a["title"], a["severity"], a["message"], None))
+            held = set(blk.get("held") or [])      # active on the Mac but hidden there (grace, memory): never "cleared"
             if not blk.get("maintenance"):
                 for (m, key), (title, sev, _fa, _lp, paged) in rows.items():
-                    if m == mid and key not in cur:
+                    if m == mid and key not in cur and key not in held:
                         todo.append(("clear", mid, key, who, title, sev, "", None))
             re_blk = blk.get("reenroll") or {}
             code, link = re_blk.get("code"), re_blk.get("link")

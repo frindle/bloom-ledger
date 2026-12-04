@@ -228,3 +228,33 @@ def test_status_build_adds_the_note_to_the_machine_row(rig, tmp_path):
     rig.post(block([alert()]))
     notes = SW.machine_note(rig.db, rig.t)
     assert notes["m1"].startswith("Sandbox: ")
+
+
+# ---------------------------------------------------------------- review fixes (PR 57)
+@pytest.mark.parametrize("url", ["https://evil.example\\@darkbloom.dev/device?code=X", "https://u@darkbloom.dev/x",
+                                 "https://darkbloom.dev/a b", "https://darkbloom.dev/a\nb", "https://sub.darkbloom.dev/x"])
+def test_link_check_rejects_browser_confusable_urls(url):
+    raw = block([dict(alert(), url=url)])
+    raw["reenroll"] = {"state": "approval", "tries_24h": 1, "code": "ABCD-1234", "link": url}
+    out = SW.clean(raw)
+    assert "url" not in out["alerts"][0] and "link" not in out["reenroll"]
+
+
+def test_a_held_alert_is_never_cleared(rig):
+    rig.post(block([alert("disk_offline", title="Sandbox image disk offline")]))
+    rig.tick()
+    assert len(rig.sent) == 1
+    b = block([])
+    b["held"] = ["disk_offline"]
+    rig.post(b)
+    rig.tick(60)
+    assert len(rig.sent) == 1                                       # no "cleared" push
+    rig.post(block([alert("disk_offline", title="Sandbox image disk offline")]))
+    rig.tick(1800)
+    assert len(rig.sent) == 1                                       # and no second page 30 minutes later
+    assert rig.db.execute("SELECT COUNT(*) FROM sandbox_watch_open").fetchone()[0] == 1
+
+
+def test_clean_keeps_only_valid_held_keys():
+    out = SW.clean(dict(block(), held=["disk_offline", "BAD KEY", 3, "x" * 99] + ["a"] * 40))
+    assert out["held"][0] == "disk_offline" and all(SW.KEY_RE.match(k) for k in out["held"]) and len(out["held"]) <= SW.MAX_ALERTS
