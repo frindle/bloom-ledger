@@ -120,6 +120,15 @@ class _SnapshotConn(sqlite3.Connection):
         pass
 
 
+def ensure_books_tables(db):
+    """Create the tables a read-only books build would otherwise create itself (a write a read snapshot cannot do). Hold DB_LOCK."""
+    AX.create_schema(db)
+    AE.create_entries_table(db)
+    ACF.create_settings_table(db)
+    SPD.create_table(db)
+    MPR.create_table(db)
+
+
 @contextlib.contextmanager
 def books_reader(db):
     """A connection of its own for the books exports (tally, invoice, withdrawals) that reads one snapshot without DB_LOCK.
@@ -138,6 +147,21 @@ def books_reader(db):
         yield conn
     finally:
         conn.close()   # never wrote: closing ends the read transaction
+
+
+def warm_books(db, stop):
+    """Fill the frozen-day store with every closed day, once at start and again just after each UTC midnight, on a read snapshot
+    of its own. Nothing waits on it: a request that arrives first builds what it needs the same way and the store keeps it."""
+    while not stop.is_set():
+        try:
+            with DB_LOCK:
+                ensure_books_tables(db)
+            with books_reader(db) as rdb:
+                INV.build_invoice_months(rdb, time.time())
+        except Exception as e:   # a warm-up is a convenience; never take the server down
+            log("books warm-up failed: %s" % type(e).__name__)
+        now = time.time()
+        stop.wait(86400 - now % 86400 + 120)
 
 
 def log(msg):
@@ -423,13 +447,15 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             period = (q.get("period") or ["month"])[0]
             machine = (q.get("machine") or [None])[0] or None
-            with DB_LOCK:
-                today = (q.get("today") or [ACF.utc_today()])[0]
-                AX.create_schema(self.server.db)
-                try:
-                    self.reply(200, AS.build(self.server.db, today, period, machine))
-                except ValueError:
-                    self.reply(400, {"error": "bad period or date"})
+            today = (q.get("today") or [ACF.utc_today()])[0]
+            with DB_LOCK:   # only the table setup; the tally runs on a read snapshot of its own, so ingest never waits behind it
+                ensure_books_tables(self.server.db)
+            try:
+                with books_reader(self.server.db) as rdb:
+                    body = AS.build(rdb, today, period, machine)
+                self.reply(200, body)
+            except ValueError:
+                self.reply(400, {"error": "bad period or date"})
         elif self.path.split("?", 1)[0] == "/v1/accounting/day":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             date = (q.get("date") or [""])[0]
@@ -459,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] in ("/v1/tally/monthly", "/v1/tally/months"):
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = TL.tally_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -470,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] in ("/v1/invoice/monthly", "/v1/invoice/months"):
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = INV.invoice_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -481,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path.split("?", 1)[0] == "/v1/withdrawals":
             with DB_LOCK:
-                AX.create_schema(self.server.db)
+                ensure_books_tables(self.server.db)
             with books_reader(self.server.db) as rdb:
                 code, ctype, data = WD.withdrawals_response(rdb, self.path, time.time())
             self.send_response(code)
@@ -971,6 +997,7 @@ def main():
     if IFX.config() is not None:
         log("influx copy on: %s" % urllib.parse.urlsplit(IFX.config()["url"]).netloc)
         threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()
+    threading.Thread(target=warm_books, args=(db, stop), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.db = db
     log(f"listening on :{PORT}, data {ROOT}")

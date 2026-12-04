@@ -33,9 +33,9 @@ COST_COLUMNS = (("power_cost_cents", "Metered power"), ("depreciation_cents", "D
                 ("entries_deductible_cents", "Purchases and other expenses"))
 
 
-def build_invoice(db, month, now, today=None):
+def build_invoice(db, month, now, today=None, store=None):
     """The invoice dict for `month` (YYYY-MM); ValueError for a malformed month."""
-    tally = TL.build_month(db, month, now, today)
+    tally, day_rows = TL.build_month_rows(db, month, now, today, store)
     start, end = TL.month_bounds(month)
     settings = CF.effective_settings(db, end)["values"]
     day_tz = CF.ACCOUNTING_TZ
@@ -60,7 +60,7 @@ def build_invoice(db, month, now, today=None):
              for k, key, label in LINE_KINDS]
     if "other" in cents:
         lines.append({"key": "other", "label": "Other earlier pay", "amount_cents": cents["other"], "count": 0, "tokens": 0})
-    t = RP.totals(RP.day_rows(db, day_tz, start, end, None, None))
+    t = RP.totals(day_rows)   # the stream minute counts do not depend on settings, so the tally's own day rows serve
     usage = {"tokens": sum(v["tokens"] for v in kinds.values()), "jobs": sum(v["count"] for v in kinds.values()),
              "inference_minutes": t["gpu_minutes"], "sandbox_minutes": t["sandbox_minutes"], "vcpu_seconds": None}
     totals = tally["totals"]
@@ -81,11 +81,11 @@ def _next(month):
     return "%04d-%02d" % (y + (m == 12), m % 12 + 1)
 
 
-def build_invoice_months(db, now, today=None):
+def build_invoice_months(db, now, today=None, store=None):
     """{"generated_at", "months": [{"month", "final", "hash"}]} for every month with data, oldest first (hash is the invoice's)."""
     rows = []
     for key in TL.months_with_data(db):
-        inv = build_invoice(db, key, now, today)
+        inv = build_invoice(db, key, now, today, store)
         rows.append({"month": key, "final": inv["final"], "hash": inv["hash"]})
     return {"generated_at": P.utc_iso(now), "months": rows}
 
