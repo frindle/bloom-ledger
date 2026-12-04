@@ -15,7 +15,7 @@ import bloom_web as W
 import dom_support as D
 import bloom_accounting_page as PG
 from server_fixture import web  # noqa: F401, E402
-from test_home_page_rack import fleet, run as run_home, row, texts  # noqa: E402
+from test_home_page_rack import fleet, run as run_home  # noqa: E402
 from test_now_status import mac, run_page  # noqa: E402,F401
 
 HERE = Path(__file__).resolve().parent
