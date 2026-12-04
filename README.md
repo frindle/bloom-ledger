@@ -70,7 +70,7 @@ Adding a brand-new Mac from a fresh box (power settings, Darkbloom install, mach
 
 ## Pages
 
-Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Day log - Tax - Machines (add or revoke a Mac) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
+Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
 
 ## Troubleshooting
 
