@@ -74,6 +74,11 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
             alerts.append(dict(a, name=who, text="%s: %s" % (who, a["text"])))
     except Exception:   # noqa: BLE001 - no SSD table yet
         pass
+    try:   # what the Sandbox watch on a Mac reports (only Macs that opted in with control.json sandbox_heal)
+        import bloom_sandbox_alerts as SWA
+        alerts.extend(SWA.open_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
     return alerts
 
 

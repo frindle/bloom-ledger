@@ -3,12 +3,19 @@
 
   bloom-now.py            build one snapshot and POST it to <ingest>/v1/status/now
   bloom-now.py --print    print the snapshot that would be sent (no token needed, nothing sent)
+  bloom-now.py --watch-path   print the Sandbox status.json launchd should watch (nothing when there is none); used by install.sh
 
-Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom, except the three opt-ins in control.json: model switching (bloom_control.py), restoring
-pinned settings (bloom_restore.py) and the control-panel actions (bloom_act.py), each limited to the commands named there. Failures are silent: the next minute tries again."""
+launchd starts it every 60 s and, where the Sandbox add-on is installed, whenever the add-on's status.json changes
+(WatchPaths in the job's plist: no process of its own). Only a change to what the ledger shows (mode, jobs, slots) counts:
+the agent rewrites the file every ~30 s, and a rewrite with the same figures posts nothing before the 60 s interval run.
+Runs less than 5 s apart post once; a write that lands during a run gets one more run.
+
+Same address and Keychain token as bloom-ship.py. Read-only toward Darkbloom, except the four opt-ins in control.json: model switching (bloom_control.py), restoring
+pinned settings (bloom_restore.py), the control-panel actions (bloom_act.py) and the Sandbox watch (bloom_sandbox_watch.py: slot recovery, re-enroll), each limited to the commands named there. Failures are silent: the next minute tries again."""
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,12 +25,31 @@ import bloom_gauge as G  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
 import bloom_now as N  # noqa: E402
 import bloom_restore as R  # noqa: E402
+import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     home = LG.home_dir()
+    if "--watch-path" in argv:
+        w = N.watch_path()
+        if w:
+            print(w)
+        return 0
+    rc = run_once(argv, home)
+    if "--print" not in argv and rc == 0:
+        # launchd does not watch the file while this job runs, so a write that landed during the run may never fire it:
+        # look again, and run once more (never more than once) when the Sandbox figures changed meanwhile.
+        w = N.watch_path()
+        if w and N.changed_since_last_run(home, w):
+            rc = run_once(argv, home)
+    return rc
+
+
+def run_once(argv, home):
+    if "--print" not in argv and not N.throttle(home, path=N.watch_path()):
+        return 0
     snap = N.build(home)
     try:
         snap["control"] = C.step(home, Path(__file__).resolve().parent, snap, dry="--print" in argv)   # --print never runs a command
@@ -51,6 +77,10 @@ def main(argv=None):
         if health:
             snap["gauge"] = health
     except Exception:  # noqa: BLE001 - this must never stop the status post
+        pass
+    try:   # opt-in (control.json "sandbox_heal"): watch this Mac's Sandbox, recover slots, re-enroll; the ledger raises the alerts
+        snap["sandbox_watch"] = W.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
+    except Exception:  # noqa: BLE001 - the watch must never stop the status post
         pass
     if "--print" in argv:
         print(json.dumps(snap, indent=2, sort_keys=True))

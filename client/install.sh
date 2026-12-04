@@ -22,6 +22,11 @@
 #                   next to the client). Off unless given, and still needs the per-Mac switch in the ledger. Runs only the
 #                   commands in bloom_actions.py (restart, autopilot, idle, cache limit, auto-update, Sandbox pause / resume /
 #                   schedule off), one at a time, never start, stop, update or --force. Rerunning without it turns it off again
+#   --sandbox-heal  let this Mac's client watch its own Darkbloom Sandbox and heal it (writes control.json next to the client). Off
+#                   unless given. Detects the Sandbox health problems, and only then: recovers stuck slots (at most 2 per 24 h)
+#                   and re-enrolls the Mac with `darkbloom sandbox setup` when the App Attest key stops signing (at most 6 per
+#                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
+#                   --force, start, update, report, uninstall or pause. Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -40,7 +45,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 REMOTE_ACTIONS=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -56,6 +61,7 @@ while [ $# -gt 0 ]; do
     --auto-switch) AUTO_SWITCH=1; shift ;;
     --auto-restore) AUTO_RESTORE=1; shift ;;
     --remote-actions) REMOTE_ACTIONS=1; shift ;;
+    --sandbox-heal) SANDBOX_HEAL=1; shift ;;
     --replace-old) REPLACE_OLD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-data) DELETE_DATA=1; shift ;;
@@ -98,9 +104,9 @@ if [ "$UNINSTALL" = 1 ]; then
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
-  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
+  rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
-  rm -f "$DBK/ledger.json"
+  rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
   if [ "$DELETE_DATA" = 1 ]; then
     rm -rf "$DBK/ledger-spool"
     say "removed the LaunchAgents, the client, the Keychain token and the spool. Darkbloom's own files were not touched."
@@ -227,9 +233,13 @@ printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
   "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
-if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ]; then
-  printf '{"auto_switch": %s, "auto_restore": %s, "remote_actions": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
-    "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ]; then
+  printf '{"auto_switch": %s, "auto_restore": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+    "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
+    "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+fi
+if [ "$SANDBOX_HEAL" = 1 ]; then
+  say "Sandbox self-heal is on for this Mac (watches its own Sandbox, recovers slots, re-enrolls); rerun the installer without --sandbox-heal to turn it off"
 fi
 if [ "$REMOTE_ACTIONS" = 1 ]; then
   say "control-panel actions are allowed on this Mac (turn them on per Mac in the ledger; they stay off until you do)"
@@ -328,6 +338,8 @@ plist() {
       daily) printf '%s\n' '  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>1</integer><key>Minute</key><integer>5</integer></dict>' ;;
       *) printf '  <key>StartInterval</key><integer>%s</integer>\n' "$kind" ;;
     esac
+    # bloom-now also runs when the Sandbox agent's status.json changes (WatchPaths: launchd does the watching, nothing of ours runs)
+    if [ "$job" = now ] && [ -n "$WATCH" ]; then printf '  <key>WatchPaths</key><array><string>%s</string></array>\n' "$WATCH"; fi
     printf '%s\n' '  <key>RunAtLoad</key><true/>' \
       '  <key>ProcessType</key><string>Background</string>' \
       "  <key>StandardOutPath</key><string>$APP/logs/$job.log</string>" \
@@ -344,6 +356,8 @@ plist() {
   done
 }
 
+# The Sandbox agent's status.json, when the add-on is installed; empty otherwise (the job then runs on its interval only).
+WATCH=$("$PY" "$BIN/bloom-now.py" --watch-path 2>/dev/null) || WATCH=""
 plist power keepalive bloom-power-log.py
 plist archive 900 bloom-archive.py
 plist ship 60 bloom-ship.py

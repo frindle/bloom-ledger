@@ -2,7 +2,7 @@
 
 A small self-hosted ledger for people who run Darkbloom on Macs. It keeps a private, tamper-evident record of what each Mac earned and how much power it used, shows it on a clean dashboard, alerts you when a Mac goes quiet, and works out a tax-year summary (income, power cost, depreciation).
 
-- Reads Darkbloom's files and API. By default it never changes anything Darkbloom owns. Only if you install a Mac with `--auto-switch`, `--auto-restore` or `--remote-actions` (all off unless you ask) does its client run a few of Darkbloom's own commands (see "Settings check" and "Control panel"). Every Mac also runs three read-only system lookups to report how it can be reached (`scutil --get LocalHostName`, `ifconfig`, `netstat`).
+- Reads Darkbloom's files and API. By default it never changes anything Darkbloom owns. Only if you install a Mac with `--auto-switch`, `--auto-restore`, `--remote-actions` or `--sandbox-heal` (all off unless you ask) does its client run a few of Darkbloom's own commands (see "Settings check" and "Control panel"). Every Mac also runs three read-only system lookups to report how it can be reached (`scutil --get LocalHostName`, `ifconfig`, `netstat`).
 - Everything stays on your network. No cloud account, no telemetry.
 - Python standard library only. One container or one launchd service.
 
@@ -70,7 +70,7 @@ Adding a brand-new Mac from a fresh box (power settings, Darkbloom install, mach
 
 ## Pages
 
-Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Day log - Tax - Machines (add or revoke a Mac) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
+Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
 
 ## Troubleshooting
 
@@ -83,6 +83,8 @@ Run `doctor` on the server (above) and `python3 "$HOME/Library/Application Suppo
 - "pairing failed" in the installer: the code was already used or is older than 30 minutes. Make a new one in Machines > New token.
 - Forgot the password: Docker: `docker compose exec bloom-ledger python3 /app/server.py reset-admin`. Mac server: `BLOOM_DATA="$HOME/Library/Application Support/bloom-ledger-server" PYTHONPATH=lib:ingest python3 ingest/server.py reset-admin` from the project folder. Then open `/setup`.
 - Five wrong passwords lock the login for a minute; wait and try again.
+
+Sandbox jobs appear within a few seconds. The Mac's `bloom-now` job runs every 60 seconds and also when the Sandbox agent's `status.json` changes (a launchd `WatchPaths` entry that `install.sh` writes where the add-on is installed, and that the hourly self-update adds to an older install; launchd does the watching, so nothing extra runs on the Mac). Only a change to what the ledger shows (mode, session, jobs, slots, updating, disks) triggers an extra run; the agent's own rewrite every 30 seconds with the same figures does not, so a Mac posts about once a minute as before. Runs less than 5 seconds apart post once. The Status page's Sandbox card and the home page's Sandbox column poll `GET /v1/now/sandbox` every 5 seconds while the tab is visible. A Sandbox reading older than 180 seconds counts as "not reporting" everywhere.
 
 ## Settings you can change (environment)
 
@@ -116,6 +118,8 @@ Nothing is checked until you choose. Open Machines, then "Settings" under the Ma
 On Settings, under "Control panel", each Mac has a block with a Screen Sharing link and, on a Mac you allowed it on, buttons for the everyday Darkbloom and Sandbox actions, so you do not need a terminal.
 
 **Actions are off unless you opt in, twice.** Install the Mac with `--remote-actions` (this writes `"remote_actions": true` to `control.json` next to the client), then press "Turn on" for that Mac in the Control panel. You queue an action on the ledger; it goes to the Mac in the reply to its next status post (up to a minute); the Mac checks it again against one table (`lib/bloom_actions.py`) and runs it, then reports `ok`, `failed`, `rejected` or `skipped:<reason>` with the seconds it took. Never the command's output. One action waits per Mac at a time, and one that no Mac picks up within 10 minutes is dropped. Each command is an argv list, never a shell string, with a 60 second timeout.
+
+**Sandbox self-heal is off unless you opt in on the Mac.** Install it with `--sandbox-heal` (or put `"sandbox_heal": true` in `control.json` next to the client; there is no switch on the ledger, Settings only shows the state). The client then watches the Sandbox agent's local files on its existing 60-second run (no extra job or process) and reports open alerts in the status post; the ledger lists them under Alerts and pushes each new one to your phone once (the Mac's name first), repeats at most every 6 hours while it stays open, and sends one short "cleared" push. It does two things: recovers Sandbox slots that need it (only with 0 jobs, at most 2 tries a day, 30 minutes apart, never inside a maintenance marker `~/.darkbloom/sandbox-maintenance.json` or 30 minutes after a version change), and re-enrolls the Mac with `darkbloom sandbox setup --yes --no-browser` when App Attest has failed with no session since for 5 minutes (one at a time, 30 minutes apart, at most 6 a day; a run still alive after 30 minutes is called stuck, raises an alert and stops hiding the other alerts). You get the approval link as a push; you tap Approve. It never uses `--force`, never starts or touches the Darkbloom provider, and never reports, uninstalls or pauses anything.
 
 | Action | Runs | Guard |
 |---|---|---|
