@@ -412,6 +412,40 @@ def test_host_id_changed_stays_up_for_the_latch_period(mac):
     assert "host_id_changed" not in mac.keys(out)
 
 
+def test_two_host_changes_far_apart_are_both_reported_for_the_full_latch(mac):
+    mac.log("")
+    mac.status({"updated_at": NOW, "session": "connecting", "mode": "accepting", "jobs_running": 0})
+    mac.step()
+    mac.write("enroll.json", {"host_id": "host-BBBB-2222"})
+    assert "host_id_changed" in mac.keys(mac.step(60))              # the first change is reported, no session ever follows
+    assert "host_id_changed" not in mac.keys(mac.step(W.HOST_CHANGE_WINDOW_S + 60))   # the window expires with the old latch still stored
+    mac.write("enroll.json", {"host_id": "host-CCCC-3333"})
+    assert "host_id_changed" in mac.keys(mac.step(60))
+    mac.status({"updated_at": mac.t, "session": "connected", "mode": "accepting", "jobs_running": 0})
+    for _ in range(W.HOST_LATCH_S // 60 - 2):
+        assert "host_id_changed" in mac.keys(mac.step(60))          # a connected step inside the latch period does not end it early
+    assert "host_id_changed" not in mac.keys(mac.step(W.HOST_LATCH_S))
+
+
+def test_a_stuck_run_with_a_healthy_log_keeps_the_alert_while_setup_runs(mac):
+    _run_to_running(mac)
+    for _ in range(W.RUN_MAX_S // 60 + 3):
+        out = mac.step(60)
+    assert "reenroll_stuck" in mac.keys(out)
+    mac.log("2026-12-01T00:00:00Z agent_starting v1\n2026-12-01T00:00:01Z session_established id=1\n")   # the log now looks healthy
+    out = mac.step(60)
+    assert "reenroll_stuck" in mac.keys(out) and out["reenroll"]["state"] == "held"
+    mac.ops.running = False
+    out = mac.step(60)
+    assert "reenroll_stuck" not in mac.keys(out) and out["reenroll"]["state"] == "idle"
+
+
+def test_the_server_table_matches_the_client_conditions():
+    sys.path.insert(0, str(HERE))
+    import bloom_sandbox_alerts as SA
+    assert SA.KNOWN == W.CONDS
+
+
 @pytest.mark.parametrize("name,val", [("status.json", {"updated_at": NOW, "session": "connected", "mode": "accepting",
                                                        "jobs_running": "x", "slots": [1, 2], "disks": 5}),
                                       ("status.json", {"updated_at": NOW, "slots": {"linux": "x", "mac": None}, "disks": "no"}),

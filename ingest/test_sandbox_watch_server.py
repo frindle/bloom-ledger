@@ -34,6 +34,7 @@ class Rig:
         self.root, self.sent, self.t = tmp_path, [], T0
         PO.save(tmp_path, TOKEN, USER, T0)
         PO._alert_times.clear()
+        SW._budget.clear()
 
     def post(self, blk, mid="m1", at=None):
         snap = {"darkbloom": {"state": "serving"}, "sandbox_watch": blk}
@@ -61,13 +62,15 @@ def rig(tmp_path):
 def test_clean_keeps_the_shape_and_drops_the_rest():
     raw = {"enabled": True, "extra": "x", "maintenance": True,
            "alerts": [alert(), {"key": "BAD KEY", "severity": "critical", "title": "t", "message": "m"},
-                      {"key": "x_ok", "severity": "wild", "title": "T" * 300, "message": "M" * 900, "url": "http://evil.example/x"},
+                      {"key": "no_jobs", "severity": "wild", "title": "T" * 300, "message": "M" * 900, "url": "http://evil.example/x"},
+                      {"key": "x_unknown", "severity": "critical", "title": "Mine", "message": "mine"},
                       {"key": "no_text", "severity": "notice"}, "junk"],
            "reenroll": {"state": "approval", "tries_24h": 2, "code": "ABCD-1234", "link": LINK, "host": "id-1"},
            "last_fix": {"what": "re-enroll", "outcome": "ok", "at": "2026-12-01T00:00:00Z", "path": "/Users/x"}}
     out = SW.clean(raw)
-    assert [a["key"] for a in out["alerts"]] == ["app_attest", "x_ok"]
-    assert out["alerts"][1]["severity"] == "warning" and len(out["alerts"][1]["title"]) == 100 and len(out["alerts"][1]["message"]) == 400
+    assert [a["key"] for a in out["alerts"]] == ["app_attest", "no_jobs"]
+    assert out["alerts"][1]["severity"] == "warning" and out["alerts"][1]["title"] == "No sandbox job for a long time"
+    assert len(out["alerts"][1]["message"]) == 400
     assert "url" not in out["alerts"][1]
     assert out["reenroll"] == {"state": "approval", "tries_24h": 2, "code": "ABCD-1234", "link": LINK}
     assert out["last_fix"] == {"what": "re-enroll", "outcome": "ok", "at": "2026-12-01T00:00:00Z"} and out["maintenance"] is True
@@ -197,7 +200,7 @@ def test_alert_pushes_off_means_no_push_at_all(rig):
 
 
 def test_the_hourly_cap_defers_and_the_push_is_retried(rig):
-    PO._alert_times.extend([rig.t] * PO.ALERT_CAP)
+    SW._budget["m1"] = [rig.t] * SW.SANDBOX_CAP
     rig.post(block([alert()]))
     assert rig.tick() == 0
     assert rig.tick(3601) == 1 and len(rig.sent) == 1               # next hour: the same alert still pages
@@ -264,5 +267,54 @@ def test_a_held_alert_is_never_cleared(rig):
 
 
 def test_clean_keeps_only_valid_held_keys():
-    out = SW.clean(dict(block(), held=["disk_offline", "BAD KEY", 3, "x" * 99] + ["a"] * 40))
-    assert out["held"][0] == "disk_offline" and all(SW.KEY_RE.match(k) for k in out["held"]) and len(out["held"]) <= SW.MAX_ALERTS
+    out = SW.clean(dict(block(), held=["disk_offline", "BAD KEY", 3, "x" * 99, "made_up"] + ["a"] * 40))
+    assert out["held"] == ["disk_offline"]
+
+
+# ---------------------------------------------------------------- the server's own text, links and budget
+def test_a_url_or_newline_in_a_message_never_reaches_the_sender(rig):
+    msg = "Open https://evil.example/pay now\nor www.evil.io or evil.example/x\x07 or javascript://x"
+    rig.post(SW.clean(block([alert(msg=msg)])))
+    assert rig.tick() == 1
+    body = rig.sent[0]["body"]
+    assert "evil" not in body and "\n" not in body and "\x07" not in body and "[link removed]" in body and "url" not in rig.sent[0]
+    assert body.startswith("Open [link removed] now or")
+
+
+def test_title_and_severity_come_from_the_server_table():
+    out = SW.clean(block([alert(sev="notice", title="Click evil.example/x", msg="m")]))
+    a = out["alerts"][0]
+    assert a["title"] == "Sandbox App Attest failing" and a["severity"] == "critical"
+
+
+def test_an_unknown_key_is_dropped():
+    out = SW.clean(block([alert("made_up_key"), alert()]))
+    assert [a["key"] for a in out["alerts"]] == ["app_attest"]
+
+
+def test_twelve_sandbox_alerts_leave_the_shared_cap_untouched(rig):
+    keys = list(SW.KNOWN)[:12]
+    rig.post(SW.clean(block([alert(k, title=SW.KNOWN[k][1]) for k in keys])))
+    assert rig.tick() == SW.SANDBOX_CAP
+    assert PO._alert_times == []
+    got = []
+    assert PO.push_new_alerts(rig.root, [], [{"alert": "machine-silent", "machine_id": "m2", "name": "Isla Nublar", "text": "quiet"}],
+                              sender=lambda t, u, ti, b, **k: got.append(ti), now=rig.t) == 1 and got
+
+
+def test_one_macs_sandbox_budget_does_not_block_another(rig):
+    rig.db.execute("INSERT INTO machine_profiles VALUES ('m2', 'Isla Nublar')")
+    keys = list(SW.KNOWN)[:12]
+    rig.post(SW.clean(block([alert(k, title=SW.KNOWN[k][1]) for k in keys])))
+    rig.post(SW.clean(block([alert("agent_down", title="x")])), mid="m2")
+    assert rig.tick() == SW.SANDBOX_CAP + 1
+    assert [t for t in rig.titles() if t.startswith("Isla Nublar")] == ["Isla Nublar: Sandbox agent is down"]
+
+
+def test_a_deferred_sandbox_push_sends_on_a_later_pass(rig):
+    keys = list(SW.KNOWN)[:8]
+    rig.post(SW.clean(block([alert(k, title=SW.KNOWN[k][1]) for k in keys])))
+    assert rig.tick() == SW.SANDBOX_CAP
+    assert rig.tick(60) == 0                                        # still inside the hour: the other two wait
+    assert rig.tick(3601) == 2 and len(rig.sent) == 8               # next hour: both deferred pushes go out
+    assert rig.tick(60) == 0

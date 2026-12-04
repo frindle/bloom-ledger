@@ -161,8 +161,9 @@ def push_new_alerts(root, prev_keys, alerts, env_token="", env_user="", now=None
     return sent
 
 
-def push_one(root, title, body, url=None, env_token="", env_user="", now=None, sender=None, log=lambda m: None):
-    """One push that counts against the shared per-hour cap. Returns "sent", "off" (alert pushes are off or Pushover is not
+def push_one(root, title, body, url=None, env_token="", env_user="", now=None, sender=None, log=lambda m: None, budget=None):
+    """One push that counts against the shared per-hour cap, or against `budget` (a (times list, cap) pair owned by the caller)
+    instead of it. Returns "sent", "off" (alert pushes are off or Pushover is not
     configured: nothing to retry), "capped" or "failed" (try again later). `url` is passed to the sender only when set."""
     try:
         if not alerts_on(root):
@@ -171,11 +172,12 @@ def push_one(root, title, body, url=None, env_token="", env_user="", now=None, s
         if not token:
             return "off"
         now = time.time() if now is None else now
+        times, cap = budget if budget else (_alert_times, ALERT_CAP)
         with _lock:
-            if len(_recent(_alert_times, now)) >= ALERT_CAP:
-                log("alert push failed: cap of %d an hour reached, deferred" % ALERT_CAP)
+            if len(_recent(times, now)) >= cap:
+                log("alert push failed: cap of %d an hour reached, deferred" % cap)
                 return "capped"
-            _alert_times.append(now)
+            times.append(now)
         (sender or send)(token, user, title[:250], body[:1024], **({"url": url} if url else {}))
         return "sent"
     except Exception as e:  # noqa: BLE001

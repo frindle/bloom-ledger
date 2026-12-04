@@ -494,6 +494,7 @@ def evaluate(obs, state, now):
         old = state.get("host_hash")
         if old and old != h:
             state["host_changed_at"] = now
+            state.pop("host_alert_seen", None)       # a new change starts its own latch period
         state["host_hash"] = h
     hc = state.get("host_changed_at")
     if hc and now - hc < HOST_CHANGE_WINDOW_S:
@@ -646,17 +647,17 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
     def block(name, **extra):
         return dict({"state": name, "tries_24h": len(st["tries"])}, **extra)
 
+    if st.get("stuck"):
+        if ops.setup_running():                       # the stuck setup is still alive: keep the alert up, start nothing else
+            act["reenroll_stuck"] = STUCK_MSG
+            return block("held")
+        st.pop("stuck", None)
     if ls["healthy"] and not run:
         st.pop("bad_since", None)
         st.pop("nosession", None)
         if cur and sum(cur) > 0:
             st["good_slots"] = list(cur)
         return block("idle")
-    if st.get("stuck"):
-        if ops.setup_running():                       # the stuck setup is still alive: keep the alert up, start nothing else
-            act["reenroll_stuck"] = STUCK_MSG
-            return block("held")
-        st.pop("stuck", None)
     if run:
         return _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block)
     if not ls["bad"]:

@@ -23,9 +23,27 @@ STALE_S = 180
 REPEAT_S = 6 * 3600
 KEEP_LINK_S = 7 * 86400
 MAX_ALERTS = 12
+SANDBOX_CAP = 6          # sandbox pushes per hour per Mac; own budget, never the shared PO.ALERT_CAP
+_budget = {}             # machine_id -> push times (last hour)
+# The keys a Mac can raise (client/bloom_sandbox_watch.py CONDS): the server's own severity and title. Anything else is dropped.
+KNOWN = {
+    "slots_recovery": ("warning", "Sandbox slots need recovery"),
+    "slots_stuck": ("warning", "Sandbox has no free slots"),
+    "host_id_changed": ("notice", "Sandbox host ID changed"),
+    "app_attest": ("critical", "Sandbox App Attest failing"),
+    "agent_down": ("critical", "Sandbox agent is down"),
+    "status_stale": ("warning", "Sandbox status file is stale"),
+    "disconnected": ("warning", "Sandbox agent is disconnected"),
+    "disk_offline": ("critical", "Sandbox image disk offline"),
+    "no_jobs": ("warning", "No sandbox job for a long time"),
+    "autofix_failed": ("critical", "Sandbox slot auto-fix failed"),
+    "autofix_limit": ("critical", "Sandbox slot auto-fix limit reached"),
+    "reenroll_cap": ("critical", "Sandbox re-enroll gave up"),
+    "reenroll_nosession": ("critical", "Sandbox re-enrolled but no session"),
+    "reenroll_stuck": ("critical", "Sandbox re-enroll is stuck"),
+}
 KEY_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9-]{4,32}$")
-SEVERITIES = ("critical", "warning", "notice")
 REENROLL_STATES = ("off", "idle", "holding", "held", "cooldown", "capped", "running", "approval", "enrolled")
 FIX_WHAT = ("slot-recovery", "re-enroll")
 FIX_OUTCOMES = ("ok", "ok-slots-differ", "failed")
@@ -55,6 +73,24 @@ def _darkbloom_host(netloc):
     return netloc.endswith(".darkbloom.dev") and all(head.split("."))
 
 
+def _url_like(tok):
+    """A whitespace-free token that a phone would turn into a tappable link: scheme://..., www.... or host.tld/... (no regex)."""
+    t = tok.lower()
+    if "://" in t or t.startswith("www."):
+        return True
+    host, slash, _rest = t.partition("/")
+    return bool(slash) and "." in host.strip("(<[\"'") and host.rstrip(".")[-1:].isalnum() and not host.startswith(".")
+
+
+def _message(v):
+    """The Mac's message as plain text: control characters and newlines become single spaces, links become [link removed]."""
+    if not isinstance(v, str):
+        return None
+    words = "".join(" " if (c.isspace() or ord(c) < 32 or ord(c) == 127) else c for c in v).split()
+    text = " ".join("[link removed]" if _url_like(w) else w for w in words)[:400].strip()
+    return text or None
+
+
 def _link(v):
     """https on darkbloom.dev or one of its subdomains only (the device link is on api-sandbox.darkbloom.dev): it becomes a
     Pushover URL, so nothing else is accepted. Userinfo, a port, backslashes,
@@ -77,13 +113,13 @@ def clean(v):
         return None
     alerts = []
     for a in v.get("alerts")[:MAX_ALERTS] if isinstance(v.get("alerts"), list) else []:
-        if not isinstance(a, dict) or not isinstance(a.get("key"), str) or not KEY_RE.match(a["key"]):
+        if not isinstance(a, dict) or not isinstance(a.get("key"), str) or a["key"] not in KNOWN:
             continue
-        title, msg = _text(a.get("title"), 100), _text(a.get("message"), 400)
-        if not title or not msg:
+        msg = _message(a.get("message"))
+        if not msg:
             continue
-        row = {"key": a["key"], "severity": a.get("severity") if a.get("severity") in SEVERITIES else "warning",
-               "title": title, "message": msg}
+        sev, title = KNOWN[a["key"]]               # severity and title are the server's, never the Mac's
+        row = {"key": a["key"], "severity": sev, "title": title, "message": msg}
         if _link(a.get("url")):
             row["url"] = a["url"]
         alerts.append(row)
@@ -96,7 +132,7 @@ def clean(v):
     out = {"enabled": v.get("enabled") is True, "alerts": alerts, "reenroll": re_out}
     if v.get("maintenance") is True:
         out["maintenance"] = True
-    held = [k for k in (v.get("held") if isinstance(v.get("held"), list) else []) if isinstance(k, str) and KEY_RE.match(k)]
+    held = [k for k in (v.get("held") if isinstance(v.get("held"), list) else []) if isinstance(k, str) and k in KNOWN]
     if held:
         out["held"] = held[:MAX_ALERTS]
     fx = v.get("last_fix")
@@ -159,6 +195,10 @@ def _title(who, text):
     return ("%s: %s" % (who, text))[:250]
 
 
+def _push(mid, root, title, body, url, env_token, env_user, now, sender, log):
+    return PO.push_one(root, title, body, url, env_token, env_user, now, sender, log, budget=(_budget.setdefault(mid, []), SANDBOX_CAP))
+
+
 def tick(db, root, now, env_token="", env_user="", sender=None, log=lambda m: None, lock=None):
     """One pass: push what is due, clear what ended. Returns the number of pushes sent. Never raises.
     `lock` (the ledger's DB_LOCK) is held only around database work, never around a Pushover call."""
@@ -207,17 +247,17 @@ def tick(db, root, now, env_token="", env_user="", sender=None, log=lambda m: No
                 if not row[4] or sev == "notice":     # never paged, or a one-off notice: forget it quietly
                     done_clear.append((mid, key))
                     continue
-                res = PO.push_one(root, _title(who, "cleared"), "%s is clear again." % title, None, env_token, env_user, now, sender, log)
+                res = _push(mid, root, _title(who, "cleared"), "%s is clear again." % title, None, env_token, env_user, now, sender, log)
                 if res in ("sent", "off"):
                     done_clear.append((mid, key))
                 sent += res == "sent"
             elif kind == "link":
-                res = PO.push_one(root, _title(who, title), body, url, env_token, env_user, now, sender, log)
+                res = _push(mid, root, _title(who, title), body, url, env_token, env_user, now, sender, log)
                 if res in ("sent", "off"):
                     done_link.append((mid, key))
                 sent += res == "sent"
             else:
-                res = PO.push_one(root, _title(who, "%s%s" % ("Sandbox: " if not title.lower().startswith("sandbox") else "", title)),
+                res = _push(mid, root, _title(who, "%s%s" % ("Sandbox: " if not title.lower().startswith("sandbox") else "", title)),
                                   body, None, env_token, env_user, now, sender, log)
                 done_open.append((mid, key, title, sev, res == "sent", kind))
                 sent += res == "sent"
