@@ -200,18 +200,19 @@ WATCH_JOB = PREFIX + "now"
 
 def ensure_watch(agents_dir, watch_path, uid=None, run=subprocess.run, sleep=time.sleep):
     """Make the "now" LaunchAgent's WatchPaths exactly [watch_path] (the Sandbox agent's status.json), keeping every other
-    key as it was, then reload that one job. True when the plist was changed. Nothing happens, and False comes back, when
-    there is no watch path (no Sandbox add-on), no "now" plist, an unreadable one, or it already has that entry. A reload
-    that fails puts the old plist back. Only dev.bloom-ledger.now is touched; never raises."""
+    key as it was, then reload that one job. True when the plist was changed or the job was found not loaded and is now.
+    Nothing happens, and False comes back, when there is no watch path (no Sandbox add-on), no "now" plist, an unreadable
+    one, or it already has that entry and the job is loaded. When the entry is already there but the job is not loaded
+    (an earlier run died between bootout and bootstrap) the job is bootstrapped again. A reload that fails puts the old
+    plist back (written whole, then moved into place). Only dev.bloom-ledger.now is touched; never raises."""
     try:
         if not isinstance(watch_path, str) or not watch_path.startswith("/"):
             return False
         p = Path(agents_dir) / (WATCH_JOB + ".plist")
         old = p.read_bytes()
         d = plistlib.loads(old)
-        if not isinstance(d, dict) or d.get("Label") != WATCH_JOB or d.get("WatchPaths") == [watch_path]:
+        if not isinstance(d, dict) or d.get("Label") != WATCH_JOB:
             return False
-        d["WatchPaths"] = [watch_path]
         uid = os.getuid() if uid is None else uid
         target = "gui/%d" % uid
 
@@ -223,13 +224,22 @@ def ensure_watch(agents_dir, watch_path, uid=None, run=subprocess.run, sleep=tim
                 sleep(1)
             return False
 
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_bytes(plistlib.dumps(d))
-        os.replace(tmp, p)
+        def write(data):
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, p)
+
+        if d.get("WatchPaths") == [watch_path]:
+            r = run(["launchctl", "print", target + "/" + WATCH_JOB], capture_output=True, timeout=30)
+            if getattr(r, "returncode", 0) == 0:
+                return False
+            return load()   # the plist is right but the job is not loaded: bring it back
+        d["WatchPaths"] = [watch_path]
+        write(plistlib.dumps(d))
         run(["launchctl", "bootout", target + "/" + WATCH_JOB], capture_output=True, timeout=30)
         if load():
             return True
-        p.write_bytes(old)   # could not load the new one: back to what worked
+        write(old)   # could not load the new one: back to what worked
         load()
         return False
     except Exception:  # noqa: BLE001 - a plist that cannot be changed never fails an update check

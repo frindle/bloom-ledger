@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import plistlib
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -44,7 +45,9 @@ def test_throttle_posts_once_for_two_runs_within_five_seconds(tmp_path):
     assert CL.throttle(tmp_path, now=T0, path=str(f)) is True
     assert CL.throttle(tmp_path, now=T0 + 2, path=str(f)) is False      # same file, 2 s later: skipped
     assert CL.throttle(tmp_path, now=T0 + 4.9, path=str(f)) is False
-    assert CL.throttle(tmp_path, now=T0 + 5.0, path=str(f)) is True     # the gap is over
+    assert CL.throttle(tmp_path, now=T0 + 5.0, path=str(f)) is False    # gap over, but nothing changed: the 60 s run posts
+    assert CL.throttle(tmp_path, now=T0 + 54.9, path=str(f)) is False
+    assert CL.throttle(tmp_path, now=T0 + 55.0, path=str(f)) is True    # the interval run still posts
 
 
 def test_throttle_holds_a_changed_status_file_instead_of_losing_it(tmp_path):
@@ -181,10 +184,11 @@ def test_update_adds_watchpaths_to_an_older_install_and_reloads_only_that_job(tm
 def test_update_leaves_a_current_plist_a_missing_plist_and_no_add_on_alone(tmp_path):
     p = now_plist(tmp_path / "la", WatchPaths=["/s/status.json"])
     before, rec = p.read_bytes(), Rec()
-    assert U.ensure_watch(tmp_path / "la", "/s/status.json", run=rec) is False and p.read_bytes() == before
+    assert U.ensure_watch(tmp_path / "la", "/s/status.json", uid=501, run=rec) is False and p.read_bytes() == before
+    assert rec.calls == [["print", "gui/501/dev.bloom-ledger.now"]]     # it only asks whether the job is loaded
     assert U.ensure_watch(tmp_path / "la", None, run=rec) is False
     assert U.ensure_watch(tmp_path / "none", "/s/status.json", run=rec) is False
-    assert rec.calls == []
+    assert len(rec.calls) == 1
 
 
 def test_update_puts_the_old_plist_back_when_the_new_one_will_not_load(tmp_path):
@@ -328,7 +332,9 @@ def sn(**o):
 
 
 def machine(**live):
-    return {"machine_id": "mac-a", "name": "Mac A", "use": {"sandbox_frac": 0.5, "sandbox_jobs_now": live.pop("jobs_now", 2), "sandbox_now": sn(**live)}}
+    jobs_now = live.pop("jobs_now", 2)
+    return {"machine_id": "mac-a", "name": "Mac A", "sandbox_now": sn(**live),
+            "use": {"sandbox_frac": 0.5, "sandbox_jobs_now": jobs_now, "sandbox_now": sn(**live)}}
 
 
 def test_status_card_and_poll_update_only_the_live_cells(tmp_path):
@@ -348,7 +354,7 @@ def test_a_reading_between_180_and_300_seconds_is_not_reporting_on_both_views(tm
     m = fleet()["machines"][0]
     m["status"]["sandbox"] = {"state": "on", "status_age_s": 200, "mode": "accepting", "session": "connected", "jobs_running": 2,
                               "slots": SLOTS, "version": "1", "updating": False, "disks_online": True}
-    m["use"]["sandbox_now"] = sn(age_s=200, fresh=False)
+    m["use"]["sandbox_now"] = m["sandbox_now"] = sn(age_s=200, fresh=False)
     text = detail_text(run_home_details(m))
     assert "agent not reporting" in text and "accepting" not in text and "Sandbox slots" not in text, text
 
@@ -370,7 +376,7 @@ def test_a_fresh_reading_reads_the_same_on_both_views(tmp_path):
     m = fleet()["machines"][0]
     m["status"]["sandbox"] = {"state": "on", "status_age_s": 20, "mode": "accepting", "session": "connected", "jobs_running": 2,
                               "slots": SLOTS, "version": "1", "updating": False, "disks_online": True}
-    m["use"]["sandbox_now"] = sn(age_s=22, fresh=True, mode="accepting", jobs=2, linux_used=2, linux_total=3, macos_used=0, macos_total=2)
+    m["use"]["sandbox_now"] = m["sandbox_now"] = sn(age_s=22, fresh=True, mode="accepting", jobs=2, linux_used=2, linux_total=3, macos_used=0, macos_total=2)
     m["use"]["sandbox_jobs_now"] = 2
     assert "accepting, connected, 2 jobs running" in detail_text(run_home_details(m))
 
@@ -380,7 +386,7 @@ def test_slot_counts_that_are_negative_or_missing_read_n_a_in_the_details():
     m["status"]["sandbox"] = {"state": "on", "status_age_s": 20, "mode": "accepting", "session": "connected", "jobs_running": 0,
                               "slots": {"linux": {"free": 1, "total": 3}, "macos": {"free": -5, "total": -2}}, "version": "1",
                               "updating": False, "disks_online": True}
-    m["use"]["sandbox_now"] = sn(age_s=22, fresh=True, mode="accepting", jobs=0)
+    m["use"]["sandbox_now"] = m["sandbox_now"] = sn(age_s=22, fresh=True, mode="accepting", jobs=0)
     text = detail_text(run_home_details(m))
     assert "Linux 1 of 3 free, macOS n/a" in text and "-5" not in text and "-2" not in text, text
 
@@ -398,3 +404,216 @@ def test_sandbox_now_names_its_freshness_in_one_place():
     old = NOW.sandbox_now({"sandbox": {"status_age_s": 100, "mode": "accepting", "jobs_running": 1}}, 81)
     assert fresh["fresh"] is True and fresh["age_s"] == 180 and old["fresh"] is False and old["mode"] is None
     assert NOW.sandbox_now({})["fresh"] is False
+
+
+# ---- review fixes: one figure for both views ----
+
+def both_views(tmp_path, s, post_at, minutes=True, now=T0):
+    import bloom_ingest as I
+    import bloom_accounting_index as A
+    db = I.open_db(tmp_path / "i.sqlite")
+    A.create_schema(db)
+    if minutes:
+        db.execute("INSERT INTO power_minutes (machine_id, ts, power_ok, tokens_delta, sandbox_jobs) VALUES ('mac-a', ?, 1, 0, 0)", (int(T0) - 60,))
+        db.commit()
+    if s is not None:
+        put(db, "mac-a", s, post_at)
+    (full,) = NOW.view(db, now, known=["mac-a"])["machines"]
+    (light,) = NOW.sandbox_light(db, now, ["mac-a"])["machines"]
+    return full, {k: v for k, v in light.items() if k != "machine_id"}
+
+
+def test_offline_mac_reads_the_same_on_both_views(tmp_path):
+    full, light = both_views(tmp_path, snap(), T0 - 1000)       # posted 1000 s ago, minutes in the last 24 h
+    assert light["jobs"] is None and light["fresh"] is False
+    assert full["sandbox_now"] == light and full["use"]["sandbox_jobs_now"] is None and full["use"]["sandbox_now"] == light
+
+
+def test_fresh_post_with_an_old_agent_reading_and_no_sampler_reads_the_same_on_both_views(tmp_path):
+    s = snap(status_age_s=400)
+    del s["sampler"]
+    full, light = both_views(tmp_path, s, T0 - 5)
+    assert light["jobs"] is None and light["fresh"] is False
+    assert full["sandbox_now"] == light and full["use"]["sandbox_jobs_now"] is None
+
+
+def test_full_view_has_the_sandbox_figures_without_a_power_minute(tmp_path):
+    full, light = both_views(tmp_path, snap(), T0 - 10, minutes=False)
+    assert full["use"] is None                                   # "No figures yet" for busy/sandbox shares, as before
+    assert light["jobs"] == 2 and light["fresh"] is True and light["mode"] == "accepting"
+    assert full["sandbox_now"] == light                          # but the Sandbox row has the same figures as the poll
+
+
+def test_a_fresh_reading_with_minutes_matches_on_both_views(tmp_path):
+    full, light = both_views(tmp_path, snap(), T0 - 10)
+    assert full["sandbox_now"] == light == full["use"]["sandbox_now"] and full["use"]["sandbox_jobs_now"] == 2
+
+
+def test_status_row_reads_the_poll_fields_even_without_minutes(tmp_path):
+    m = {"machine_id": "mac-a", "name": "Mac A", "use": None,
+         "sandbox_now": sn(jobs=2, mode="accepting", linux_used=2, linux_total=3, macos_used=0, macos_total=2, age_s=4, fresh=True)}
+    out = status_run(tmp_path, {"machines": [m]})
+    assert sbx_cells(out)[:5] == ["Mac A", "accepting", "2", "2/3", "0/2"]
+
+
+# ---- review fixes: a locked database is not "nothing reported" ----
+
+def test_light_view_raises_on_a_database_error_but_not_on_a_missing_table():
+    class Db:
+        def __init__(self, msg):
+            self.msg = msg
+
+        def execute(self, *a):
+            raise sqlite3.OperationalError(self.msg)
+    assert NOW.sandbox_light(Db("no such table: machine_now"), T0, ["mac-a"])["machines"][0]["jobs"] is None
+    for msg in ("database is locked", "disk I/O error"):
+        try:
+            NOW.sandbox_light(Db(msg), T0, ["mac-a"])
+        except sqlite3.OperationalError:
+            continue
+        raise AssertionError("swallowed: " + msg)
+
+
+def test_route_answers_503_when_the_database_cannot_be_read(web, monkeypatch):  # noqa: F811
+    import server as SV
+    assert web("POST", "/v1/status/now", json.dumps(snap()).encode(), "mac1-token")[0] == 200
+
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(SV.NOW, "sandbox_light", locked)
+    st, _, body = web("GET", "/v1/now/sandbox")
+    assert st == 503 and "machines" not in json.loads(body)
+
+
+# ---- review fixes: an offline Mac's age includes the post's own age ----
+
+def test_offline_mac_says_how_long_since_the_agent_last_reported_including_the_post_age():
+    m = fleet()["machines"][0]
+    m["age_s"] = 1000
+    m["status"]["sandbox"] = {"state": "on", "status_age_s": 2, "mode": "accepting", "session": "connected", "jobs_running": 1,
+                              "slots": SLOTS, "version": "1", "updating": False, "disks_online": True}
+    m["sandbox_now"] = m["use"]["sandbox_now"] = sn()            # the server knows nothing fresh: no age
+    text = detail_text(run_home_details(m))
+    assert "agent not reporting (last status 17 minutes ago)" in text, text      # 2 s + the post's 1000 s, not "2 seconds ago"
+
+
+# ---- review fixes: client ----
+
+def test_signature_ignores_a_rewrite_with_the_same_figures_and_sees_a_real_change(tmp_path):
+    f = tmp_path / "status.json"
+    base = {"mode": "accepting", "session": "connected", "jobs_running": 1, "slots": SLOTS, "updated_at": 1_800_000_000}
+    f.write_text(json.dumps(base))
+    a = CL._signature(str(f))
+    f.write_text(json.dumps({**base, "updated_at": 1_800_000_030, "version": "9"}))
+    assert CL._signature(str(f)) == a
+    f.write_text(json.dumps({**base, "jobs_running": 2}))
+    assert CL._signature(str(f)) != a
+    f.write_text("not json")
+    assert CL._signature(str(f)) is None and CL._signature(str(tmp_path / "none")) is None
+
+
+def test_a_rewrite_with_the_same_fields_does_not_post_but_a_changed_jobs_count_posts_at_once(tmp_path):
+    f = tmp_path / "status.json"
+    base = {"mode": "accepting", "jobs_running": 1, "slots": SLOTS, "updated_at": 1}
+    f.write_text(json.dumps(base))
+    assert CL.throttle(tmp_path, now=T0, path=str(f)) is True
+    f.write_text(json.dumps({**base, "updated_at": 31}))
+    assert CL.throttle(tmp_path, now=T0 + 30, path=str(f)) is False      # the agent's 30 s rewrite: nothing to say
+    f.write_text(json.dumps({**base, "jobs_running": 2, "updated_at": 61}))
+    assert CL.throttle(tmp_path, now=T0 + 40, path=str(f)) is True       # a real change: now, not at the next minute
+    assert CL.throttle(tmp_path, now=T0 + 100, path=str(f)) is True      # the 60 s interval run still posts (60 s after)
+
+
+def test_the_throttle_state_has_the_ledger_prefix_and_the_old_name_is_moved_once(tmp_path):
+    assert CL.THROTTLE_FILE == "ledger-now-last-run.json"
+    (tmp_path / "now-last-run.json").write_text(json.dumps({"at": T0, "sig": None}))
+    assert CL.throttle(tmp_path, now=T0 + 2) is False                    # the old state still counts
+    assert not (tmp_path / "now-last-run.json").exists() and (tmp_path / CL.THROTTLE_FILE).exists()
+
+
+def test_uninstall_removes_the_throttle_state():
+    sh = (CLIENT / "install.sh").read_text()
+    block = sh[sh.index('if [ "$UNINSTALL" = 1 ]'):sh.index('say "To remove this Mac')]
+    assert "ledger-now-last-run.json" in block and "now-last-run.json" in block
+
+
+def run_bloom_now(tmp_path, monkeypatch, status, during_run, post=None):
+    """Run bloom-now.py main() with a fake status file, a fake build/post, and `during_run(n)` called as run n builds."""
+    mod = load_script("bloom-now.py")
+    monkeypatch.setattr(mod.LG, "home_dir", lambda: tmp_path)
+    monkeypatch.setattr(mod.N, "watch_path", lambda *a, **k: str(status))
+    real = mod.N.throttle
+    monkeypatch.setattr(mod.N, "throttle", lambda home, path=None: real(home, path=path, sleep=lambda s: None))
+    builds = []
+
+    def build(home):
+        builds.append(1)
+        during_run(len(builds))
+        return {"darkbloom": {"state": "idle"}}
+    monkeypatch.setattr(mod.N, "build", build)
+    monkeypatch.setattr(mod.N, "post_reply", lambda *a, **k: ("ok", {}))
+    monkeypatch.setattr(mod.C, "step", lambda *a, **k: {})
+    monkeypatch.setattr(mod.C, "enabled", lambda *a: False)
+    monkeypatch.setattr(mod.R, "enabled", lambda *a: False)
+    monkeypatch.setattr(mod.A, "enabled", lambda *a: False)
+    monkeypatch.setattr(mod.W, "step", lambda *a, **k: None)
+    monkeypatch.setattr(mod.S, "ingest_url", lambda home: "http://192.168.1.2:8080")
+    monkeypatch.setattr(mod.S, "is_lan_url", lambda u: True)
+    monkeypatch.setenv("BLOOM_SHIP_TOKEN", "t")
+    return mod, builds
+
+
+def test_a_status_change_during_the_run_gets_one_more_run_and_no_more(tmp_path, monkeypatch):
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"mode": "accepting", "jobs_running": 0}))
+
+    def during(n):   # launchd is not watching now: the agent writes a new count, then another, while we run
+        status.write_text(json.dumps({"mode": "accepting", "jobs_running": n}))
+    mod, builds = run_bloom_now(tmp_path, monkeypatch, status, during)
+    assert mod.main([]) == 0
+    assert len(builds) == 2                                              # one extra run, even though the file changed again
+
+
+def test_no_extra_run_when_the_file_did_not_change_during_the_run(tmp_path, monkeypatch):
+    status = tmp_path / "status.json"
+    status.write_text(json.dumps({"mode": "accepting", "jobs_running": 1}))
+    mod, builds = run_bloom_now(tmp_path, monkeypatch, status, lambda n: None)
+    assert mod.main([]) == 0 and len(builds) == 1
+
+
+# ---- review fixes: the updater survives a broken bloom_now, and a job left unloaded comes back ----
+
+def test_updater_still_runs_when_bloom_now_cannot_be_imported(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "bloom_now", None)                  # `import bloom_now` raises ImportError
+    mod = load_script("bloom-update.py")
+    monkeypatch.setattr(mod.LG, "home_dir", lambda: tmp_path)
+    monkeypatch.setattr(mod.S, "ingest_url", lambda home: "http://192.168.1.2:8080")
+    monkeypatch.setattr(mod.S, "is_lan_url", lambda u: True)
+    monkeypatch.setenv("BLOOM_SHIP_TOKEN", "t")
+    ran = []
+    monkeypatch.setattr(mod.U, "run", lambda *a, **k: ran.append(1) or "updated")
+    assert mod.main([]) == 0 and ran == [1]
+
+
+def test_update_loads_the_job_again_when_the_plist_is_right_but_the_job_is_not_loaded(tmp_path):
+    p = now_plist(tmp_path / "la", WatchPaths=["/s/status.json"])
+    before = p.read_bytes()
+
+    class Fake(Rec):
+        def __call__(self, cmd, **k):
+            self.calls.append(cmd[1:3])
+            return type("R", (), {"returncode": 113 if cmd[1] == "print" else 0})
+    rec = Fake()
+    assert U.ensure_watch(tmp_path / "la", "/s/status.json", uid=501, run=rec, sleep=lambda s: None) is True
+    assert rec.calls == [["print", "gui/501/dev.bloom-ledger.now"], ["bootstrap", "gui/501"]] and p.read_bytes() == before
+
+
+def test_the_rollback_is_written_through_a_temp_file(tmp_path, monkeypatch):
+    p = now_plist(tmp_path / "la")
+    before = p.read_bytes()
+    seen = []
+    real = os.replace
+    monkeypatch.setattr(U.os, "replace", lambda a, b: (seen.append((Path(a).name, Path(b).name)), real(a, b))[1])
+    assert U.ensure_watch(tmp_path / "la", "/s/status.json", uid=501, run=Rec(fail=5), sleep=lambda s: None) is False
+    assert p.read_bytes() == before
+    assert seen == [(p.name + ".tmp", p.name)] * 2 and not list((tmp_path / "la").glob("*.tmp"))   # new plist, then the old one back

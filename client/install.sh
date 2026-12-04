@@ -106,7 +106,7 @@ if [ "$UNINSTALL" = 1 ]; then
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
   rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
-  rm -f "$DBK/ledger.json"
+  rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
   if [ "$DELETE_DATA" = 1 ]; then
     rm -rf "$DBK/ledger-spool"
     say "removed the LaunchAgents, the client, the Keychain token and the spool. Darkbloom's own files were not touched."

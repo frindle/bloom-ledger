@@ -372,13 +372,13 @@ def now_js():
       const sb = st.sandbox;
       if (sb) {
         // One freshness rule with the /status Sandbox card: the server's sandbox_now.fresh (reading at most 180 s old).
-        const live = m.use && m.use.sandbox_now && m.use.sandbox_now.age_s != null ? m.use.sandbox_now : null;
+        const live = m.sandbox_now && m.sandbox_now.age_s != null ? m.sandbox_now : null;
         const fresh = sb.state === "on" && (live ? live.fresh === true : sb.status_age_s != null && sb.status_age_s + (m.age_s || 0) <= 180);
         const sl = sb.slots || {}, count = v => typeof v === "number" && v >= 0;
         const slotText = k => sl[k] && count(sl[k].total) && count(sl[k].free) ? sl[k].free + " of " + sl[k].total + " free" : "n/a";
         line(dl, "Sandbox", fresh ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
-          plural(m.use && m.use.sandbox_jobs_now != null ? m.use.sandbox_jobs_now : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
-          : sb.state === "off" || sb.state === "on" ? "agent not reporting (last status " + span(live ? live.age_s : sb.status_age_s) + " ago)"
+          plural(m.sandbox_now && m.sandbox_now.jobs != null ? m.sandbox_now.jobs : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
+          : sb.state === "off" || sb.state === "on" ? "agent not reporting (last status " + span(live ? live.age_s : sb.status_age_s + (m.age_s || 0)) + " ago)"
           : sb.state === "missing" ? "installed but no status file" : "status unreadable", !fresh || sb.session !== "connected");
         if (fresh) {
           line(dl, "Sandbox slots", "Linux " + slotText("linux") + ", macOS " + slotText("macos"));
@@ -464,9 +464,9 @@ def now_js():
     const rec = a ? modelNames(a, a.recommended) : "";
     const recName = el("span", "umodel" + (rec && mis ? "" : " quiet"), rec || "None yet");
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
-    const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
+    const jobs = m.sandbox_now ? m.sandbox_now.jobs : null, famLine = u ? familyLine(u, fam) : "";
     const sbxWrap = el("span", "sbx-live");
-    sbxWrap.replaceChildren(...sbxKids((u && u.sandbox_now) || {}, jobs));
+    sbxWrap.replaceChildren(...sbxKids(m.sandbox_now || {}, jobs));
     sbxLive.set(m.machine_id, sbxWrap);
     btn.append(who,
       cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m), clientLine(m)]),

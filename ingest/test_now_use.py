@@ -24,7 +24,7 @@ def test_use_is_the_share_of_reported_minutes_busy_and_in_sandbox(tmp_path):
     v = NOW.view(make(tmp_path, rows), NOW_TS, known=["mac-a", "mac-b", "mac-c"])
     use = {m["machine_id"]: m["use"] for m in v["machines"]}
     NONE = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None, "mode": None, "age_s": None, "fresh": False}
-    assert use["mac-a"] == {"window_h": 24, "minutes": 10, "busy_frac": 0.3, "sandbox_frac": 0.2, "sandbox_jobs_now": 0, "sandbox_now": NONE}
+    assert use["mac-a"] == {"window_h": 24, "minutes": 10, "busy_frac": 0.3, "sandbox_frac": 0.2, "sandbox_jobs_now": None, "sandbox_now": NONE}
     assert use["mac-b"]["busy_frac"] == 0 and use["mac-b"]["sandbox_frac"] == 0 and use["mac-b"]["minutes"] == 1
     assert use["mac-c"] is None   # no minutes: the page says "No figures yet" rather than 0%
 
@@ -38,7 +38,7 @@ def test_jobs_now_comes_from_the_fresh_snapshot(tmp_path):
     db = make(tmp_path, [("mac-a", 1, 1, 0, 1)])
     NOW.post(db, "mac-a", b'{"darkbloom": {"state": "idle"}, "sampler": {"sandbox_jobs": 2}}', NOW_TS - 10)
     assert NOW.view(db, NOW_TS, known=["mac-a"])["machines"][0]["use"]["sandbox_jobs_now"] == 2
-    assert NOW.view(db, NOW_TS + 3600, known=["mac-a"])["machines"][0]["use"]["sandbox_jobs_now"] == 0   # stale post
+    assert NOW.view(db, NOW_TS + 3600, known=["mac-a"])["machines"][0]["use"]["sandbox_jobs_now"] is None   # stale post: not known, not 0
 
 
 def post_use(tmp_path, sandbox, sampler=2):
@@ -69,7 +69,7 @@ def test_stale_or_missing_jobs_fall_back_to_the_sampler(tmp_path):
     assert post_use(tmp_path, {"jobs_running": "5", "status_age_s": 1})["sandbox_jobs_now"] == 2
     assert post_use(tmp_path, {"jobs_running": True, "status_age_s": 1})["sandbox_jobs_now"] == 2
     assert post_use(tmp_path, None)["sandbox_jobs_now"] == 2
-    assert post_use(tmp_path, None, sampler=None)["sandbox_jobs_now"] == 0
+    assert post_use(tmp_path, None, sampler=None)["sandbox_jobs_now"] is None
 
 
 def test_slot_math_and_missing_slots(tmp_path):
@@ -99,10 +99,10 @@ def test_a_stale_reading_shows_no_jobs_or_slots(tmp_path):
     use = post_use(tmp_path, stale, sampler=0)
     assert use["sandbox_jobs_now"] == 0
     sn = use["sandbox_now"]
-    assert sn["jobs"] is None and sn["linux_used"] is None and sn["linux_total"] is None and sn["age_s"] == 910
+    assert sn["jobs"] == 0 and sn["linux_used"] is None and sn["linux_total"] is None and sn["age_s"] == 910   # jobs: the sampler value, as in sandbox_jobs_now
     assert sn["mode"] is None   # a stopped agent's last mode is not its mode now
     use = post_use(tmp_path, {"jobs_running": 3, "status_age_s": 250, "slots": SLOTS}, sampler=1)
-    assert use["sandbox_jobs_now"] == 1 and use["sandbox_now"]["jobs"] is None and use["sandbox_now"]["macos_used"] is None
+    assert use["sandbox_jobs_now"] == 1 and use["sandbox_now"]["jobs"] == 1 and use["sandbox_now"]["macos_used"] is None
 
 
 def test_negative_numbers_count_as_missing(tmp_path):
@@ -117,4 +117,4 @@ def test_the_posts_own_age_counts(tmp_path):
     # 175 s old when posted, the post 10 s old: 185 s, no longer "now"; the sampler value is used.
     use = post_use(tmp_path, {"jobs_running": 2, "status_age_s": 175, "mode": "accepting", "slots": SLOTS}, sampler=1)
     assert use["sandbox_jobs_now"] == 1
-    assert use["sandbox_now"]["jobs"] is None and use["sandbox_now"]["mode"] is None and use["sandbox_now"]["age_s"] == 185
+    assert use["sandbox_now"]["jobs"] == 1 and use["sandbox_now"]["mode"] is None and use["sandbox_now"]["age_s"] == 185

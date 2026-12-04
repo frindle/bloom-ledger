@@ -556,8 +556,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply(200, SSD.view(self.server.db, ids, time.time(), days))
         elif self.path == "/v1/now/sandbox":
             ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
-            with light_reader(self.server) as rdb:
-                self.reply(200, NOW.sandbox_light(rdb, time.time(), ids))
+            try:
+                with light_reader(self.server) as rdb:
+                    body = NOW.sandbox_light(rdb, time.time(), ids)
+            except sqlite3.Error:   # locked or unreadable: say so (the pages ignore a non-200), never answer with blank figures
+                self.reply(503, {"error": "sandbox figures unavailable"})
+                return
+            self.reply(200, body)
         elif self.path == "/v1/status/now":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))

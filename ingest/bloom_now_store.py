@@ -243,48 +243,60 @@ def sandbox_now(snap, post_age=0):
             "age_s": age, "fresh": fresh}
 
 
+def sandbox_state(snap, post_age=0):
+    """The one place that works out the Sandbox figures for a Mac, for the full view (use_for, view) and the light one
+    (sandbox_light): sandbox_now's fields plus jobs, settled. snap is the parsed snapshot while the Mac's own post is fresh,
+    else None (never posted, or offline): then every figure is None, never 0. jobs is the live count for a fresh agent
+    reading, else the per-minute sampler value while the post is fresh, else None."""
+    live = sandbox_now(snap, post_age if snap is not None else 0)
+    jobs = live["jobs"]
+    sa = snap.get("sampler") if isinstance(snap, dict) else None
+    if jobs is None and isinstance(sa, dict) and _count(sa.get("sandbox_jobs")):
+        jobs = int(sa["sandbox_jobs"])
+    return {**live, "jobs": jobs}
+
+
 def use_for(db, mid, now, snap=None, post_age=0):
-    """{"window_h", "minutes", "busy_frac", "sandbox_frac", "sandbox_jobs_now"} from the Mac's reported minutes in the last
-    24 h: busy_frac = share of minutes in which Darkbloom produced tokens, sandbox_frac = share with a Sandbox job running.
-    None when the Mac has no reported minute in the window (the page then says "No figures yet")."""
+    """{"window_h", "minutes", "busy_frac", "sandbox_frac", "sandbox_jobs_now", "sandbox_now"} from the Mac's reported minutes
+    in the last 24 h: busy_frac = share of minutes in which Darkbloom produced tokens, sandbox_frac = share with a Sandbox job
+    running. sandbox_jobs_now and sandbox_now come from sandbox_state (None when not known). None when the Mac has no
+    reported minute in the window (the page then says "No figures yet"; view() still carries sandbox_now)."""
     lo = int(now) - USE_WINDOW_H * 3600
     n, busy, sbx = db.execute("SELECT COUNT(*), COALESCE(SUM(COALESCE(tokens_delta, 0) > 0), 0), COALESCE(SUM(sandbox_jobs > 0), 0)"
                               " FROM power_minutes WHERE machine_id = ? AND ts >= ? AND power_ok", (mid, lo)).fetchone()
     if not n:
         return None
-    sa = (snap or {}).get("sampler") if isinstance(snap, dict) else None
-    jobs = sa.get("sandbox_jobs") if isinstance(sa, dict) else None
-    live = sandbox_now(snap, post_age)
-    if live["jobs"] is not None:   # only set for a fresh reading
-        jobs = live["jobs"]
+    live = sandbox_state(snap, post_age)
     return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
-            "sandbox_jobs_now": int(jobs) if _num(jobs) else 0, "sandbox_now": live}
+            "sandbox_jobs_now": live["jobs"], "sandbox_now": live}
 
 
 def sandbox_light(db, now, ids):
     """GET /v1/now/sandbox: {"at", "fresh_s", "machines": [{machine_id, jobs, fresh, linux_used, linux_total, macos_used,
     macos_total, mode, age_s}]}, one row per id, from the stored snapshots only (no minutes, no earnings, no advice), so it is
-    cheap enough for the pages to poll every few seconds. jobs is what the full view's sandbox_jobs_now says: the live figure
-    for a fresh agent reading, else the per-minute sampler value while the Mac's post is itself fresh, else None. A Mac
-    that never posted, or posted longer ago than STALE_S, has every figure None."""
+    cheap enough for the pages to poll every few seconds. Each row is sandbox_state, the same figures the full view carries
+    as sandbox_now. A Mac that never posted, or posted longer ago than STALE_S, has every figure None. Only a missing table
+    means nothing has reported; any other database error is raised (the route answers 503)."""
     try:
         got = {m: (at, snap) for m, at, snap in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now")}
-    except sqlite3.OperationalError:   # no table yet: nothing has reported
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
         got = {}
     out = []
     for mid in sorted(ids):
-        at, raw = got.get(mid, (None, None))
-        try:
-            snap = json.loads(raw) if raw and at is not None and now - at <= STALE_S else None
-        except ValueError:
-            snap = None
-        live = sandbox_now(snap, max(0, int(now - at)) if snap is not None else 0)
-        jobs = live["jobs"]
-        sa = snap.get("sampler") if isinstance(snap, dict) else None
-        if jobs is None and isinstance(sa, dict) and _count(sa.get("sandbox_jobs")):
-            jobs = int(sa["sandbox_jobs"])
-        out.append({"machine_id": mid, **live, "jobs": jobs})
+        out.append({"machine_id": mid, **mac_sandbox(got.get(mid, (None, None)), now)})
     return {"at": now, "fresh_s": SANDBOX_FRESH_S, "machines": out}
+
+
+def mac_sandbox(row, now):
+    """sandbox_state for one (received_at, snapshot text) row of machine_now, as the full view and the light view both read it."""
+    at, raw = row
+    try:
+        snap = json.loads(raw) if raw and at is not None and now - at <= STALE_S else None
+    except ValueError:
+        snap = None
+    return sandbox_state(snap, max(0, int(now - at)) if snap is not None else 0)
 
 
 def view(db, now, known=(), profiles=None, today=None, settings=None):
@@ -336,14 +348,16 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
                 notes = LW.notices(db, now, mid, serving, fresh.get(mid), LW.clean_not_wanted(cfg.get("not_wanted_while_serving")))
             except sqlite3.OperationalError:
                 notes = []
+        live_snap = snap if at is not None and now - at <= STALE_S else None
+        sbx = sandbox_state(live_snap, age or 0)   # carried even when the Mac has no minutes yet (use is None)
         try:
-            use = use_for(db, mid, now, snap if at is not None and now - at <= STALE_S else None, post_age=age or 0)
+            use = use_for(db, mid, now, live_snap, post_age=age or 0)
         except sqlite3.OperationalError:   # no minutes table yet
             use = None
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
                     "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
-                    "ssd": ssd.get(mid), "use": use})
+                    "ssd": ssd.get(mid), "use": use, "sandbox_now": sbx})
     res = {"at": now, "stale_after_s": STALE_S, "machines": out}
     try:   # each Mac's current against recommended model, and the fleet block (bloom_advice)
         import bloom_advice as ADV

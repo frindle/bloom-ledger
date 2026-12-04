@@ -193,9 +193,9 @@ function renderSandbox(d){
   var rows = $("sbx-rows"); rows.textContent = ""; SBX = {};
   var ms = d.machines || [];
   ms.forEach(function(m){
-    var sn = (m.use && m.use.sandbox_now) || {}, tr = document.createElement("tr");
+    var sn = m.sandbox_now || {}, tr = document.createElement("tr");
     var c = {mode: td(""), jobs: td(""), lin: td(""), mac: td(""), age: td("")};
-    fillSandbox(c, sn, m.use ? m.use.sandbox_jobs_now : null);
+    fillSandbox(c, sn, sn.jobs == null ? null : sn.jobs);   // the same fields the 5 s poll reads
     tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(c.mode); tr.appendChild(c.jobs); tr.appendChild(c.lin); tr.appendChild(c.mac); tr.appendChild(c.age);
     tr.appendChild(td(m.use && m.use.sandbox_frac != null ? Math.round(m.use.sandbox_frac * 100) + "%" : "n/a"));
     rows.appendChild(tr); SBX[m.machine_id] = c;
