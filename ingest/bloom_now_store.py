@@ -196,6 +196,35 @@ def earned_today(db, ids, today, settings, day_tz="UTC"):
 USE_WINDOW_H = 24
 
 
+SANDBOX_FRESH_S = 180   # a Sandbox agent reading older than this is not "now"; the per-minute sampler value is used instead
+
+
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _used(slots, kind):
+    """(used, total) for one slot kind from {"free", "total"}; (None, None) when either number is missing."""
+    s = slots.get(kind) if isinstance(slots, dict) else None
+    if not isinstance(s, dict) or not _num(s.get("total")) or not _num(s.get("free")):
+        return None, None
+    return max(0, int(s["total"] - s["free"])), int(s["total"])
+
+
+def sandbox_now(snap):
+    """{jobs, linux_used, linux_total, macos_used, macos_total, mode, age_s} from the snapshot's sandbox block; None for
+    any part that is missing. used = total - free, never below 0."""
+    sb = snap.get("sandbox") if isinstance(snap, dict) else None
+    sb = sb if isinstance(sb, dict) else {}
+    slots = sb.get("slots")
+    lu, lt = _used(slots, "linux")
+    mu, mt = _used(slots, "macos")
+    return {"jobs": int(sb["jobs_running"]) if _num(sb.get("jobs_running")) else None,
+            "linux_used": lu, "linux_total": lt, "macos_used": mu, "macos_total": mt,
+            "mode": sb["mode"] if isinstance(sb.get("mode"), str) and sb["mode"] else None,
+            "age_s": int(sb["status_age_s"]) if _num(sb.get("status_age_s")) else None}
+
+
 def use_for(db, mid, now, snap=None):
     """{"window_h", "minutes", "busy_frac", "sandbox_frac", "sandbox_jobs_now"} from the Mac's reported minutes in the last
     24 h: busy_frac = share of minutes in which Darkbloom produced tokens, sandbox_frac = share with a Sandbox job running.
@@ -207,8 +236,11 @@ def use_for(db, mid, now, snap=None):
         return None
     sa = (snap or {}).get("sampler") if isinstance(snap, dict) else None
     jobs = sa.get("sandbox_jobs") if isinstance(sa, dict) else None
+    live = sandbox_now(snap)
+    if live["jobs"] is not None and live["age_s"] is not None and live["age_s"] <= SANDBOX_FRESH_S:
+        jobs = live["jobs"]
     return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
-            "sandbox_jobs_now": int(jobs) if isinstance(jobs, (int, float)) and not isinstance(jobs, bool) else 0}
+            "sandbox_jobs_now": int(jobs) if _num(jobs) else 0, "sandbox_now": live}
 
 
 def view(db, now, known=(), profiles=None, today=None, settings=None):
