@@ -30,7 +30,7 @@ from pathlib import Path
 
 PREFIX = "dev.bloom-ledger."
 SELF_JOB = PREFIX + "update"
-PROTECTED = ("install.json", "control.json", "ledger.json")    # the installer's and the owner's files: a manifest can never replace them
+PROTECTED = ("install.json", "control.json", "ledger.json", "bloomgauge-mode.json")    # the installer's and the owner's files: a manifest can never replace them
 STATE_FILE = "update-state.json"
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
 STATE_STALE_S = 120.0

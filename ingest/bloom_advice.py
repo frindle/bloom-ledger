@@ -9,6 +9,7 @@ The rule, in order:
   2. when the Mac says what is on its disk, only those models are recommended
   3. the model with the highest median earnings for this chip wins, if at least MIN_PEERS Macs reported it
   4. models within TIE_FRAC of the top are a tie: the current model wins it, then the one with more requests queued
+     (a Mac with a fresh BloomGauge report is ranked by BloomGauge's own numbers instead: see gauge_candidates)
   5. a move must gain at least MIN_GAIN_FRAC and MIN_GAIN_MICRO a day, so near-equal models do not flip back and forth
 
 A Mac that serves more than one model is priced at its best-paid model (serving_rate). The ledger recommends for it but
@@ -152,6 +153,59 @@ def candidates(chip, net, total_gb, local, current):
     return out
 
 
+OWN_WARM_H = 2.0           # warm hours on this Mac before its own observed $/warm hour outranks BloomGauge's estimate
+TIER_WORDS = {"own": "this Mac", "class": "Macs like yours", "network": "the network"}
+
+
+def _g(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+
+
+def gauge_models(status):
+    """{model: BloomGauge's per-model numbers} from the Mac's gauge report, {} when it sent none."""
+    rows = ((status or {}).get("gauge") or {}).get("models")
+    return {r["model"]: r for r in rows or [] if isinstance(r, dict) and isinstance(r.get("model"), str)}
+
+
+def gauge_candidates(status, cands, chip, total_gb, local, current, catalog):
+    """`cands` re-ranked by BloomGauge's numbers for this Mac. Each model is priced by, in order: this Mac's own observed
+    $/warm hour once it has OWN_WARM_H warm hours; else BloomGauge's expected $/hour with its tier; else the network median
+    (the old figure). Only a model in BloomGauge's plan with expected.switchable true can be recommended ("pickable").
+    The rows keep the old fields; "src" and "g" say where the number came from."""
+    g = gauge_models(status)
+    by = {c["model"]: dict(c) for c in cands}
+    for model, r in g.items():
+        if model not in by:
+            need = need_gb(model, local, catalog)
+            by[model] = {"model": model, "micro_per_day": None, "machines": 0, "basis": "network",
+                         "fits": fits(model, need, total_gb, catalog), "on_disk": None if local is None else model in local,
+                         "need_gb": None if need is None else round(need, 1)}
+    out = []
+    for model, c in by.items():
+        r = g.get(model)
+        c["src"], c["g"] = "network", None
+        c["pickable"] = bool(r and r.get("plan") is True and r.get("switchable") is True)
+        if r:
+            own, est = _g(r.get("warm_usd_h")), _g(r.get("usd_h"))
+            if own is not None and (_g(r.get("warm_h")) or 0) >= OWN_WARM_H:
+                c.update(micro_per_day=own * 24e6, machines=MIN_PEERS, basis="bloomgauge", src="own", g=r)
+            elif est is not None:
+                c.update(micro_per_day=est * 24e6, machines=MIN_PEERS, basis="bloomgauge", src="estimate", g=r)
+        out.append(c)
+    out.sort(key=lambda c: (c["micro_per_day"] is None, -(c["micro_per_day"] or 0), c["model"]))
+    return out
+
+
+def source_text(c):
+    """The sentence naming where a model's figure came from, for a model priced by BloomGauge, else None."""
+    r = c.get("g")
+    if not r:
+        return None
+    if c["src"] == "own":
+        return "BloomGauge: %s/warm h on this Mac over %.1f h" % (usd((r.get("warm_usd_h") or 0) * 1e6), r.get("warm_h") or 0)
+    return "BloomGauge estimate (%s) %s/h" % (TIER_WORDS.get(r.get("tier"), "Macs like yours"), usd((r.get("usd_h") or 0) * 1e6))
+
+
 def _pressure(model, capacity):
     c = (capacity or {}).get(model) or {}
     return (c.get("queued") or 0) / max(1, c.get("warm") or 0)
@@ -160,7 +214,7 @@ def _pressure(model, capacity):
 def choose(cands, current, capacity):
     """(the candidate to serve or None, the better-paid candidate held back by the minimum gain or None)."""
     ok = [c for c in cands if c["micro_per_day"] is not None and c["machines"] >= MIN_PEERS and c["fits"] is True
-          and c["on_disk"] is not False]
+          and c["on_disk"] is not False and c.get("pickable", True)]
     if not ok:
         return None, None
     near = [c for c in ok if c["micro_per_day"] >= ok[0]["micro_per_day"] * (1 - TIE_FRAC)]
@@ -248,9 +302,14 @@ def advise(status, described, net, mode="off", stale=False):
     names = {c["model"]: (catalog.get(c["model"]) or {}).get("name") or c["model"] for c in cands}
     for m in current:
         names.setdefault(m, (catalog.get(m) or {}).get("name") or m)
+    gauged = bool(not stale and gauge_models(status))     # a fresh BloomGauge report: its numbers rank the models
+    if gauged and net.get("earnings"):
+        cands = gauge_candidates(status, cands, chip, total, local, current, catalog)
+        for c in cands:
+            names.setdefault(c["model"], (catalog.get(c["model"]) or {}).get("name") or c["model"])
     shown = [c for i, c in enumerate(cands) if i < MAX_CANDIDATES or c["model"] in current]
     out = {"current": current, "recommended": [], "match": None, "names": names, "why": None, "gain_micro_per_day": None,
-           "basis": "network", "candidates": shown, "control": mode, "chip": chip}
+           "basis": "bloomgauge" if gauged else "network", "candidates": shown, "control": mode, "chip": chip}
 
     def done(why, target=None, blocked=None):
         out["why"] = why
@@ -264,11 +323,15 @@ def advise(status, described, net, mode="off", stale=False):
                     " description in Settings.")
     best, held = choose(cands, current, net.get("capacity"))
     who, span = short_chip(chip) + " Macs", period_text(net.get("earnings"))
+    if best is None and gauged:
+        return done("No model in BloomGauge's plan that it can switch to fits this Mac%s." % ("" if local is None else " and is on its disk"))
     if best is None:
         return done("No model has earnings from at least %d %s %s that also fits this Mac%s."
                     % (MIN_PEERS, who, span, "" if local is None else " and is on its disk"))
 
     def pays(c):
+        if source_text(c):
+            return "%s (%s)" % (names[c["model"]], source_text(c))
         return "%s pays %s a median %s a day (%d Macs %s)" % (names[c["model"]], who, usd(c["micro_per_day"]), c["machines"], span)
 
     if best["model"] in current:

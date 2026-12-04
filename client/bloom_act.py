@@ -4,6 +4,7 @@ with --remote-actions).
 The owner queues an action on the ledger; the ledger puts it in the reply to this Mac's status post ({"action": {"id", "name",
 "arg"}}). This module remembers it and, on the next run, runs it only if the name and number pass the table in
 lib/bloom_actions.py (the reply is never trusted): one argv list per step, never a shell string, 60 s timeout each, no stdin.
+The two bloomgauge-* actions run no command: they ask BloomGauge's own agent tool (bloom_gauge.py) to turn its Manager on or off.
 It never runs anything that is not in that table, never edits a file of Darkbloom's and never listens on a port.
 
 Guards: remote_actions is on in control.json; an action restarts Darkbloom (restart, cache-limit) at most once per hour,
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import bloom_actions as AC
 import bloom_control as C
+import bloom_gauge as G
 import bloom_power_lib as P
 import bloom_restore as R
 
@@ -72,11 +74,14 @@ def _stamp(now):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
 
 
-def _outcome(home, st, now, p, run, binary, sandbox_bin, plist):
+def _outcome(home, st, now, p, run, binary, sandbox_bin, plist, client_dir=None, gauge=None):
     """ok, failed, rejected or skipped:<guard> for one pending action (it may run commands)."""
     steps = AC.build(p.get("name"), p.get("arg"))
     if steps is None:
         return "rejected"
+    mode = AC.ACTIONS[p["name"]]["gauge"]
+    if mode:     # BloomGauge's Manager, through its own agent tool: no command is run
+        return G.apply(mode, client_dir, home, now, gauge)
     rs = R._rs(st)
     if AC.ACTIONS[p["name"]]["restart"] and any(now - t < R.RESTART_GAP_S for t in rs["restarts"]):
         return "skipped:restart-limit"
@@ -100,7 +105,7 @@ def _outcome(home, st, now, p, run, binary, sandbox_bin, plist):
     return "ok"
 
 
-def step(home, client_dir, now=None, run=R._run_out, binary=None, sandbox_bin=None, plist=P.SANDBOX_PLIST):
+def step(home, client_dir, now=None, run=R._run_out, binary=None, sandbox_bin=None, plist=P.SANDBOX_PLIST, gauge=None):
     """Run the waiting action once, if every guard holds. Returns the `action` block for the status post (the last one run),
     or None when remote actions are off or nothing was ever run."""
     now = time.time() if now is None else now
@@ -121,7 +126,7 @@ def step(home, client_dir, now=None, run=R._run_out, binary=None, sandbox_bin=No
     st["remote"] = ra
     C._save(home, st)
     t0 = time.time()
-    out = _outcome(home, st, now, p, run, binary, sandbox_bin, plist)
+    out = _outcome(home, st, now, p, run, binary, sandbox_bin, plist, client_dir, gauge)
     ra["last"] = {"id": p["id"], "name": name, "outcome": out, "at": _stamp(now), "seconds": int(time.time() - t0)}
     ra["pending"] = None
     st["remote"] = ra
