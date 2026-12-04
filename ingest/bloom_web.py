@@ -211,7 +211,7 @@ function render(s, keepErr){
   });
   $("none").hidden = s.machines.length > 0;
   var al = $("alerts"); al.textContent = "";
-  s.alerts.forEach(function(a){ var li = document.createElement("li"); li.textContent = a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0 ? a.text : a.alert === "settings-drift" ?a.text + (a.fix ? " To put it back, run: " + a.fix : "") : a.alert === "runaway-process" ? (a.level === "alert" ? "ALERT: " : "Note: ") + a.machine_id + ": " + a.text : (a.alert === "machine-silent" ? "Silent: " : "Usage snapshot is stale: ") + a.machine_id + (a.age_s != null ? " (" + Math.round(a.age_s / 60) + " min)" : " (never received)"); al.appendChild(li); });
+  s.alerts.forEach(function(a){ var li = document.createElement("li"); li.textContent = a.alert === "sandbox-watch" || a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0 ? a.text : a.alert === "settings-drift" ?a.text + (a.fix ? " To put it back, run: " + a.fix : "") : a.alert === "runaway-process" ? (a.level === "alert" ? "ALERT: " : "Note: ") + a.machine_id + ": " + a.text : (a.alert === "machine-silent" ? "Silent: " : "Usage snapshot is stale: ") + a.machine_id + (a.age_s != null ? " (" + Math.round(a.age_s / 60) + " min)" : " (never received)"); al.appendChild(li); });
   $("noalerts").hidden = s.alerts.length > 0;
   var d = $("srv"); d.textContent = "";
   [["Version", s.version], ["Accounting day", s.timezone], ["Electricity-rate time zone", s.rate_timezone || s.timezone], ["Login", {login: "on (admin account)", setup: "setup not finished", lan: "local network only (no admin yet)", off: "off (BLOOM_AUTH=off)"}[s.auth_mode] || s.auth_mode],

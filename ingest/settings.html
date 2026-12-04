@@ -736,6 +736,12 @@
         rp.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/restore", { id: m.id, mode: on ? "off" : "on" })));
       } else rp.textContent = "Automatic restore is not set up on this Mac. To allow it, run the installer on this Mac again with --auto-restore.";
       det.appendChild(rp);
+      const sh = m.sandbox_heal || {};
+      const hp = document.createElement("p"); hp.className = "note";
+      hp.textContent = "Sandbox self-heal (re-enroll, slot recovery) is " + (sh.enabled ? "on" : "off") + " for this Mac."
+        + (sh.enabled ? "" : " It is switched on this Mac only: run the installer there again with --sandbox-heal (control.json \"sandbox_heal\": true).")
+        + (sh.enabled && sh.last_fix ? " Last fix: " + sh.last_fix.what + ", " + sh.last_fix.outcome + (sh.last_fix.at ? " at " + sh.last_fix.at : "") + "." : "");
+      det.appendChild(hp);
       if (rs.last) {
         const lp = document.createElement("p"); lp.className = "note";
         lp.textContent = "Last restore: " + rs.last.key + ", " + rs.last.outcome + (rs.last.at ? " at " + rs.last.at : "") + (rs.last.seconds != null ? " (" + rs.last.seconds + " s)" : "") + ".";
