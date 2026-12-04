@@ -39,6 +39,9 @@ services:
       BLOOM_SSD_LEASE_END: ${BLOOM_SSD_LEASE_END:-}
       BLOOM_ACCESS_TEAM_DOMAIN: ${BLOOM_ACCESS_TEAM_DOMAIN:-}
       BLOOM_ACCESS_AUD: ${BLOOM_ACCESS_AUD:-}
+      ESCALATION_QUEUE_URL: ${ESCALATION_QUEUE_URL:-}     # optional: report recurring earnings-line parse failures (shape only)
+      ESCALATION_QUEUE_TOKEN: ${ESCALATION_QUEUE_TOKEN:-}
+      ESCALATION_REPO: ${ESCALATION_REPO:-}
       BLOOM_KEYS: /keys
       BLOOM_LEGACY_DIR: /legacy
       BLOOM_TOKENS: /run/secrets/bloom_tokens
