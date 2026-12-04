@@ -165,8 +165,8 @@ def status_page():
 <section class="bl-panel"><h2>Macs</h2><div style="overflow-x:auto"><table id="macs" style="width:100%%;min-width:40rem">
 <thead><tr><th scope="col">Mac</th><th scope="col">State</th><th scope="col">Live data</th><th scope="col">Last data</th><th scope="col">Files</th><th scope="col">What to do</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p id="none" class="note" hidden>No Macs yet. <a href="/setup">Add a Mac</a> or use Machines in the header.</p></section>
-<section class="bl-panel"><h2>Sandbox</h2><div style="overflow-x:auto"><table id="sbx" style="width:100%%;min-width:40rem">
-<thead><tr><th scope="col">Mac</th><th scope="col">Mode</th><th scope="col">Jobs running</th><th scope="col">Linux slots</th><th scope="col">macOS slots</th><th scope="col">Updated</th><th scope="col">Jobs, 24 h</th></tr></thead><tbody id="sbx-rows"></tbody></table></div>
+<section class="bl-panel"><h2>Sandbox</h2><div style="overflow-x:auto"><table id="sbx" style="width:100%%;min-width:40rem;white-space:nowrap">
+<thead><tr><th scope="col">Mac</th><th scope="col">Mode</th><th scope="col">Jobs running</th><th scope="col">Linux slots</th><th scope="col">macOS slots</th><th scope="col">Last reading</th><th scope="col">Jobs, 24 h</th></tr></thead><tbody id="sbx-rows"></tbody></table></div>
 <p id="sbx-none" class="note" hidden>No Sandbox figures yet.</p></section>
 <section class="bl-panel"><h2>Alerts</h2><ul id="alerts" style="margin:0;padding-left:1.2rem"></ul><p id="noalerts" class="note" hidden>No open alerts.</p></section>
 <section class="bl-panel"><h2>This server</h2><dl id="srv" style="display:grid;grid-template-columns:max-content 1fr;gap:.35rem 1.25rem;margin:0"></dl></section>
@@ -187,9 +187,10 @@ function renderSandbox(d){
   ms.forEach(function(m){
     var sn = (m.use && m.use.sandbox_now) || {}, tr = document.createElement("tr");
     var jobs = m.use ? m.use.sandbox_jobs_now : null;
-    tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(td(sn.mode || "n/a")); tr.appendChild(td(jobs == null ? "n/a" : String(jobs)));
+    var mode = sn.mode || (sn.age_s != null && sn.age_s > 180 ? "not reporting" : "n/a");
+    tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(td(mode)); tr.appendChild(td(jobs == null ? "n/a" : String(jobs)));
     tr.appendChild(td(slots(sn.linux_used, sn.linux_total))); tr.appendChild(td(slots(sn.macos_used, sn.macos_total)));
-    tr.appendChild(td(m.age_s != null ? "updated " + ago(m.age_s) : "n/a"));
+    tr.appendChild(td(sn.age_s != null ? ago(sn.age_s) : "n/a"));
     tr.appendChild(td(m.use && m.use.sandbox_frac != null ? Math.round(m.use.sandbox_frac * 100) + "%" : "n/a"));
     rows.appendChild(tr);
   });

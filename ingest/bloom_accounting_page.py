@@ -357,7 +357,7 @@ def now_js():
       if (sb) {
         const sl = sb.slots || {}, slotText = k => sl[k] && sl[k].total != null ? (sl[k].free == null ? "?" : sl[k].free) + " of " + sl[k].total + " free" : "unknown";
         line(dl, "Sandbox", sb.state === "on" ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
-          plural(sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
+          plural(m.use && m.use.sandbox_jobs_now != null ? m.use.sandbox_jobs_now : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
           : sb.state === "off" ? "agent not reporting (last status " + span(sb.status_age_s) + " ago)"
           : sb.state === "missing" ? "installed but no status file" : "status unreadable", sb.state !== "on" || sb.session !== "connected");
         if (sb.state === "on") {

@@ -59,8 +59,8 @@ def test_fresh_jobs_running_wins_over_the_sampler(tmp_path):
     use = post_use(tmp_path, {"jobs_running": 3, "status_age_s": 5, "mode": "accepting", "slots": SLOTS})
     assert use["sandbox_jobs_now"] == 3
     assert use["sandbox_now"] == {"jobs": 3, "linux_used": 3, "linux_total": 3, "macos_used": 0, "macos_total": 2,
-                                  "mode": "accepting", "age_s": 5}
-    assert post_use(tmp_path, {"jobs_running": 0, "status_age_s": 180}, sampler=4)["sandbox_jobs_now"] == 0
+                                  "mode": "accepting", "age_s": 15}   # 5 s old when posted, the post 10 s old
+    assert post_use(tmp_path, {"jobs_running": 0, "status_age_s": 170}, sampler=4)["sandbox_jobs_now"] == 0   # 180 s: fresh
 
 
 def test_stale_or_missing_jobs_fall_back_to_the_sampler(tmp_path):
@@ -99,7 +99,8 @@ def test_a_stale_reading_shows_no_jobs_or_slots(tmp_path):
     use = post_use(tmp_path, stale, sampler=0)
     assert use["sandbox_jobs_now"] == 0
     sn = use["sandbox_now"]
-    assert sn["jobs"] is None and sn["linux_used"] is None and sn["linux_total"] is None and sn["age_s"] == 900
+    assert sn["jobs"] is None and sn["linux_used"] is None and sn["linux_total"] is None and sn["age_s"] == 910
+    assert sn["mode"] is None   # a stopped agent's last mode is not its mode now
     use = post_use(tmp_path, {"jobs_running": 3, "status_age_s": 250, "slots": SLOTS}, sampler=1)
     assert use["sandbox_jobs_now"] == 1 and use["sandbox_now"]["jobs"] is None and use["sandbox_now"]["macos_used"] is None
 
@@ -110,3 +111,10 @@ def test_negative_numbers_count_as_missing(tmp_path):
     assert (sn["macos_used"], sn["macos_total"]) == (None, None)
     assert sn["jobs"] == 1   # the one busy Linux slot; -3 is ignored
     assert post_use(tmp_path, {"jobs_running": 2, "status_age_s": -1}, sampler=4)["sandbox_jobs_now"] == 4
+
+
+def test_the_posts_own_age_counts(tmp_path):
+    # 175 s old when posted, the post 10 s old: 185 s, no longer "now"; the sampler value is used.
+    use = post_use(tmp_path, {"jobs_running": 2, "status_age_s": 175, "mode": "accepting", "slots": SLOTS}, sampler=1)
+    assert use["sandbox_jobs_now"] == 1
+    assert use["sandbox_now"]["jobs"] is None and use["sandbox_now"]["mode"] is None and use["sandbox_now"]["age_s"] == 185
