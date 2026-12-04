@@ -1,6 +1,6 @@
 /* bloom-ledger page chrome: header with every page, theme toggle, login state, finish-setup notice. No dependencies. */
 (function () {
-  var LINKS = [["/", "Home"], ["/status", "Status"], ["/log", "Day log"], ["/tax", "Tax"], ["/settings", "Machines"],
+  var LINKS = [["/", "Home"], ["/status", "Status"], ["/log", "Day log"], ["/tax", "Tax"], ["/settings", "Settings"],
                ["/settings/accounting", "Accounting"], ["/settings/depreciation", "Depreciation"]];
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
   var theme = store("bl-theme");
