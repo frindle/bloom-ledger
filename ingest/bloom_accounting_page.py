@@ -104,7 +104,7 @@ def render_page():
 
 
 def now_js():
-    """The rack: one row per Mac from GET /v1/status/now, refreshed every 15 s. A row puts the model the Mac is on next
+    """The rack: one row per Mac from GET /v1/status/now, refreshed every 15 s (the Sandbox cells every 5 s). A row puts the model the Mac is on next
     to the one the ledger recommends, then how busy the Mac was over the last day on Darkbloom and on Sandbox, what it
     earned today, and its automatic-switching switch (POST /v1/fleet/control). When the two models differ, a band under
     the row says when that corrects itself and why. A row is a button that opens that Mac's details. Every figure in a
@@ -227,9 +227,9 @@ def now_js():
     return m;
   }
   // The live Sandbox state: a pill with the running jobs (or Idle), and the mode when the Mac is not accepting work.
-  function sandboxNow(u, jobs) {
+  function sandboxNow(sn, jobs) {
     if (jobs == null) return sub("No figures yet");
-    const sn = (u && u.sandbox_now) || {}, wrap = el("span", "sbx-now");
+    const wrap = el("span", "sbx-now");
     wrap.appendChild(el("span", "spill" + (jobs > 0 ? " on" : ""), jobs > 0 ? jobs + " running" : "Idle"));
     if (sn.mode && sn.mode !== "accepting") wrap.appendChild(el("span", "spill warn", sn.mode));
     return wrap;
@@ -238,6 +238,22 @@ def now_js():
     const part = (name, used, tot) => used == null || tot == null ? null : name + " " + used + "/" + tot;
     const parts = [part("Linux", sn.linux_used, sn.linux_total), part("macOS", sn.macos_used, sn.macos_total)].filter(Boolean);
     return parts.length ? parts.join(" \u00b7 ") + " in use" : "";
+  }
+  // The live part of the Sandbox cell (jobs pill, mode, slots): rebuilt on its own by the 5 s poll of /v1/now/sandbox.
+  const sbxLive = new Map();
+  function sbxKids(sn, jobs) { return [sandboxNow(sn, jobs), sub(slotLine(sn))].filter(Boolean); }
+  async function liveSbx() {
+    if (document.hidden) return;
+    let d;
+    try {
+      const r = await fetch("/v1/now/sandbox", { cache: "no-store" });
+      if (!r.ok) return;
+      d = await r.json();
+    } catch (e) { return; }
+    for (const sn of d.machines || []) {
+      const w = sbxLive.get(sn.machine_id);
+      if (w && sn.jobs != null) w.replaceChildren(...sbxKids(sn, sn.jobs));
+    }
   }
   function cell(cls, name, kids) {
     const c = el("span", "c " + cls);
@@ -355,12 +371,16 @@ def now_js():
       line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
       const sb = st.sandbox;
       if (sb) {
-        const sl = sb.slots || {}, slotText = k => sl[k] && sl[k].total != null ? (sl[k].free == null ? "?" : sl[k].free) + " of " + sl[k].total + " free" : "unknown";
-        line(dl, "Sandbox", sb.state === "on" ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
+        // One freshness rule with the /status Sandbox card: the server's sandbox_now.fresh (reading at most 180 s old).
+        const live = m.use && m.use.sandbox_now && m.use.sandbox_now.age_s != null ? m.use.sandbox_now : null;
+        const fresh = sb.state === "on" && (live ? live.fresh === true : sb.status_age_s != null && sb.status_age_s + (m.age_s || 0) <= 180);
+        const sl = sb.slots || {}, count = v => typeof v === "number" && v >= 0;
+        const slotText = k => sl[k] && count(sl[k].total) && count(sl[k].free) ? sl[k].free + " of " + sl[k].total + " free" : "n/a";
+        line(dl, "Sandbox", fresh ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
           plural(m.use && m.use.sandbox_jobs_now != null ? m.use.sandbox_jobs_now : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
-          : sb.state === "off" ? "agent not reporting (last status " + span(sb.status_age_s) + " ago)"
-          : sb.state === "missing" ? "installed but no status file" : "status unreadable", sb.state !== "on" || sb.session !== "connected");
-        if (sb.state === "on") {
+          : sb.state === "off" || sb.state === "on" ? "agent not reporting (last status " + span(live ? live.age_s : sb.status_age_s) + " ago)"
+          : sb.state === "missing" ? "installed but no status file" : "status unreadable", !fresh || sb.session !== "connected");
+        if (fresh) {
           line(dl, "Sandbox slots", "Linux " + slotText("linux") + ", macOS " + slotText("macos"));
           line(dl, "Sandbox agent", (sb.version || "unknown version") + (sb.disks_online === false ? ", image disk offline" : ""), sb.disks_online === false);
         }
@@ -445,12 +465,15 @@ def now_js():
     const recName = el("span", "umodel" + (rec && mis ? "" : " quiet"), rec || "None yet");
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
     const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
+    const sbxWrap = el("span", "sbx-live");
+    sbxWrap.replaceChildren(...sbxKids((u && u.sandbox_now) || {}, jobs));
+    sbxLive.set(m.machine_id, sbxWrap);
     btn.append(who,
       cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m), clientLine(m)]),
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
-        sandboxNow(u, jobs), sub(u && u.sandbox_now ? slotLine(u.sandbox_now) : ""), sub(t ? money(t.sandbox_micro) + " today" : "")]),
+        sbxWrap, sub(t ? money(t.sandbox_micro) + " today" : "")]),
       cell("c-earn", HEADS[5], [el("span", "uearn-n" + (t ? "" : " quiet"), t ? money(t.earned_micro) : "n/a"),
         sub(t ? (t.net_micro == null ? "No power price set" : money(t.net_micro) + " after power") : "")]));
     const ctl = el("div", "uctl");
@@ -556,6 +579,8 @@ def now_js():
   }
   tick();
   setInterval(tick, 15000);
+  setInterval(liveSbx, 5000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) liveSbx(); });
 })();
 """.strip() + '\n'
 
@@ -1293,6 +1318,7 @@ def style_block():
         '  .umeter { display: flex; align-items: center; gap: .5rem; min-height: 1.4rem; } .mnum { min-width: 2.4rem; text-align: right; font-weight: 650; }\n'
         '  .mtrack { flex: 1 1 auto; max-width: 8rem; height: .5rem; border-radius: 2px; background: var(--idle); overflow: hidden; } .mfill { display: block; height: 100%; }\n'
         '  .m-db { background: var(--gpu); } .m-sbx { background: var(--sandbox); }\n'
+        '  .sbx-live { display: contents; }\n'
         '  .sbx-now { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-height: 1.4rem; }\n'
         '  .spill { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: var(--small); font-weight: 600; border: 1px solid currentColor; color: var(--muted); }\n'
         '  .spill.on { color: var(--sandbox); background: color-mix(in srgb, var(--sandbox) 12%, transparent); } .spill.warn { color: var(--waiting); }\n'

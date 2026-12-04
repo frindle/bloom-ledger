@@ -162,7 +162,7 @@ $("another").addEventListener("click", function(){ $("cmdbox").hidden = true; $(
 def status_page():
     body = """<main><h1>Status</h1>
 <p id="overall" class="meta" role="status" aria-live="polite"><span class="bl-skel" style="display:inline-block;width:14rem">&nbsp;</span></p>
-<section class="bl-panel"><h2>Macs</h2><div style="overflow-x:auto"><table id="macs" style="width:100%%;min-width:40rem">
+<section class="bl-panel"><h2>Macs</h2><div style="overflow-x:auto"><table id="macs" style="width:100%%;min-width:40rem;white-space:nowrap">
 <thead><tr><th scope="col">Mac</th><th scope="col">State</th><th scope="col">Live data</th><th scope="col">Last data</th><th scope="col">Files</th><th scope="col">What to do</th></tr></thead><tbody id="rows"></tbody></table></div>
 <p id="none" class="note" hidden>No Macs yet. <a href="/setup">Add a Mac</a> or use Machines in the header.</p></section>
 <section class="bl-panel"><h2>Sandbox</h2><div style="overflow-x:auto"><table id="sbx" style="width:100%%;min-width:40rem;white-space:nowrap">
@@ -181,20 +181,34 @@ var LIVE = {};
 function ago(n){ return n == null ? "n/a" : n < 90 ? n + " s ago" : Math.round(n / 60) + " min ago"; }
 function liveAge(id){ var m = LIVE[id]; return m && m.age_s != null ? ago(m.age_s) : "n/a"; }
 function slots(u, t){ return u == null || t == null ? "n/a" : u + "/" + t; }
+var SBX = {};
+// One freshness rule, set by the server (sandbox_now.fresh, reading at most 180 s old): an older reading says "not reporting".
+function sbxMode(sn){ return sn.mode || (sn.fresh === false && sn.age_s != null ? "not reporting" : "n/a"); }
+function fillSandbox(c, sn, jobs){
+  c.mode.textContent = sbxMode(sn); c.jobs.textContent = jobs == null ? "n/a" : String(jobs);
+  c.lin.textContent = slots(sn.linux_used, sn.linux_total); c.mac.textContent = slots(sn.macos_used, sn.macos_total);
+  c.age.textContent = sn.age_s != null ? ago(sn.age_s) : "n/a";
+}
 function renderSandbox(d){
-  var rows = $("sbx-rows"); rows.textContent = "";
+  var rows = $("sbx-rows"); rows.textContent = ""; SBX = {};
   var ms = d.machines || [];
   ms.forEach(function(m){
     var sn = (m.use && m.use.sandbox_now) || {}, tr = document.createElement("tr");
-    var jobs = m.use ? m.use.sandbox_jobs_now : null;
-    var mode = sn.mode || (sn.age_s != null && sn.age_s > 180 ? "not reporting" : "n/a");
-    tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(td(mode)); tr.appendChild(td(jobs == null ? "n/a" : String(jobs)));
-    tr.appendChild(td(slots(sn.linux_used, sn.linux_total))); tr.appendChild(td(slots(sn.macos_used, sn.macos_total)));
-    tr.appendChild(td(sn.age_s != null ? ago(sn.age_s) : "n/a"));
+    var c = {mode: td(""), jobs: td(""), lin: td(""), mac: td(""), age: td("")};
+    fillSandbox(c, sn, m.use ? m.use.sandbox_jobs_now : null);
+    tr.appendChild(td(m.name || m.machine_id)); tr.appendChild(c.mode); tr.appendChild(c.jobs); tr.appendChild(c.lin); tr.appendChild(c.mac); tr.appendChild(c.age);
     tr.appendChild(td(m.use && m.use.sandbox_frac != null ? Math.round(m.use.sandbox_frac * 100) + "%" : "n/a"));
-    rows.appendChild(tr);
+    rows.appendChild(tr); SBX[m.machine_id] = c;
   });
   $("sbx-none").hidden = ms.length > 0;
+}
+// Every ~5 s while the tab is visible: only the live cells of the Sandbox rows, from the small GET /v1/now/sandbox.
+function loadSbx(){
+  if (document.hidden) return;
+  api("GET", "/v1/now/sandbox").then(function(r){
+    if (r.status !== 200) return;
+    (r.body.machines || []).forEach(function(sn){ var c = SBX[sn.machine_id]; if (c) fillSandbox(c, sn, sn.jobs); });
+  }).catch(function(){});
 }
 function loadLive(){ api("GET", "/v1/status/now").then(function(r){ if (r.status !== 200) return; LIVE = {}; (r.body.machines || []).forEach(function(m){ LIVE[m.machine_id] = m; }); renderSandbox(r.body); if (LAST) render(LAST, true); }).catch(function(){}); }
 var LAST = null;
@@ -222,7 +236,9 @@ function render(s, keepErr){
   s.integrations.forEach(function(i){ var li = document.createElement("li"); li.textContent = i.name + " (optional): " + (i.state === "enabled" ? "switched on" : "not set up") + ". " + i.detail; ig.appendChild(li); });
 }
 function load(){ api("GET", "/v1/status").then(function(r){ if (r.status === 200) render(r.body); else $("err").textContent = "Could not load status."; }).catch(function(){ $("err").textContent = "Could not reach the server."; }); }
-load(); loadLive(); setInterval(load, 15000); setInterval(loadLive, 15000);"""
+load(); loadLive(); setInterval(load, 15000); setInterval(loadLive, 15000);
+setInterval(loadSbx, 5000);
+document.addEventListener("visibilitychange", function(){ if (!document.hidden) loadSbx(); });"""
     return shell("Status - bloom-ledger", body.replace("%%", "%"), js)
 
 

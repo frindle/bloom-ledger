@@ -328,6 +328,8 @@ plist() {
       daily) printf '%s\n' '  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>1</integer><key>Minute</key><integer>5</integer></dict>' ;;
       *) printf '  <key>StartInterval</key><integer>%s</integer>\n' "$kind" ;;
     esac
+    # bloom-now also runs when the Sandbox agent's status.json changes (WatchPaths: launchd does the watching, nothing of ours runs)
+    if [ "$job" = now ] && [ -n "$WATCH" ]; then printf '  <key>WatchPaths</key><array><string>%s</string></array>\n' "$WATCH"; fi
     printf '%s\n' '  <key>RunAtLoad</key><true/>' \
       '  <key>ProcessType</key><string>Background</string>' \
       "  <key>StandardOutPath</key><string>$APP/logs/$job.log</string>" \
@@ -344,6 +346,8 @@ plist() {
   done
 }
 
+# The Sandbox agent's status.json, when the add-on is installed; empty otherwise (the job then runs on its interval only).
+WATCH=$("$PY" "$BIN/bloom-now.py" --watch-path 2>/dev/null) || WATCH=""
 plist power keepalive bloom-power-log.py
 plist archive 900 bloom-archive.py
 plist ship 60 bloom-ship.py

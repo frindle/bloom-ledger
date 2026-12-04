@@ -23,7 +23,7 @@ def test_use_is_the_share_of_reported_minutes_busy_and_in_sandbox(tmp_path):
     rows += [("mac-b", 1, 1, 0, 0), ("mac-a", 30 * 60, 1, 99, 9)]   # mac-a's old row is outside the 24 h window
     v = NOW.view(make(tmp_path, rows), NOW_TS, known=["mac-a", "mac-b", "mac-c"])
     use = {m["machine_id"]: m["use"] for m in v["machines"]}
-    NONE = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None, "mode": None, "age_s": None}
+    NONE = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None, "mode": None, "age_s": None, "fresh": False}
     assert use["mac-a"] == {"window_h": 24, "minutes": 10, "busy_frac": 0.3, "sandbox_frac": 0.2, "sandbox_jobs_now": 0, "sandbox_now": NONE}
     assert use["mac-b"]["busy_frac"] == 0 and use["mac-b"]["sandbox_frac"] == 0 and use["mac-b"]["minutes"] == 1
     assert use["mac-c"] is None   # no minutes: the page says "No figures yet" rather than 0%
@@ -59,7 +59,7 @@ def test_fresh_jobs_running_wins_over_the_sampler(tmp_path):
     use = post_use(tmp_path, {"jobs_running": 3, "status_age_s": 5, "mode": "accepting", "slots": SLOTS})
     assert use["sandbox_jobs_now"] == 3
     assert use["sandbox_now"] == {"jobs": 3, "linux_used": 3, "linux_total": 3, "macos_used": 0, "macos_total": 2,
-                                  "mode": "accepting", "age_s": 15}   # 5 s old when posted, the post 10 s old
+                                  "mode": "accepting", "age_s": 15, "fresh": True}   # 5 s old when posted, the post 10 s old
     assert post_use(tmp_path, {"jobs_running": 0, "status_age_s": 170}, sampler=4)["sandbox_jobs_now"] == 0   # 180 s: fresh
 
 

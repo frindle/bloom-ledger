@@ -84,6 +84,8 @@ Run `doctor` on the server (above) and `python3 "$HOME/Library/Application Suppo
 - Forgot the password: Docker: `docker compose exec bloom-ledger python3 /app/server.py reset-admin`. Mac server: `BLOOM_DATA="$HOME/Library/Application Support/bloom-ledger-server" PYTHONPATH=lib:ingest python3 ingest/server.py reset-admin` from the project folder. Then open `/setup`.
 - Five wrong passwords lock the login for a minute; wait and try again.
 
+Sandbox jobs appear within a few seconds. The Mac's `bloom-now` job runs every 60 seconds and also when the Sandbox agent's `status.json` changes (a launchd `WatchPaths` entry that `install.sh` writes where the add-on is installed, and that the hourly self-update adds to an older install; launchd does the watching, so nothing extra runs on the Mac). Runs less than 5 seconds apart post once. The Status page's Sandbox card and the home page's Sandbox column poll `GET /v1/now/sandbox` every 5 seconds while the tab is visible. A Sandbox reading older than 180 seconds counts as "not reporting" everywhere.
+
 ## Settings you can change (environment)
 
 See `.env.example`. Notable: `BLOOM_PORT`, `BLOOM_LEDGER_LAN_URL`, `BLOOM_TIMEZONE` (electricity time-of-use prices only; days and months are always UTC), `BLOOM_AUTH` (`off` only on a trusted network), `BLOOM_ENABLE_EXPORT_API`, `ALERT_WEBHOOK_URL`, Pushover keys, `DAILY_PUSH_HOUR` (an hour of the UTC day, default 9). Older variable names still work.

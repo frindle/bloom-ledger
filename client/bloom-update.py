@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bloom_ledger as LG  # noqa: E402
+import bloom_now as N  # noqa: E402
 import bloom_ship as S  # noqa: E402
 import bloom_update as U  # noqa: E402
 
@@ -51,8 +52,14 @@ def main(argv=None):
     res = U.run(app, home, Path.home() / "Library" / "LaunchAgents", fetch_manifest, download,
                 lambda c: U.doctor_ok(c, sys.executable), U.restart_jobs, report, lambda: U.is_idle(home),
                 force="--force" in argv)
+    if res in ("current", "updated"):   # an older install gets the status.json trigger here; a no-op once it has it
+        try:
+            if U.ensure_watch(Path.home() / "Library" / "LaunchAgents", N.watch_path()):
+                res += " (now job watches the Sandbox status file)"
+        except Exception:  # noqa: BLE001 - never turns a good check into a failure
+            pass
     print("bloom-update: " + res, flush=True)
-    return 0 if res in ("current", "updated", "idle-wait", "skipped") else 1
+    return 0 if res.split(" ")[0] in ("current", "updated", "idle-wait", "skipped") else 1
 
 
 if __name__ == "__main__":

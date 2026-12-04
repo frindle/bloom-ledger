@@ -12,6 +12,7 @@
   GET  /v1/earnings/series   daily earnings with a running total and a month roll-up (the home page graph)
   GET  /v1/earnings/machines   daily earnings per Mac, last 90 days, with 7/30/90-day totals (exact vs estimated)
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
+  GET  /v1/now/sandbox  each Mac's live Sandbox jobs, slots, mode and age only (small, no DB_LOCK; the pages poll it every ~5 s)
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
   GET  /v1/fleet/shadow    shadow mode: what automatic switching would have done on each Mac against what it served, per Mac
                            and in total over 24 h, 7 days and since shadow started (estimates; it never switches anything)
@@ -138,6 +139,28 @@ def books_reader(db):
         yield conn
     finally:
         conn.close()   # never wrote: closing ends the read transaction
+
+
+@contextlib.contextmanager
+def light_reader(srv):
+    """A short-lived read connection of its own that never takes DB_LOCK, for the small polled routes (GET /v1/now/sandbox).
+    DB_LOCK is one lock over the shared connection and some routes hold it for many seconds (GET /v1/settings builds its
+    whole answer inside it), so a poll that queued on it would be late exactly when the pages are busy. WAL lets this read
+    while the shared connection writes. The file path is looked up once (main() does it at start-up, before any request); a
+    database with no file is read on the shared connection under the lock."""
+    path = getattr(srv, "db_path", None)
+    if path is None:
+        with DB_LOCK:
+            path = srv.db_path = srv.db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        with DB_LOCK:
+            yield srv.db
+        return
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def log(msg):
@@ -530,6 +553,10 @@ class Handler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
                 self.reply(200, SSD.view(self.server.db, ids, time.time(), days))
+        elif self.path == "/v1/now/sandbox":
+            ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+            with light_reader(self.server) as rdb:
+                self.reply(200, NOW.sandbox_light(rdb, time.time(), ids))
         elif self.path == "/v1/status/now":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
@@ -973,6 +1000,7 @@ def main():
         threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.db = db
+    srv.db_path = str(ROOT / "index.sqlite")   # the polled routes read on a connection of their own (light_reader)
     log(f"listening on :{PORT}, data {ROOT}")
     try:
         srv.serve_forever()

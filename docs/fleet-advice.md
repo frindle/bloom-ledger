@@ -109,7 +109,13 @@ Each entry in `machines[]` keeps its existing fields (`machine_id`, `name`, `chi
   - `offline`: the Mac has not reported recently.
 - `use.busy_frac` is the share of the window's reported minutes in which Darkbloom produced tokens.
   `sandbox_frac` is the same for Sandbox jobs. `sandbox_jobs_now` is the Mac's own current count, from the same post
-  as everything else in the row, so the row never contradicts itself.
+  as everything else in the row, so the row never contradicts itself. `sandbox_now.fresh` is true when the Sandbox agent's
+  own reading is at most 180 s old (its age when the Mac posted plus the age of the post); an older reading gives no
+  jobs, slots or mode, and every page treats it as "not reporting".
+- `GET /v1/now/sandbox` is the small version the pages poll every 5 s while visible: `{"at", "fresh_s": 180, "machines":
+  [{"machine_id", "jobs", "fresh", "linux_used", "linux_total", "macos_used", "macos_total", "mode", "age_s"}]}`, one row
+  per Mac, from the stored snapshots only. The Mac's client posts at least every 60 s and also when the Sandbox agent's
+  `status.json` changes (launchd `WatchPaths`), so the figures are a few seconds old, not up to about 77 s.
 - `use.vs_peer` is this Mac's earnings per day divided by the network median for its chip on its current model.
   `use.vs_family` is the same against the best Mac with the same chip in your own fleet (1.0 = the best one).
   Either is null when there is nothing to compare against.

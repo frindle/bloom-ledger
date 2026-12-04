@@ -253,6 +253,60 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
             "disks_online": None if not disks else all(x == "online" for x in disks)}
 
 
+WATCH_SAFE = re.compile(r"^/[A-Za-z0-9 ._/+@~,=-]{1,300}$")   # a path that goes into a plist unescaped
+MIN_GAP_S = 5.0                # two runs closer than this post once (WatchPaths plus StartInterval often fire together)
+THROTTLE_FILE = "now-last-run.json"
+
+
+def watch_path(env=None, plist=P.SANDBOX_PLIST):
+    """The Sandbox agent's status.json to watch with launchd WatchPaths (the file sandbox_part reads), or None on a Mac
+    without the add-on or when the path has a character that would need escaping in a plist. The file need not exist yet:
+    a path from the agent's own LaunchAgent is returned even before it writes its first status. Read-only."""
+    try:
+        path, _ = P.resolve_sandbox_status(env, plist)
+        if path is None:
+            path = P.sandbox_plist_status(plist) if os.path.exists(os.path.expanduser(plist)) else None
+        text = str(path) if path is not None else ""
+    except Exception:  # noqa: BLE001
+        return None
+    return text if WATCH_SAFE.match(text) else None
+
+
+def _signature(path):
+    try:
+        st = os.stat(path)
+        return "%d:%d" % (st.st_mtime_ns, st.st_size)
+    except (OSError, TypeError):
+        return None
+
+
+def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S):
+    """True when this run should go on, False when it should stop (it started within min_gap seconds of the last one that
+    went on). A run that is too soon still goes on, after waiting out the gap, when the Sandbox status file changed since
+    that last run, so a real change is never lost, only held for a few seconds. The state is one small file in the
+    client's home dir; a missing or bad one means go on. Never raises."""
+    now = time.time() if now is None else now
+    f = Path(home) / THROTTLE_FILE
+    sig = _signature(path) if path else None
+    try:
+        last = json.loads(f.read_text())
+        at, was = float(last["at"]), last.get("sig")
+    except (OSError, ValueError, KeyError, TypeError):
+        at, was = None, None
+    if at is not None and 0 <= now - at < min_gap:
+        if sig is None or sig == was:
+            return False
+        sleep(min_gap - (now - at))
+        now = at + min_gap
+    try:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "sig": sig}) + "\n")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+    return True
+
+
 PROVIDER_KEYS = {
     "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
     "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",

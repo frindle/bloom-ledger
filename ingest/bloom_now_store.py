@@ -219,7 +219,8 @@ def sandbox_now(snap, post_age=0):
     """{jobs, linux_used, linux_total, macos_used, macos_total, mode, age_s} from the snapshot's sandbox block; None for
     any part that is missing. used = total - free, never below 0. jobs is the larger of the agent's jobs_running and the
     slots in use: the agent can report 0 jobs while its slots are busy, and busy slots are what the Sandbox page shows.
-    age_s is how old the agent's reading is now: its age when the Mac posted plus post_age, the post's own age. jobs,
+    age_s is how old the agent's reading is now: its age when the Mac posted plus post_age, the post's own age. fresh is
+    the one freshness rule for every view (age_s known and at most SANDBOX_FRESH_S). jobs,
     the slot figures and the mode are given only for a fresh reading (age_s known and at most SANDBOX_FRESH_S): an older
     one says nothing about now. Negative numbers count as missing."""
     sb = snap.get("sandbox") if isinstance(snap, dict) else None
@@ -235,7 +236,7 @@ def sandbox_now(snap, post_age=0):
     return {"jobs": max(counts) if counts else None,
             "linux_used": lu, "linux_total": lt, "macos_used": mu, "macos_total": mt,
             "mode": sb["mode"] if fresh and isinstance(sb.get("mode"), str) and sb["mode"] else None,
-            "age_s": age}
+            "age_s": age, "fresh": fresh}
 
 
 def use_for(db, mid, now, snap=None, post_age=0):
@@ -254,6 +255,32 @@ def use_for(db, mid, now, snap=None, post_age=0):
         jobs = live["jobs"]
     return {"window_h": USE_WINDOW_H, "minutes": n, "busy_frac": round(busy / n, 4), "sandbox_frac": round(sbx / n, 4),
             "sandbox_jobs_now": int(jobs) if _num(jobs) else 0, "sandbox_now": live}
+
+
+def sandbox_light(db, now, ids):
+    """GET /v1/now/sandbox: {"at", "fresh_s", "machines": [{machine_id, jobs, fresh, linux_used, linux_total, macos_used,
+    macos_total, mode, age_s}]}, one row per id, from the stored snapshots only (no minutes, no earnings, no advice), so it is
+    cheap enough for the pages to poll every few seconds. jobs is what the full view's sandbox_jobs_now says: the live figure
+    for a fresh agent reading, else the per-minute sampler value while the Mac's post is itself fresh, else None. A Mac
+    that never posted, or posted longer ago than STALE_S, has every figure None."""
+    try:
+        got = {m: (at, snap) for m, at, snap in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now")}
+    except sqlite3.OperationalError:   # no table yet: nothing has reported
+        got = {}
+    out = []
+    for mid in sorted(ids):
+        at, raw = got.get(mid, (None, None))
+        try:
+            snap = json.loads(raw) if raw and at is not None and now - at <= STALE_S else None
+        except ValueError:
+            snap = None
+        live = sandbox_now(snap, max(0, int(now - at)) if snap is not None else 0)
+        jobs = live["jobs"]
+        sa = snap.get("sampler") if isinstance(snap, dict) else None
+        if jobs is None and isinstance(sa, dict) and _count(sa.get("sandbox_jobs")):
+            jobs = int(sa["sandbox_jobs"])
+        out.append({"machine_id": mid, **live, "jobs": jobs})
+    return {"at": now, "fresh_s": SANDBOX_FRESH_S, "machines": out}
 
 
 def view(db, now, known=(), profiles=None, today=None, settings=None):
