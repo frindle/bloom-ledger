@@ -10,7 +10,6 @@ import bloom_now_store as NOW
 import bloom_pushover as PO
 import bloom_sandbox_alerts as SW
 import bloom_settings_pins as SP
-import bloom_status as ST
 
 T0 = 1_800_000_000.0
 TOKEN, USER = "a" * 30, "b" * 30
