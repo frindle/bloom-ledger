@@ -529,13 +529,14 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     assert html.index('id="mach-h"') < html.index('id="shadow-h"') < html.index('id="period"')
     dom = run_home(tmp_path, d)
     heads = [c["text"] for c in find(dom, "shadow-head")["children"][0]["children"]]
-    assert heads == ["Mac", "Same model (hours compared)", "Switches: ledger / as served", "Inference earned", "As served (est.)",
-                     "Ledger's picks (est.)", "Difference (est.)"]
+    assert heads == ["Mac", "Same model (hours compared)", "Switches: ledger / as served", "Inference earned (real)",
+                     "As served, median-priced", "Ledger's picks, median-priced", "Real vs median", "As served, scaled to real",
+                     "Ledger's picks, scaled to real", "Difference, median-priced"]
     one, two, three, total = table_rows(dom)
-    assert one == ["Studio One", "16.7% (0.1 h)", "1 / 1", "~$1.00", "$3.00", "$6.20", "+$3.20 (+106.7%)"]
-    assert two == ["mac2", "100% (0.02 h)", "0 / 0", "$0.00", "$1.20", "$1.20", "$0.00 (0%)"]
+    assert one == ["Studio One", "16.7% (0.1 h)", "1 / 1", "~$1.00", "$3.00", "$6.20", "0.33×", "$1.00", "$2.07", "+$3.20 (+106.7%)"]
+    assert two == ["mac2", "100% (0.02 h)", "0 / 0", "$0.00", "$1.20", "$1.20", "n/a", "n/a", "n/a", "$0.00 (0%)"]
     assert three[:2] == ["mac3", "No status yet"]
-    assert total == ["Total", "28.6% (0.12 h)", "1 / 1", "$1.00", "$4.20", "$7.40", "+$3.20 (+76.2%)"]
+    assert total == ["Total", "28.6% (0.12 h)", "1 / 1", "$1.00", "$4.20", "$7.40", "0.24×", "$1.00", "$1.76", "+$3.20 (+76.2%)"]
     assert find(dom, "shadow-rows")["children"][-1]["class"] == "total"
     now_lines = [li["text"] for li in find(dom, "shadow-now")["children"]]
     assert now_lines[0] == ("Studio One: the ledger would be serving Model-B (median $1,728.00 a day); the Mac is serving Model-C"
@@ -544,11 +545,11 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     assert now_lines[1].startswith("mac2: both are on Model-B") and now_lines[2] == "mac3: no status yet."
     assert find(dom, "shadow-cap")["text"] == "Shadow has run since 2027-01-15 08:00 UTC. Showing the last 24 hours."
     basis = find(dom, "shadow-basis")["text"]
-    assert "estimates" in basis and "60 seconds where it has no measurement" in basis and "once every 30 minutes" in basis
+    assert "Only Inference earned is real money" in basis and "scaled columns" in basis and "60 seconds where it has no measurement" in basis and "once every 30 minutes" in basis
     assert find(dom, "shadow-note")["text"] == ""
     later = SH.summary(db, NOW + 3 * 86400, ["mac1"])                      # the period buttons redraw from the same answer
     dom = run_home(tmp_path, later)
-    assert table_rows(dom)[0][1:] == ["n/a", "0 / 0", "$0.00", "n/a", "n/a", "n/a"]
+    assert table_rows(dom)[0][1:] == ["n/a", "0 / 0", "$0.00", "n/a", "n/a", "n/a", "n/a", "n/a", "n/a"]
     assert find(dom, "shadow-note")["text"] == "Darkbloom's network numbers are more than two hours old."
     dom = run_home(tmp_path, later, [{"do": "click", "id": "shadow-all"}])
     assert [find(dom, "shadow-" + w)["attrs"]["aria-pressed"] for w in ("24h", "7d", "all")] == ["false", "false", "true"]
@@ -556,4 +557,16 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     empty = SH.summary(sqlite3.connect(":memory:"), NOW, ["mac1"])
     dom = run_home(tmp_path, empty)
     assert find(dom, "shadow-note")["text"] == "Nothing to compare yet. It starts with each Mac's next status report."
-    assert table_rows(dom) == [["mac1", "No status yet", "", "", "", "", ""]]
+    assert table_rows(dom) == [["mac1", "No status yet", "", "", "", "", "", "", "", ""]]
+
+
+def test_real_vs_median_is_n_a_when_nothing_was_served_at_a_published_median(tmp_path):
+    db = books(tmp_path)
+    run_day(db, "mac1", POSTS)
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, completion_tokens, source_machine, owner_machine)"
+               " VALUES ('e1', ?, 1000000, 'job', 1, 'up', 'mac1')", (NOW + 100,))
+    d = SH.summary(db, NOW + 1020, ["mac1"], {"mac1": "Studio One"})
+    for m in d["machines"]:
+        m["windows"]["24h"]["served_est_micro"] = 0           # earned money, but no rated time to price: no ratio, so no scaling
+    row = table_rows(run_home(tmp_path, d))[0]
+    assert row[3] == "~$1.00" and row[6:9] == ["n/a", "n/a", "n/a"]
