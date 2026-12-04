@@ -257,7 +257,7 @@ WATCH_SAFE = re.compile(r"^/[A-Za-z0-9 ._/+@~,=-]{1,300}$")   # a path that goes
 MIN_GAP_S = 5.0                # two runs closer than this post once (WatchPaths plus StartInterval often fire together)
 THROTTLE_FILE = "ledger-now-last-run.json"
 OLD_THROTTLE_FILE = "now-last-run.json"   # the name before the ledger- prefix; moved once
-QUIET_S = 55.0                 # an unchanged status file does not post again until the last run that went on is this old
+QUIET_S = 55.0                 # an unchanged status file does not post again until the last unchanged run is this old
 
 
 def watch_path(env=None, plist=P.SANDBOX_PLIST):
@@ -316,11 +316,13 @@ def changed_since_last_run(home, path):
 
 
 def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S, quiet=QUIET_S):
-    """True when this run should go on, False when it should stop. Two rules, both only against the last run that went on:
-    a run within min_gap seconds of it stops, unless the Sandbox status file's signature (the fields the ledger shows, see
+    """True when this run should go on, False when it should stop. Two rules. A run within min_gap seconds of the last
+    run that went on stops, unless the Sandbox status file's signature (the fields the ledger shows, see
     _signature) changed since, in which case it waits out the gap and goes on, so a real change is never lost, only held
-    for a few seconds; and a run within `quiet` seconds of it stops when the signature is unchanged, so the agent's
-    rewrite every 30 s with the same figures does not post (the 60 s interval run still does). With no status file
+    for a few seconds. A run whose signature is unchanged stops when the last UNCHANGED run (the `tick` in the state file;
+    a run that went on because the signature changed does not move it) is under `quiet` seconds old, so the agent's
+    rewrite every 30 s with the same figures does not post, and a change-triggered run never makes the next 60 s interval
+    run skip (posts stay about a minute apart). With no status file
     (no add-on) only the min_gap rule applies. The state is one small file in the client's home dir; a missing or bad one
     means go on. Never raises."""
     now = time.time() if now is None else now
@@ -330,18 +332,24 @@ def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S, qui
     try:
         last = json.loads(f.read_text())
         at, was = float(last["at"]), last.get("sig")
+        tick = float(last["tick"]) if last.get("tick") is not None else at   # an old file has no tick: its run was the last
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        at, was = None, None
+        at, was, tick = None, None, None
+    changed = sig is not None and sig != was
     if at is not None and 0 <= now - at < min_gap:
         if sig is None or sig == was:
             return False
         sleep(min_gap - (now - at))
         now = at + min_gap
-    elif at is not None and 0 <= now - at < quiet and sig is not None and sig == was:
+    elif tick is not None and 0 <= now - tick < quiet and sig is not None and sig == was:
         return False
+    if at is not None and changed:
+        pass                                  # a change-triggered run: the quiet time still counts from the last unchanged run
+    else:
+        tick = now
     try:
         tmp = f.with_name(f.name + ".tmp")
-        tmp.write_text(json.dumps({"at": now, "sig": sig}) + "\n")
+        tmp.write_text(json.dumps({"at": now, "tick": tick, "sig": sig}) + "\n")
         os.replace(tmp, f)
     except OSError:
         pass

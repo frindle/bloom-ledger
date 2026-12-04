@@ -524,6 +524,39 @@ def test_a_rewrite_with_the_same_fields_does_not_post_but_a_changed_jobs_count_p
     assert CL.throttle(tmp_path, now=T0 + 100, path=str(f)) is True      # the 60 s interval run still posts (60 s after)
 
 
+def test_a_change_triggered_run_does_not_make_the_next_interval_run_skip(tmp_path):
+    f = tmp_path / "status.json"
+    base = {"mode": "accepting", "jobs_running": 0, "slots": SLOTS}
+    f.write_text(json.dumps(base))
+    assert CL.throttle(tmp_path, now=T0, path=str(f)) is True
+    f.write_text(json.dumps({**base, "jobs_running": 1}))
+    assert CL.throttle(tmp_path, now=T0 + 20, path=str(f)) is True       # the change runs at once
+    assert CL.throttle(tmp_path, now=T0 + 60, path=str(f)) is True       # and the interval run is not skipped (was: T0 + 120)
+
+
+def test_a_change_held_by_the_gap_does_not_push_the_interval_run_out(tmp_path):
+    f = tmp_path / "status.json"
+    base = {"mode": "accepting", "jobs_running": 0, "slots": SLOTS}
+    f.write_text(json.dumps(base))
+    assert CL.throttle(tmp_path, now=T0, path=str(f)) is True
+    f.write_text(json.dumps({**base, "jobs_running": 1}))
+    assert CL.throttle(tmp_path, now=T0 + 2, path=str(f), sleep=lambda s: None) is True   # held to T0 + 5
+    assert CL.throttle(tmp_path, now=T0 + 59.5, path=str(f)) is True     # startup jitter: still a minute from the last unchanged run
+
+
+def test_an_unchanged_wake_right_after_an_unchanged_run_still_skips(tmp_path):
+    f = tmp_path / "status.json"
+    base = {"mode": "accepting", "jobs_running": 0, "slots": SLOTS}
+    f.write_text(json.dumps(base))
+    assert CL.throttle(tmp_path, now=T0, path=str(f)) is True
+    f.write_text(json.dumps({**base, "jobs_running": 1}))
+    assert CL.throttle(tmp_path, now=T0 + 20, path=str(f)) is True
+    assert CL.throttle(tmp_path, now=T0 + 60, path=str(f)) is True
+    assert CL.throttle(tmp_path, now=T0 + 65, path=str(f)) is False     # a WatchPaths wake with the same figures
+    assert CL.throttle(tmp_path, now=T0 + 114.9, path=str(f)) is False
+    assert CL.throttle(tmp_path, now=T0 + 115, path=str(f)) is True
+
+
 def test_the_throttle_state_has_the_ledger_prefix_and_the_old_name_is_moved_once(tmp_path):
     assert CL.THROTTLE_FILE == "ledger-now-last-run.json"
     (tmp_path / "now-last-run.json").write_text(json.dumps({"at": T0, "sig": None}))

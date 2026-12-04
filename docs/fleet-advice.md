@@ -109,7 +109,8 @@ Each entry in `machines[]` keeps its existing fields (`machine_id`, `name`, `chi
   - `offline`: the Mac has not reported recently.
 - `use.busy_frac` is the share of the window's reported minutes in which Darkbloom produced tokens.
   `sandbox_frac` is the same for Sandbox jobs. `sandbox_jobs_now` is the Mac's own current count, from the same post
-  as everything else in the row, so the row never contradicts itself. `sandbox_now.fresh` is true when the Sandbox agent's
+  as everything else in the row, so the row never contradicts itself; it can be `null` (no reading), and when the Sandbox
+  agent's reading is old it gives the sampler's jobs count instead. The view also has a top-level `sandbox_now`. `sandbox_now.fresh` is true when the Sandbox agent's
   own reading is at most 180 s old (its age when the Mac posted plus the age of the post); an older reading gives no
   jobs, slots or mode, and every page treats it as "not reporting".
 - `GET /v1/now/sandbox` is the small version the pages poll every 5 s while visible: `{"at", "fresh_s": 180, "machines":
