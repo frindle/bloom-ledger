@@ -8,6 +8,7 @@ system lookups for how this Mac can be reached: scutil --get LocalHostName, ifco
 missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
 latest one per machine."""
 import csv
+import datetime as dt
 import ipaddress
 import json
 import os
@@ -85,6 +86,69 @@ def _dict(v):
     return v if isinstance(v, dict) else {}
 
 
+MAX_AP_MODELS = 16
+OP_FROM = ("from", "from_models", "unload_model_ids", "unload", "unloaded", "victims", "unload_models")
+OP_TO = ("to", "to_models", "load_model_id", "load", "loaded", "target", "target_model", "load_models")
+OP_ID = ("id", "operation_id", "command_id", "op_id")
+OP_KIND = ("kind", "type", "operation", "action")
+OP_RESULT = ("result", "status", "state", "outcome")
+OP_START = ("started_at", "started_at_ms", "start_ms", "start", "started")
+OP_END = ("finished_at", "finished_at_ms", "ended_at", "ended_at_ms", "end_ms", "end", "finished", "completed_at")
+
+
+def _first(d, keys):
+    for k in keys:
+        if d.get(k) is not None:
+            return d[k]
+    return None
+
+
+def _when(v):
+    """ISO time from epoch seconds or milliseconds or an ISO string, or None."""
+    e = _epoch(v)
+    if e is None and isinstance(v, str):
+        try:
+            e = dt.datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            e = None
+    return None if e is None else P.utc_iso(e)
+
+
+def _op_names(v):
+    return _names([v] if isinstance(v, str) else v)
+
+
+def _resident_ids(v):
+    out = []
+    for x in v if isinstance(v, list) else []:
+        x = _s(x.get("model_id") if isinstance(x, dict) else x)
+        if x and x not in out:
+            out.append(x)
+    return out[:MAX_AP_MODELS]
+
+
+def autopilot_part(d):
+    """Darkbloom's own Autopilot, from daemon-state.json: only the fields named here, never a hash, path or key. Every field
+    is None or empty when the file lacks it. phase: autopilot_phase (off, waiting, shadow, active, transitioning, recovering,
+    paused); enrolled: consent_enabled; selected / resident: model ids (selected_n is how many the set holds); operation:
+    the current autopilot_operation (id, kind, reason, from, to, result, started_at, finished_at) or None."""
+    ap = _dict(d.get("autopilot_state"))
+    flags = {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused", "active", "observe_only")}
+    enrolled = ap.get("consent_enabled")
+    sel = ap.get("selected_models")
+    op = d.get("autopilot_operation")
+    out = dict(flags, enrolled=enrolled if isinstance(enrolled, bool) else None,
+               phase=_s(d.get("autopilot_phase"), 40),
+               selected=_resident_ids(sel), selected_n=len(sel) if isinstance(sel, list) else None,
+               resident=_resident_ids(ap.get("resident_models")), operation=None)
+    if isinstance(op, dict):
+        out["operation"] = {"id": _s(_first(op, OP_ID), 80), "kind": _s(_first(op, OP_KIND), 40), "reason": _s(op.get("reason"), 40),
+                            "from": _op_names(_first(op, OP_FROM)), "to": _op_names(_first(op, OP_TO)),
+                            "result": _s(_first(op, OP_RESULT), 40), "started_at": _when(_first(op, OP_START)),
+                            "finished_at": _when(_first(op, OP_END))}
+    return out
+
+
 def darkbloom_part(home, now):
     """(darkbloom fields, memory fields) from <home>/daemon-state.json; state "unknown" when it is missing or unreadable."""
     try:
@@ -114,7 +178,6 @@ def darkbloom_part(home, now):
     started = _epoch(d.get("started_at"))
     slots = [{"model": _s(s.get("model")), "state": _s(s.get("state"), 40)}
              for s in (d.get("slots") if isinstance(d.get("slots"), list) else []) if isinstance(s, dict)]
-    ap = _dict(d.get("autopilot_state"))   # Darkbloom's own autopilot: bloom_control never switches a Mac while it is on
     dbk = {
         "state": state, "state_file": "ok" if fresh else "stale",
         "state_age_s": None if age is None else round(age),
@@ -133,7 +196,7 @@ def darkbloom_part(home, now):
         "lifecycle": _s(_dict(d.get("lifecycle")).get("outcome"), 60),
         "model_switch": _s(_dict(d.get("model_switch")).get("outcome"), 60),
         "slots": slots[:MAX_SLOTS],
-        "autopilot": {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused")},
+        "autopilot": autopilot_part(d),
     }
     mem = {"total_gb": _num(cap.get("total_memory_gb")), "gpu_active_gb": _num(cap.get("gpu_memory_active_gb")),
            "free_for_load_gb": _num(cap.get("free_for_load_gb"))}
@@ -359,7 +422,7 @@ def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S, qui
 PROVIDER_KEYS = {
     "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
     "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",
-    "backend.startup_preload": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
+    "backend.startup_preload": "bool", "backend.autopilot_downloads.enabled": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
     "coordinator.private_only": "bool", "local.mode": "str", "local.bind": "bind",
 }
 AGENT_KEYS = {

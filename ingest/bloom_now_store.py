@@ -32,7 +32,10 @@ SPEC = {
         "coordinator": {"connected": BOOL, "since": STR, "last_request_at": STR},
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
-        "autopilot": {"enabled": BOOL, "paused": BOOL},   # Darkbloom's own autopilot, from its state file (bloom_advice)
+        "autopilot": {"enabled": BOOL, "paused": BOOL, "active": BOOL, "observe_only": BOOL, "enrolled": BOOL, "phase": STR,
+                      "selected": STRS, "selected_n": NUM, "resident": STRS,   # Darkbloom's own autopilot, from its state file
+                      "operation": {"id": STR, "kind": STR, "reason": STR, "from": STRS, "to": STRS, "result": STR,
+                                    "started_at": STR, "finished_at": STR}},   # (bloom_advice, bloom_autopilot_journal)
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
     "recover": {"enabled": BOOL, "state": STR, "phase": STR, "condition": STR, "waiting_for": STR, "tries": NUM, "failed_tries": NUM,
@@ -177,6 +180,11 @@ def post(db, machine_id, body, now):
         tgt = ADV.target(db, machine_id, snap, now)
         if tgt:
             reply["target"] = tgt
+    except Exception:   # noqa: BLE001
+        pass
+    try:   # the Autopilot change journal: what Darkbloom's Autopilot changed on this Mac (bloom_autopilot_journal)
+        import bloom_autopilot_journal as APJ
+        APJ.record(db, machine_id, snap, now)
     except Exception:   # noqa: BLE001
         pass
     try:   # shadow mode: what automatic switching would have done, kept for every Mac. Nothing of it goes in the reply.
