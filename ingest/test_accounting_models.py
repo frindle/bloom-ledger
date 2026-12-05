@@ -1,0 +1,265 @@
+"""Earnings minus electricity per model: split of each minute by tokens, buckets, reconciliation with the summary. Fake data."""
+import datetime as dt
+import json
+import sqlite3
+
+import pytest
+
+import bloom_accounting_index as AX
+import bloom_accounting_models as MD
+import bloom_accounting_report as RP
+import bloom_accounting_summary as AS
+from server_fixture import web  # noqa: F401
+
+SCHED = [{"months": list(range(1, 13)), "periods": [{"start": "00:00", "end": "24:00", "rate": "0.10"}]}]
+S = {"rate_schedule": SCHED, "rate_adder_usd_per_kwh": "0", "universal_charge_usd_per_kwh": "0", "county_fee_pct": "0",
+     "local_timezone": "UTC"}
+DAY = "2026-10-15"
+
+
+def utc(*a):
+    return int(dt.datetime(*a, tzinfo=dt.timezone.utc).timestamp())
+
+
+T0 = utc(2026, 10, 15, 12, 0)
+
+
+def make():
+    db = sqlite3.connect(":memory:")
+    AX.create_schema(db)
+    return db
+
+
+def minute(db, ts, wh=1000.0, tok=0, other=0, sbx=0, ok=1, machine="m4"):
+    db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, other_work, tokens_delta, sandbox_jobs)"
+               " VALUES (?,?,?,60,?,?,?,?)", (machine, ts, wh, ok, other, tok, sbx))
+
+
+def earn(db, ts, micro, model="alpha", tokens=100, kind="job", machine="m4", owner=None):
+    n = db.execute("SELECT COUNT(*) FROM earnings").fetchone()[0]
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, source_machine, owner_machine)"
+               " VALUES (?,?,?,?,?,?,?,?,?)", ("L%d" % n, ts, micro, kind, model, "j%d" % n, tokens, machine, owner))
+
+
+def by(out):
+    return {(r["machine_id"], r["bucket"] or r["model"]): r for r in out["rows"]}
+
+
+def run(db, **kw):
+    return MD.model_net(db, DAY, DAY, settings=kw.pop("settings", S), **kw)
+
+
+def test_two_models_in_one_minute_split_by_tokens():
+    db = make()
+    minute(db, T0, wh=1000.0, tok=400)
+    earn(db, T0 + 5, 7000, "alpha", 300)
+    earn(db, T0 + 9, 3000, "beta", 100)
+    r = by(run(db))
+    # 1 kWh at $0.10 = 100000 micro, split 3:1
+    assert (r["m4", "alpha"]["power_micro"], r["m4", "beta"]["power_micro"]) == (75000, 25000)
+    assert (r["m4", "alpha"]["wh"], r["m4", "beta"]["wh"]) == (750.0, 250.0)
+    assert r["m4", "alpha"]["net_micro"] == 7000 - 75000 and r["m4", "alpha"]["jobs"] == 1 and r["m4", "alpha"]["tokens"] == 300
+    assert r["m4", "alpha"]["micro_per_kwh"] == int(7000 * 1000 / 750.0)
+    assert r["m4", "alpha"]["minute_share"] == 0.75 and r["m4", "beta"]["minute_share"] == 0.25
+
+
+def test_split_adds_up_exactly_and_zero_tokens_weigh_one():
+    db = make()
+    minute(db, T0, wh=333.0, tok=1)
+    for m in ("a", "b", "c"):
+        earn(db, T0 + 1, 10, m, 0)
+    rows = [r for r in run(db)["rows"]]
+    assert sum(r["power_micro"] for r in rows) == 33300 and sorted(r["power_micro"] for r in rows) == [11100] * 3
+    assert MD.split_micro(10, [1, 1, 1]) == [4, 3, 3] and MD.split_micro(5, [3, 1]) == [4, 1]
+
+
+def test_sandbox_minute_goes_to_the_sandbox_bucket_with_sandbox_earnings():
+    db = make()
+    minute(db, T0, wh=500.0, tok=50, sbx=2)
+    earn(db, T0 + 3, 900, "alpha", 40)           # a GPU job in a Sandbox minute is earned, but the minute's power is Sandbox's
+    earn(db, T0 + 4, 4000, "sbx-img", 0, kind="sandbox")
+    r = by(run(db))
+    assert r["m4", "sandbox"]["power_micro"] == 50000 and r["m4", "sandbox"]["earned_micro"] == 4000 and r["m4", "sandbox"]["wh"] == 500.0
+    assert r["m4", "alpha"]["power_micro"] == 0 and r["m4", "alpha"]["earned_micro"] == 900 and r["m4", "alpha"]["minute_share"] == 0.0
+
+
+def test_idle_minute_and_a_serving_minute_with_no_job_go_to_idle_own_work_to_other():
+    db = make()
+    minute(db, T0, wh=100.0)
+    minute(db, T0 + 60, wh=200.0, tok=30)        # served tokens, but no payment landed in that minute
+    minute(db, T0 + 120, wh=50.0, other=1)
+    r = by(run(db))
+    assert r["m4", "idle"]["power_micro"] == 30000 and r["m4", "idle"]["wh"] == 300.0 and r["m4", "idle"]["earned_micro"] == 0
+    assert r["m4", "other"]["power_micro"] == 5000
+    assert r["m4", "idle"]["bucket"] == "idle" and r["m4", "idle"]["net_micro"] == -30000
+
+
+def test_base_rewards_have_no_power_and_unmetered_minutes_are_skipped():
+    db = make()
+    earn(db, T0, 2500, None, 0, kind="base")
+    minute(db, T0, wh=900.0, ok=0)
+    r = by(run(db))
+    assert r["m4", "base"]["earned_micro"] == 2500 and r["m4", "base"]["power_micro"] == 0 and r["m4", "base"]["net_micro"] == 2500
+    assert ("m4", "idle") not in r
+
+
+def test_machine_filter_and_owner_over_uploader():
+    db = make()
+    for m in ("m4", "m5"):
+        minute(db, T0, wh=1000.0, tok=10, machine=m)
+    earn(db, T0 + 1, 1000, "alpha", 10, machine="m4")
+    earn(db, T0 + 2, 2000, "alpha", 10, machine="m4", owner="m5")   # uploaded by m4, earned by m5
+    both = by(run(db))
+    assert both["m4", "alpha"]["earned_micro"] == 1000 and both["m5", "alpha"]["earned_micro"] == 2000
+    only = run(db, machine="m5")
+    assert {(r["machine_id"], r["model"]) for r in only["rows"]} == {("m5", "alpha")}
+    assert only["totals"]["earned_micro"] == 2000 and only["totals"]["power_micro"] == 100000
+    assert only["machine"] == "m5"
+
+
+def test_rate_unset_gives_null_never_zero():
+    db = make()
+    minute(db, T0, wh=1000.0, tok=10)
+    earn(db, T0 + 1, 1000, "alpha", 10)
+    for settings in (None, {k: v for k, v in S.items() if k != "rate_schedule"}, dict(S, county_fee_pct=None)):
+        out = run(db, settings=settings)
+        r = by(out)["m4", "alpha"]
+        assert r["power_micro"] is None and r["net_micro"] is None and r["earned_micro"] == 1000 and r["wh"] == 1000.0
+        assert out["totals"]["power_micro"] is None and out["totals"]["net_micro"] is None and out["power_known"] is False
+        assert out["power_reason"].startswith("UNKNOWN")
+    assert "rate schedule" in run(db, settings=None)["power_reason"]
+    assert run(db)["power_known"] is True and run(db)["power_reason"] is None
+
+
+def test_minute_outside_the_schedule_is_null_for_the_rows_it_touches():
+    db = make()
+    sched = [{"months": [1], "periods": [{"start": "00:00", "end": "24:00", "rate": "0.10"}]}]
+    minute(db, T0, wh=1000.0, tok=10)
+    earn(db, T0 + 1, 1000, "alpha", 10)
+    out = run(db, settings=dict(S, rate_schedule=sched))
+    assert by(out)["m4", "alpha"]["power_micro"] is None and out["power_reason"].startswith("UNKNOWN")
+
+
+def test_reconciles_with_the_summary():
+    db = make()
+    t = T0
+    for i in range(30):
+        m = "m4" if i % 2 else "m5"
+        minute(db, t + 60 * i, wh=100.0 + i * 7.3, tok=5 if i % 3 else 0, other=int(i % 11 == 0), sbx=int(i % 5 == 0), machine=m)
+        if i % 4 == 0:
+            earn(db, t + 60 * i + 2, 1000 + i, "alpha", 10 + i, machine=m)
+            earn(db, t + 60 * i + 20, 333 + i, "beta", i, machine=m)
+        if i % 5 == 0:
+            earn(db, t + 60 * i + 3, 777, "x", 0, kind="sandbox", machine=m)
+    earn(db, T0 + 7, 55, None, 0, kind="base", machine="m4")
+    earn(db, T0 + 8, 66, "alpha", 5, machine=None)         # tied to no Mac
+    minute(db, T0 + 3600, wh=10.0, ok=0)
+    db.commit()
+    for machine in (None, "m4", "m5"):
+        out = run(db, machine=machine)
+        rows = RP.day_rows(db, "UTC", DAY, DAY, machine, S)
+        tot = RP.totals(rows)
+        assert out["totals"]["earned_micro"] == tot["earned_micro"] and out["totals"]["power_micro"] == tot["cost_micro"]
+        assert out["totals"]["wh"] == pytest.approx(tot["wh"]) and out["totals"]["tokens"] == tot["tokens"]
+        assert out["totals"]["net_micro"] == tot["earned_micro"] - tot["cost_micro"]
+        assert sum(r["minute_share"] or 0 for r in out["rows"] if r["machine_id"] == (machine or "m4")) == pytest.approx(1.0)
+    assert RP.totals(RP.day_rows(db, "UTC", DAY, DAY, None, S))["earned_micro"] == sum(r["earned_micro"] for r in run(db)["rows"])
+
+
+def test_period_edges_are_the_utc_accounting_day():
+    db = make()
+    first, last = utc(2026, 10, 15, 0, 0), utc(2026, 10, 15, 23, 59)
+    for ts in (first - 60, first, last, last + 60):
+        minute(db, ts, wh=1000.0, tok=1)
+        earn(db, ts + 1, 100, "alpha", 1)
+    out = run(db, settings=dict(S, local_timezone="America/Los_Angeles"))
+    r = by(out)["m4", "alpha"]
+    assert r["jobs"] == 2 and r["earned_micro"] == 200 and r["power_micro"] == 200000
+    two = MD.model_net(db, "2026-10-14", "2026-10-15", settings=S)
+    assert by(two)["m4", "alpha"]["jobs"] == 3   # the 23:59 payment on the 14th, and both on the 15th (+1s past midnight counts)
+
+
+def test_rows_sorted_by_net_with_buckets_last():
+    db = make()
+    minute(db, T0, wh=10.0, tok=1)
+    minute(db, T0 + 60, wh=5000.0, tok=1)
+    minute(db, T0 + 120, wh=1.0)
+    earn(db, T0 + 1, 9000, "small", 1)
+    earn(db, T0 + 61, 50000, "big", 1)
+    earn(db, T0 + 5, 1, None, 0, kind="base")
+    assert [r["bucket"] or r["model"] for r in run(db)["rows"]] == ["small", "big", "base", "idle"]
+
+
+def test_route_matches_the_arguments_of_the_summary(web):  # noqa: F811
+    status, ctype, body = web("GET", "/v1/accounting/models?period=month&today=2026-10-31")
+    m = json.loads(body)
+    assert status == 200 and ctype == "application/json" and (m["start"], m["end"], m["period"]) == ("2026-10-01", "2026-10-31", "month")
+    assert m["rows"] == [] and m["power_known"] is False
+    assert web("GET", "/v1/accounting/models?period=decade&today=2026-10-31")[0] == 400
+    assert web("GET", "/v1/accounting/models?today=nope")[0] == 400
+    assert json.loads(web("GET", "/v1/accounting/models?period=ytd&machine=m4&today=2026-10-31")[2])["machine"] == "m4"
+    assert web("POST", "/v1/accounting/models", b"{}")[0] != 200
+
+
+def test_route_serves_rows_from_the_database(web):  # noqa: F811
+    db = web.db
+    AX.create_schema(db)
+    minute(db, T0, wh=100.0, tok=3)
+    earn(db, T0 + 1, 500, "alpha", 3)
+    db.commit()
+    m = json.loads(web("GET", "/v1/accounting/models?period=day&today=" + DAY)[2])
+    assert [(r["model"], r["earned_micro"], r["power_micro"]) for r in m["rows"]] == [("alpha", 500, None)]
+    assert AS.build(db, DAY, "day")["totals"]["earned_micro"] == 500
+
+
+REQUEST_ENERGY = ("CREATE TABLE request_energy (machine_id TEXT NOT NULL, ref TEXT NOT NULL, model TEXT, start_ts REAL NOT NULL,"
+                  " end_ts REAL NOT NULL, output_tokens INTEGER, energy_j REAL, incr_j REAL, gpu_j REAL, samples INTEGER,"
+                  " max_concurrency INTEGER, flags TEXT, job_id TEXT, PRIMARY KEY (machine_id, ref, start_ts))")
+
+
+def request(db, ref, ts, joules, model="alpha", flags=None, machine="m4", dur=10.0):
+    db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, output_tokens, energy_j, flags)"
+               " VALUES (?,?,?,?,?,?,?,?)", (machine, ref, model, ts, ts + dur, 10, joules, flags))
+
+
+def test_estimated_without_the_table_or_rows():
+    db = make()
+    minute(db, T0, wh=1000.0, tok=4)
+    earn(db, T0 + 1, 1000, "alpha", 4)
+    assert run(db)["basis"] == "estimated" and by(run(db))["m4", "alpha"]["basis"] == "estimated"
+    db.execute(REQUEST_ENERGY)
+    assert run(db)["basis"] == "estimated" and by(run(db))["m4", "alpha"]["power_micro"] == 100000
+
+
+def test_measured_energy_replaces_the_split_and_the_rest_goes_to_idle():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=1000.0, tok=4)
+    minute(db, T0 + 60, wh=500.0)
+    earn(db, T0 + 1, 9000, "alpha", 4)
+    request(db, "r1", T0 + 2, 1800.0)                      # 0.5 Wh
+    request(db, "r2", T0 + 20, 1800.0)                     # 0.5 Wh
+    request(db, "r3", T0 + 30, 99999.0, flags="partial,contended")   # contended: left out
+    request(db, "r4", T0 + 40, 7200.0, model="beta", flags="short")  # 2 Wh, a model with no payment here
+    out = run(db)
+    r = by(out)
+    assert out["basis"] == "measured" and r["m4", "alpha"]["basis"] == "measured"
+    assert r["m4", "alpha"]["wh"] == pytest.approx(1.0) and r["m4", "alpha"]["power_micro"] == 100 and r["m4", "alpha"]["earned_micro"] == 9000
+    assert r["m4", "beta"]["wh"] == pytest.approx(2.0) and r["m4", "beta"]["power_micro"] == 200 and r["m4", "beta"]["earned_micro"] == 0
+    # nothing is lost: the unexplained remainder of the metered power sits in idle
+    assert r["m4", "idle"]["power_micro"] == 150000 - 300
+    assert out["totals"]["power_micro"] == 150000 and out["totals"]["wh"] == pytest.approx(1500.0)
+
+
+def test_measured_is_per_mac_and_period_and_needs_rates():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    for m in ("m4", "m5"):
+        minute(db, T0, wh=1000.0, tok=4, machine=m)
+        earn(db, T0 + 1, 1000, "alpha", 4, machine=m)
+    request(db, "r1", T0 + 2, 3600.0, machine="m4")        # only m4 is measured
+    request(db, "old", T0 - 86400 * 3, 3600.0, machine="m5")   # outside the period
+    r = by(run(db))
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m5", "alpha"]["basis"] == "estimated"
+    assert run(db)["basis"] == "mixed"
+    assert by(run(db, settings=None))["m4", "alpha"]["power_micro"] is None
