@@ -1,6 +1,6 @@
 """Alerts for the bloom-ledger ingest (stdlib only): a Mac went silent, a Mac stopped snapshotting the usage ring
 (it rolls off after ~40 h), a runaway process, a pinned setting that drifted, or SSD trouble (far too much written in a day,
-or the drive's own health flags: bloom_ssd_health.alerts)."""
+or the drive's own health flags: bloom_ssd_health.alerts), or fan trouble (bloom_fans_store.alerts)."""
 
 import bloom_accounting_localwork as LW
 import bloom_restorable as RB
@@ -73,6 +73,12 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
             who = names.get(a["machine_id"], a["machine_id"])
             alerts.append(dict(a, name=who, text="%s: %s" % (who, a["text"])))
     except Exception:   # noqa: BLE001 - no SSD table yet
+        pass
+    try:   # fans: one well under the floor you set, a stalled one, or a Mac whose fan sampler stopped (bloom_fans_store)
+        import bloom_fans_store as FS
+        import bloom_machine_profiles as MPR
+        alerts.extend(FS.alerts(db, now, MPR.fan_floors(db), names))
+    except Exception:   # noqa: BLE001 - no fan table yet
         pass
     try:   # what the Sandbox watch on a Mac reports (only Macs that opted in with control.json sandbox_heal)
         import bloom_sandbox_alerts as SWA

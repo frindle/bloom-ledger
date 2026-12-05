@@ -70,7 +70,7 @@ Adding a brand-new Mac from a fresh box (power settings, Darkbloom install, mach
 
 ## Pages
 
-Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
+Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Autopilot (what Darkbloom's Autopilot loaded or unloaded on each enrolled Mac, and whether the change earned anything; estimates only, `GET /v1/autopilot/journal`. A verdict is "unknown" when the change time is uncertain, the earnings archive does not reach the end of the window, or earnings have no owner worked out; a window is "pending" until the clock and the archive have both passed its end) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
 
 ## Troubleshooting
 
@@ -143,6 +143,18 @@ Nothing else can be run, by any input: not `darkbloom start`, any `--force`, `st
 ## SSD wear forecast
 
 SSD wear forecast (home page, per Mac): days to 100% and the date, expected wear after 3 years, and the write rate today, over 7 days and over 30 days. The drive reports wear in whole percents, so a Mac's own TB per 1% is measured from one wear step to a later one (it needs two steps; one step alone can make a healthy drive look nearly worn out). Until then the forecast borrows the measured TB written per 1% of wear from any Mac that has one, scaled by drive size, and the page labels it an estimate from other Macs' measured wear; with no such Mac it says so. To also see the expected wear on a lease end date, set `BLOOM_SSD_LEASE_END` in `.env` as `machine_id=YYYY-MM-DD` pairs separated by commas (machine ids, not display names; unreadable pairs are ignored).
+
+## Fan speeds and fan alerts
+
+Each Mac's client reads its fan speeds from the Apple SMC (through IOKit, with the Python standard library) and sends them with the status post: per fan the rpm, the target the Mac asked for, the fan's minimum and maximum, and its mode. It is read only: the only SMC commands it sends are read-key and key-info, never the write command, so it cannot change a fan. It needs no root and no sudo, runs no other program and installs nothing; a Mac without fans, or a read that fails or takes more than a few seconds, sends nothing for that minute. The ledger keeps at most one sample per Mac per 60 seconds for 30 days (`fan_samples`), shows each Mac's latest fans in `GET /v1/status/now` (`fans`), and the doctor prints one line per Mac with its latest rpm, percent of maximum and how old it is, or why there is none.
+
+With the Influx copy on, each sample is also written as measurement `bloom_fans`, tags `machine` and `fan`, fields `rpm`, `target`, `min`, `max` and `pct` (rpm as a percent of max, only when max is known) as floats and `mode` as an integer. A point is written when the sample arrives.
+
+Alerts (each opens once per episode, per fan where it names a fan, and clears when the condition is gone):
+
+- `fan-low`: a fan under the floor in two stored samples in a row at least 60 seconds apart. The floor is per Mac: under Settings, in the Mac's panel, "Alert when a fan runs below this percent of its maximum" (stored as `fan_min_pct`, for example `60`, a percent of that fan's maximum rpm). Empty means no `fan-low` alert for that Mac. The text names the Mac, the fan, its rpm and its percent.
+- `fan-stalled`: rpm under 100 while the target is over 500, in two samples in a row. Always on.
+- `fans-missing`: a Mac that stored fan samples in the last 24 hours and is still posting status has stored none for 15 minutes (its fan sampler broke). Always on.
 
 ## Optional: tag your own work on a Mac (local work)
 
