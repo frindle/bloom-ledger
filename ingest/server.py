@@ -69,6 +69,7 @@ import bloom_accounting_entries as AE  # noqa: E402
 import bloom_accounting_page as PG  # noqa: E402
 import bloom_accounting_receipts as RC  # noqa: E402
 import bloom_accounting_report as RP  # noqa: E402
+import bloom_accounting_models as AMD  # noqa: E402
 import bloom_accounting_summary as AS  # noqa: E402
 import bloom_accounting_tax as AT  # noqa: E402
 import bloom_accounting_tally as TL  # noqa: E402
@@ -459,6 +460,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, AS.build(self.server.db, today, period, machine))
                 except ValueError:
                     self.reply(400, {"error": "bad period or date"})
+        elif self.path.split("?", 1)[0] == "/v1/accounting/models":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            period = (q.get("period") or ["month"])[0]
+            machine = (q.get("machine") or [None])[0] or None
+            with DB_LOCK:
+                today = (q.get("today") or [ACF.utc_today()])[0]
+                AX.create_schema(self.server.db)
+            try:
+                with books_reader(self.server.db) as rdb:   # a 30 day join of earnings and minutes: off the shared lock
+                    self.reply(200, AMD.build(rdb, today, period, machine))
+            except ValueError:
+                self.reply(400, {"error": "bad period or date"})
         elif self.path.split("?", 1)[0] == "/v1/accounting/day":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             date = (q.get("date") or [""])[0]
