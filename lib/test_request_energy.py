@@ -161,8 +161,14 @@ def test_stale_state_ends_requests_as_partial_and_flush():
     tr, rows = tracker()
     tr.step(T0, st(T0, ("aaaaaaaa", 0.1, 0), ("bbbbbbbb", 0.1, 0)), [])
     tr.step(T0 + 1, st(T0 + 1, ("aaaaaaaa", 1.1, 1), ("bbbbbbbb", 1.1, 1)), samples(T0, 2))
-    tr.step(T0 + 30, st(0, ok=False), [])
+    bad = st(0, ok=False)
+    tr.step(T0 + 30, bad, [])
+    assert rows == []                                     # a short bad run ends nothing
+    tr.step(T0 + 30 + L.REQUEST_BAD_READ_GRACE_S + 1, bad, [])
+    assert rows == [] and not tr.current                  # past the grace: suspended, kept to continue
+    tr.step(T0 + 30 + L.REQUEST_RESUME_S + 10, bad, [])
     assert sorted(r["ref"] for r in rows) == ["aaaaaaaa", "bbbbbbbb"] and all("partial" in r["flags"] for r in rows)
+    assert all(r["end_ts"] == round(T0 + 1, 3) for r in rows)      # ended at the last good read
     tr2, rows2 = tracker()
     tr2.step(T0, st(T0, ("aaaaaaaa", 0.1, 0)), [])
     tr2.step(T0 + 1, st(T0 + 1, ("aaaaaaaa", 1.1, 1)), samples(T0, 2))
@@ -372,3 +378,153 @@ def test_macmon_start_reads_the_current_interval(monkeypatch):
     r.set_interval(S.MACMON_FAST_MS)                  # while macmon is not running yet
     r._run()
     assert seen == [["/nonexistent/macmon", "pipe", "-i", str(S.MACMON_FAST_MS)]] and r.running_ms == S.MACMON_FAST_MS
+
+
+def _run_with_bad_reads(bad_at, secs=20.0, dt=0.5, end_at=None):
+    """A request at 100 W from T0 for secs (or until end_at); reads at the times in bad_at are unreadable."""
+    tr, rows = tracker()
+    tr.step(T0 - 1, st(T0 - 1), [])
+    t = T0
+    last = end_at if end_at is not None else secs
+    while t < T0 + secs + 3:
+        rel = round(t - T0, 3)
+        listed = rel <= last
+        smp = [(t, 100.0 if rel <= last else 20.0, 40.0)]
+        if rel in bad_at:
+            tr.step(t, {"ok": False, "written_at": None, "running": [], "load_transition": False}, smp)
+        else:
+            tr.step(t, st(t, *([("aaaa0001", rel, int(rel * 40))] if listed else [])), smp)
+        t += dt
+    return tr, rows
+
+
+def test_one_bad_read_does_not_end_a_running_request():
+    tr, rows = _run_with_bad_reads({8.0})
+    assert len(rows) == 1 and tr.active == {} and "partial" not in rows[0]["flags"]
+    assert rows[0]["energy_j"] >= 0.95 * 100.0 * 20.0 and rows[0]["end_ts"] - rows[0]["start_ts"] >= 19.5
+    tr2, rows2 = _run_with_bad_reads({7.5, 8.0, 8.5, 9.0})     # a run of bad reads inside the grace
+    assert len(rows2) == 1 and rows2[0]["energy_j"] >= 0.95 * 100.0 * 20.0 and "partial" not in rows2[0]["flags"]
+
+
+def test_request_that_ends_during_bad_reads_ends_at_the_last_good_sample():
+    tr, rows = _run_with_bad_reads({8.5, 9.0, 9.5, 10.0}, end_at=8.0)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["end_ts"] == round(T0 + 8.0, 3)                   # the last good read that listed it
+    assert "partial" in r["flags"]
+    assert r["energy_j"] <= 100.0 * 8.0 + 1e-6                 # nothing credited for the bad stretch (800 J up to the last good read)
+
+
+def test_long_outage_ends_rows_flagged_and_a_returning_ref_continues_the_same_row():
+    tr, rows = tracker()
+    bad = {"ok": False, "written_at": None, "running": [], "load_transition": False}
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, st(T0 + 1, ("aaaa0001", 1.0, 5)), samples(T0, 2))
+    t = T0 + 1.5
+    while t < T0 + 1.5 + L.REQUEST_BAD_READ_GRACE_S + 3:
+        tr.step(t, bad, [(t, 100.0, 40.0)])
+        t += 0.5
+    assert rows == [] and "aaaa0001" in tr.active and not tr.current
+    assert abs(tr.active["aaaa0001"]["energy"] - 50.0) < 1e-6      # the bad stretch's samples were dropped on suspend
+    # listed again after the outage: same request, same row, flagged partial
+    t2 = t + 2
+    tr.step(t2, st(t2, ("aaaa0001", t2 - T0, 90)), samples(t2 - 0.5, 1))
+    tr.step(t2 + 0.5, st(t2 + 0.5, ("aaaa0001", t2 - T0 + 0.5, 95)), samples(t2, 1))
+    tr.step(t2 + 1, st(t2 + 1), samples(t2 + 0.5, 1))
+    assert len(rows) == 1 and rows[0]["ref"] == "aaaa0001" and "partial" in rows[0]["flags"]
+    assert rows[0]["output_tokens"] == 95 and rows[0]["end_ts"] == round(t2 + 0.5, 3)
+    # an outage that never ends: the row is written once the resume window passes
+    tr3, rows3 = tracker()
+    tr3.step(T0, st(T0, ("bbbb0002", 0.0, 0)), [])
+    tr3.step(T0 + 1, st(T0 + 1, ("bbbb0002", 1.0, 5)), samples(T0, 2))
+    tr3.step(T0 + 2, bad, [])
+    tr3.step(T0 + 3 + L.REQUEST_BAD_READ_GRACE_S, bad, [])
+    assert rows3 == []
+    tr3.step(T0 + 3 + L.REQUEST_BAD_READ_GRACE_S + L.REQUEST_RESUME_S + 1, bad, [])
+    assert len(rows3) == 1 and "partial" in rows3[0]["flags"] and not tr3.active
+
+
+def test_suspended_request_not_listed_after_the_outage_is_written_at_once():
+    tr, rows = tracker()
+    bad = {"ok": False, "written_at": None, "running": [], "load_transition": False}
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, st(T0 + 1, ("aaaa0001", 1.0, 5)), samples(T0, 2))
+    tr.step(T0 + 2, bad, [])
+    tr.step(T0 + 3 + L.REQUEST_BAD_READ_GRACE_S, bad, [])
+    tr.step(T0 + 10, st(T0 + 10), [])
+    assert len(rows) == 1 and "partial" in rows[0]["flags"]
+
+
+def test_avg_w_is_energy_over_covered_time_when_sample_rates_differ():
+    win = S.Window(T0, T0 - 0.5)
+    for i in range(20):                              # 10 s of 0.5 s samples at 10 W
+        win.add_power(T0 + 0.5 * i, 10.0, 1.0)
+    for i in range(50):                              # then 50 s of 1 s samples at 70 W
+        win.add_power(T0 + 9.5 + 1.0 * (i + 1), 70.0, 1.0)
+    row = win.row(T0 + 60, None)
+    assert abs(row["avg_w"] - win.energy_ws / win.covered_s) < 0.01
+    assert abs(row["avg_w"] - 10 * 10 / 60 - 50 * 70 / 60 * 1.0) < 1.0     # time-weighted (~60 W), not the sample mean (~50 W)
+    assert abs(row["wh"] - row["avg_w"] * row["interval_s"] / 3600) < 0.002
+
+
+# ---------------------------------------------------------------- fix round 2 (the re-check's surviving mutants)
+def test_retro_credit_is_given_once_and_leaves_recent():
+    tr, rows = tracker()
+    tr.step(T0, st(T0), [])
+    tr.step(T0 + 1, st(T0 + 1), samples(T0, 2, w=60.0, g=9.0))
+    tr.step(T0 + 2, st(T0 + 2), samples(T0 + 1, 2, w=60.0, g=9.0))
+    tr.step(T0 + 3, st(T0 + 3, ("aaaaaaaa", 1.8, 9)), samples(T0 + 2, 2, w=60.0, g=9.0))     # start = T0 + 1.2
+    assert tr.active["aaaaaaaa"]["start"] == T0 + 1.2
+    assert all(e[0] < T0 + 1.2 for e in tr.recent)                  # what a request took is not left to the next one
+    tr.step(T0 + 4, st(T0 + 4, ("aaaaaaaa", 2.8, 9), ("bbbbbbbb", 3.6, 1)), samples(T0 + 3, 2, w=60.0, g=9.0))   # b began at T0 + 0.4
+    tr.step(T0 + 5, st(T0 + 5), samples(T0 + 4, 2, w=60.0, g=9.0))
+    by = {r["ref"]: r for r in rows}
+    assert by["aaaaaaaa"]["samples"] + by["bbbbbbbb"]["samples"] <= 10 + 4      # every sample belongs to one request, or shared live
+
+
+def test_retro_gap_longer_than_max_dt_is_not_credited_and_flags_partial():
+    tr, rows = tracker()
+    tr.step(T0, st(T0), [])
+    tr.step(T0 + 1, st(T0 + 1), [(T0 + 1, 100.0, 10.0)])
+    tr.step(T0 + 9, st(T0 + 9), [(T0 + 9, 100.0, 10.0)])           # an 8 s gap while the request was not yet seen
+    tr.step(T0 + 10, st(T0 + 10, ("aaaaaaaa", 9.5, 3)), [(T0 + 9.5, 100.0, 10.0)])      # it began at T0 + 0.5
+    tr.step(T0 + 11, st(T0 + 11), [(T0 + 10, 100.0, 10.0)])
+    r = rows[0]
+    assert "partial" in r["flags"]
+    assert r["energy_j"] <= 100.0 * 1.5 + 1e-6                     # the 800 J of the stall is not credited
+
+
+def test_retro_samples_keep_the_contended_and_sandbox_marks_they_were_taken_with():
+    tr, rows = tracker()
+    tr.step(T0, st(T0), [])
+    tr.other_work = True
+    tr.step(T0 + 1, st(T0 + 1), samples(T0, 2))
+    tr.other_work = False
+    tr.sandbox = True
+    tr.step(T0 + 2, st(T0 + 2), samples(T0 + 1, 2))
+    tr.sandbox = False
+    tr.step(T0 + 3, st(T0 + 3, ("aaaaaaaa", 2.8, 9)), samples(T0 + 2, 2))      # began at T0 + 0.2: both marked stretches are its own
+    tr.step(T0 + 4, st(T0 + 4), samples(T0 + 3, 2))
+    flags = set(rows[0]["flags"].split(","))
+    assert {"contended", "sandbox", "estimated"} <= flags
+
+
+def test_macmon_interval_is_fast_while_a_request_runs_and_for_the_hold_after():
+    class Req:
+        current, last_active = set(), None
+    q = Req()
+    assert S.macmon_interval(q, T0) == S.MACMON_SLOW_MS
+    q.current = {"aaaaaaaa"}
+    assert S.macmon_interval(q, T0) == S.MACMON_FAST_MS
+    q.current, q.last_active = set(), T0
+    assert S.macmon_interval(q, T0 + S.FAST_HOLD_S - 1) == S.MACMON_FAST_MS
+    assert S.macmon_interval(q, T0 + S.FAST_HOLD_S + 1) == S.MACMON_SLOW_MS
+
+
+def test_next_window_carries_the_last_sample_time():
+    w = S.Window(T0)
+    w.add_power(T0 + 0.5, 10.0, None)
+    nw = S.next_window(w, T0 + 1)
+    assert nw.start == T0 + 1 and nw.last_sample_ts == w.last_sample_ts
+    nw.add_power(T0 + 1.0, 10.0, None)
+    assert nw.covered_s == 0.5                                      # a real interval, not a second

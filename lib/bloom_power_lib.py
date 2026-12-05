@@ -1394,6 +1394,8 @@ REQUEST_BRIDGE = "requests-{month}.csv"          # power dir
 REQUEST_MAX_DT_S = 5.0                           # a longer gap between two macmon samples is sleep/stall: not credited
 REQUEST_BASELINE_S = 600.0                       # idle baseline window
 REQUEST_FORGET_S = 600.0                         # finished refs are remembered this long (a ref that returns is ignored)
+REQUEST_BAD_READ_GRACE_S = 5.0                   # bad/missing daemon-state reads this long (or less) do not end running requests
+REQUEST_RESUME_S = 30.0                          # after a longer outage a request is kept this long, to continue if it is listed again
 REQUEST_PARTIAL_ELAPSED_S = 3.0                  # first seen already running longer than this: its start was missed
 REQUEST_RECENT_S = 30.0                          # idle samples kept this long, to credit the time before a request was first seen
 REQUEST_FLAGS = ("partial", "short", "contended", "sandbox", "estimated")
@@ -1446,8 +1448,11 @@ class RequestEnergy:
     refs of the last REQUEST_FORGET_S."""
 
     def __init__(self, write=None, max_dt=REQUEST_MAX_DT_S, baseline_s=REQUEST_BASELINE_S, forget_s=REQUEST_FORGET_S,
-                 partial_elapsed_s=REQUEST_PARTIAL_ELAPSED_S):
+                 partial_elapsed_s=REQUEST_PARTIAL_ELAPSED_S, bad_grace_s=REQUEST_BAD_READ_GRACE_S,
+                 resume_s=REQUEST_RESUME_S):
         self.write = write
+        self.bad_grace_s, self.resume_s = bad_grace_s, resume_s
+        self.bad_since = None        # time of the first bad read of the current run of bad reads
         self.max_dt, self.baseline_s, self.forget_s = max_dt, baseline_s, forget_s
         self.partial_elapsed_s = partial_elapsed_s
         self.active = {}             # ref -> request being followed
@@ -1574,27 +1579,63 @@ class RequestEnergy:
         """One look: the macmon samples since the last look, then the daemon state. -> finished rows written."""
         ok = bool(state and state.get("ok"))
         prev = self.current
+        ending = set()
         if ok:
+            self.bad_since = None
             self.load_transition = bool(state.get("load_transition"))
             if state["written_at"] != self.last_written_at:
                 self.last_written_at = state["written_at"]
                 self._observe(state)
                 self.current = {e["ref"] for e in state["running"] if e["ref"] in self.active}
+                for ref in self.current:
+                    if "susp" in self.active[ref]:       # listed again after a long outage: the same request goes on
+                        del self.active[ref]["susp"]
+                        self.active[ref]["flags"].add("partial")
+            ending = prev - self.current
         else:
-            self.current = set()
-        ending = (prev - self.current)
+            # A bad or missing read does not end requests: they are held for a short grace, then suspended.
+            if self.bad_since is None:
+                self.bad_since = now
+            if now - self.bad_since <= self.bad_grace_s:
+                for ref in self.current:
+                    self.active[ref]["held"] = True
+            else:
+                for ref in sorted(self.current):
+                    self._suspend(ref, now)
+                self.current = set()
         # An interval is shared by the requests that were running at either end of it.
         for ts, w, gpu_w in samples:
             self._credit(ts, w, gpu_w, sorted(self.current | ending))
         if self.current:
             self.last_active = now
+        if ok:
+            for ref in self.current:
+                r = self.active[ref]
+                r["snap"] = (r["energy"], r["incr"], r["gpu"], r["samples"], r["maxc"])
+                r.pop("held", None)
         for ref in sorted(ending):
             self._finish(ref, None if ok else "partial")
+        for ref in [r for r, v in self.active.items() if "susp" in v and r not in self.current
+                    and (ok or now - v["susp"] > self.resume_s)]:
+            self._finish(ref, "partial")
         # Refs never listed again and never ended by the loop above (cannot happen, but memory stays bounded).
         for ref in [r for r, v in self.active.items() if r not in self.current and now - v["last"] > self.forget_s]:
             self._finish(ref, "partial")
         for ref in [r for r, t in self.done.items() if now - t > self.forget_s]:
             del self.done[ref]
+
+    def _restore(self, r):
+        """Back to the last good read: what was credited since (during bad reads) is dropped."""
+        s = r.get("snap")
+        if s:
+            r["energy"], r["incr"], r["gpu"], r["samples"], r["maxc"] = s
+
+    def _suspend(self, ref, now):
+        r = self.active[ref]
+        self._restore(r)
+        r["flags"].add("partial")
+        r["susp"] = now
+        r.pop("held", None)
 
     def flush(self, now=None):
         """Write every request still being followed as partial (the sampler is stopping)."""
@@ -1606,6 +1647,9 @@ class RequestEnergy:
         r = self.active.pop(ref, None)
         if r is None:
             return
+        if r.pop("held", None):          # ended during bad reads: end at the last good read
+            self._restore(r)
+            r["flags"].add("partial")
         flags = set(r["flags"])
         if extra_flag:
             flags.add(extra_flag)

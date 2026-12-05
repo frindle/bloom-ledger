@@ -64,6 +64,16 @@ def ins(db, lid, ts, job_id, owner, model="model-a", ctok=50):
     db.commit()
 
 
+LATE = T + 10 ** 6      # a job entry this late makes every request row of the tests due (given up when still unmatched)
+
+
+def settle(db):
+    """Let the clock pass the one-hour wait of every row, then match: the fallback (rule 2) only runs once a row is due."""
+    if not db.execute("SELECT 1 FROM earnings WHERE ledger_id = 'late'").fetchone():
+        ins(db, "late", LATE, "99999999-0000-4000-8000-0000000000ff", None, model="model-z", ctok=1)
+    return A.match_requests(db, now=LATE + 10 ** 6)
+
+
 def jobs(db):
     return {(m, r): j for m, r, j in db.execute("SELECT machine_id, ref, job_id FROM request_energy")}
 
@@ -76,7 +86,7 @@ def test_route_and_ddl(tmp_path):
     assert cols == [("machine_id", "TEXT", 1, 1), ("ref", "TEXT", 1, 2), ("model", "TEXT", 0, 0), ("start_ts", "REAL", 1, 3),
                     ("end_ts", "REAL", 1, 0), ("output_tokens", "INTEGER", 0, 0), ("energy_j", "REAL", 0, 0),
                     ("incr_j", "REAL", 0, 0), ("gpu_j", "REAL", 0, 0), ("samples", "INTEGER", 0, 0),
-                    ("max_concurrency", "INTEGER", 0, 0), ("flags", "TEXT", 0, 0), ("job_id", "TEXT", 0, 0), ("match_note", "TEXT", 0, 0)]
+                    ("max_concurrency", "INTEGER", 0, 0), ("flags", "TEXT", 0, 0), ("job_id", "TEXT", 0, 0), ("match_note", "TEXT", 0, 0), ("gen_s", "REAL", 0, 0)]
     assert any(r[1] == "request_energy_end" for r in db.execute("PRAGMA index_list(request_energy)"))
     assert "request_energy" in A.TABLES
 
@@ -135,15 +145,15 @@ def test_mac_never_takes_an_entry_another_mac_owns(tmp_path):
     store_req(db, root, side[len(HDR) + 1:])
     ins(db, "L1", T + 20, UUID_A, "m2")                                                         # prefix path
     ins(db, "L2", T + 1010, "bbbbbbbb-0000-4000-8000-000000000002", "m2", ctok=50)               # fallback path
-    A.match_requests(db)
+    settle(db)
     assert jobs(db) == {("m1", "0a1b2c3d"): None, ("m1", "22222222"): None}
     # a not yet placed entry (owner NULL) may be taken by prefix, never by the fallback; an entry m1 earned, both
     ins(db, "L3", T + 30, UUID_B, None)
     ins(db, "L4", T + 1020, "cccccccc-0000-4000-8000-000000000003", None, ctok=50)
-    A.match_requests(db)
+    settle(db)
     assert jobs(db) == {("m1", "0a1b2c3d"): UUID_B, ("m1", "22222222"): None}
     own(db, "L4", "m1")
-    A.match_requests(db)
+    settle(db)
     assert jobs(db)[("m1", "22222222")] == "cccccccc-0000-4000-8000-000000000003"
 
 
@@ -156,7 +166,7 @@ def test_fallback_match_and_uniqueness(tmp_path):
     ins(db, "L3", T + 1000 + 20, "cccccccc-0000-4000-8000-000000000003", "m1", ctok=52)
     ins(db, "L4", T + 2000 + 90, "dddddddd-0000-4000-8000-000000000004", "m1", ctok=80)           # too late
     ins(db, "L5", T + 2000 + 10, "eeeeeeee-0000-4000-8000-000000000005", "m1", ctok=80, model="model-b")   # wrong model
-    A.match_requests(db)
+    settle(db)
     assert jobs(db) == {("m1", "11111111"): "aaaaaaaa-0000-4000-8000-000000000001", ("m1", "22222222"): None, ("m1", "33333333"): None}
 
 
@@ -169,17 +179,17 @@ def test_fallback_token_window_follows_the_output_rate(tmp_path):
         end = T + 10000 * n
         store_req(db, root, req_row(ref, end, tokens=420, start=end - 7))
         ins(db, "L%d" % n, end + 20, "ffff%04d-0000-4000-8000-000000000001" % n, "m1", ctok=ctok)
-        A.match_requests(db)
+        settle(db)
         assert (jobs(db)[("m1", ref)] is not None) is want, ctok
     assert A.MATCH_TOKEN_CONST == 2 and A.MATCH_SAMPLE_S == 1.0
     # a slow request has a small allowance: 20 tokens in 10 s = 2 tok/s -> 20 + 2 + 2
     store_req(db, root, req_row("99999999", T + 90000, tokens=20, start=T + 89990))
     ins(db, "L9", T + 90020, "ffffffff-0000-4000-8000-0000000000aa", "m1", ctok=25)
-    A.match_requests(db)
+    settle(db)
     assert jobs(db)[("m1", "99999999")] is None
     ins(db, "L10", T + 90021, "ffffffff-0000-4000-8000-0000000000bb", "m1", ctok=24)
     db.execute("DELETE FROM earnings WHERE ledger_id = 'L9'")
-    A.match_requests(db)
+    settle(db)
     assert jobs(db)[("m1", "99999999")] == "ffffffff-0000-4000-8000-0000000000bb"
 
 
@@ -202,11 +212,11 @@ def test_fallback_entry_that_fits_two_rows_goes_to_neither(tmp_path):
     db, root = setup(tmp_path)
     store_req(db, root, req_row("44444444", T + 100, tokens=60) + req_row("55555555", T + 103, tokens=60))
     ins(db, "L2", T + 120, "fafafafa-0000-4000-8000-000000000009", "m1", ctok=60)
-    A.match_requests(db)
+    settle(db)
     assert jobs(db) == {("m1", "44444444"): None, ("m1", "55555555"): None}
     db.execute("UPDATE request_energy SET model = 'model-b' WHERE ref = '55555555'")
     db.commit()
-    A.match_requests(db)            # a row of another model, or with too few tokens, is no rival
+    settle(db)            # a row of another model, or with too few tokens, is no rival
     assert jobs(db) == {("m1", "44444444"): "fafafafa-0000-4000-8000-000000000009", ("m1", "55555555"): None}
 
 
@@ -229,7 +239,8 @@ def test_doctor_line_per_mac(tmp_path):
     assert A.request_energy_health(db, NOW) == [("m1", 2, 1, "prefix")]
     db.close()
     rows = [r for r in DOC.checks(root, tmp_path / "t", tmp_path / "m.json", 1, NOW) if r[1].startswith("Request energy")]
-    assert rows == [("PASS", "Request energy, Mac m1", "2 request rows in the last 24 h, 50% matched to earnings (rule: prefix)", "")]
+    assert rows[0] == ("PASS", "Request energy, Mac m1", "2 request rows in the last 24 h, 50% matched to earnings (rule: prefix)", "")
+    assert rows[1][:3] == ("INFO", "Request energy given up (7 days)", "no_entry: 1") and len(rows) == 2
 
 
 def test_doctor_without_table_is_info(tmp_path):
@@ -291,10 +302,11 @@ def test_row_is_given_up_once_earnings_an_hour_past_its_end_are_in(tmp_path):
     put(db, root, "m1", "earnings-archive/b.jsonl", earning("L3", T + 3700, "99999999-0000-4000-8000-000000000003"))
     A.index_new(db, root)
     assert notes() == {"0a1b2c3d": A.GAVE_UP_NONE, "0b0b0b0b": A.GAVE_UP_AMBIGUOUS, "0c0c0c0c": None}   # 0c: end + 1 h not in yet
-    # a given-up row is not looked at again, even by an entry that now fits it
+    # a given-up row is tried again when an entry arrives near it: this one now fits (see the late-entry tests)
     put(db, root, "m1", "earnings-archive/c.jsonl", earning("L4", T + 40, UUID_A, ctok=1))
     A.index_new(db, root)
-    assert jobs(db)[("m1", "0a1b2c3d")] is None
+    assert jobs(db)[("m1", "0a1b2c3d")] == UUID_A
+    assert db.execute("SELECT match_note FROM request_energy WHERE ref = '0a1b2c3d'").fetchone() == (None,)
     assert A.match_requests(db) == (0, 0)
 
 
@@ -309,8 +321,15 @@ def test_only_rows_near_the_new_data_are_looked_at(tmp_path):
     db.set_trace_callback(None)
     assert jobs(db) == {("m1", "0a1b2c3d"): None, ("m1", "0b0b0b0b"): "0b0b0b0b-0000-4000-8000-000000000001"}
     lookups = [x for x in statements if "e.job_id >=" in x]
-    assert lookups and all("'0b0b0b0b'" in x and "'0b0b0b0c'" in x or "'0B0B0B0B'" in x and "'0B0B0B0C'" in x for x in lookups)   # last char + 1
-    assert not any("0a1b2c3d" in x for x in statements if "FROM earnings" in x)          # the far row is not retried
+    # the far row is due (its hour is long past): looked at once and given up; the near row by its prefix range (last char + 1)
+    assert any("'0b0b0b0b'" in x and "'0b0b0b0c'" in x for x in lookups) and any("'0a1b2c3d'" in x for x in lookups)
+    assert db.execute("SELECT match_note FROM request_energy WHERE ref = '0a1b2c3d'").fetchone() == (A.GAVE_UP_NONE,)
+    statements.clear()
+    db.set_trace_callback(statements.append)
+    put(db, root, "m1", "earnings-archive/b.jsonl", earning("L2", T + 60, "0c0c0c0c-0000-4000-8000-000000000001", ctok=1))
+    A.index_new(db, root)
+    db.set_trace_callback(None)
+    assert not any("0a1b2c3d" in x for x in statements if "FROM earnings" in x)          # the given-up far row is not retried
     assert not any(" LIKE " in x.upper() for x in statements if "request_energy" in x and "job_id" in x)
 
 
@@ -347,3 +366,265 @@ def test_matching_works_in_chunks_with_pauses(tmp_path, monkeypatch):
     lock = threading.Lock()
     put(db, root, "m1", "earnings-archive/z.jsonl", earning("LZ", T, "ffffffff-0000-4000-8000-000000000001"))
     assert A.index_new(db, root, lock=lock) >= 1 and not lock.locked()
+
+
+# ---- round 2: give-up clock, retry of given-up rows, fallback timing, token allowance, doctor count, matching errors
+
+def addrow(db, ref, end, mid="m1", model="model-a", tokens=50):
+    """A request row straight into the table (no ingest pass, so the wall clock does not decide anything)."""
+    db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+               (mid, ref, model, end - 10, end, tokens))
+    db.commit()
+
+
+def rowinfo(db):
+    return {r: (j, n) for r, j, n in db.execute("SELECT ref, job_id, match_note FROM request_energy")}
+
+
+def test_p1_entry_more_than_an_hour_late_still_matches(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("0a1b2c3d", T))
+    ins(db, "X1", T + 7300, "bbbbbbbb-0000-4000-8000-000000000001", "m1", ctok=1)      # an hour+ later entry is in first
+    A.match_requests(db, [(T + 7300, T + 7300)], now=T + 7400)
+    assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_NONE)
+    ins(db, "E1", T + 3, UUID_A, "m1", ctok=1)                                           # its own entry arrives late
+    assert A.match_requests(db, [(T + 3, T + 3)], now=T + 7400) == (1, 0)
+    assert rowinfo(db)["0a1b2c3d"] == (UUID_A, None)
+
+
+def test_p2_one_future_dated_entry_does_not_end_every_wait(tmp_path):
+    db, root = setup(tmp_path)
+    ins(db, "F1", T + 10 * 86400, "dddddddd-0000-4000-8000-000000000009", "m1", ctok=1)       # a job entry from the future
+    addrow(db, "0a1b2c3d", T)
+    A.match_requests(db, [(T, T)], now=T + 100)                                          # the wall clock is the limit
+    assert rowinfo(db)["0a1b2c3d"] == (None, None)
+    ins(db, "E2", T + 3, UUID_A, "m1", ctok=1)
+    A.match_requests(db, [(T + 3, T + 3)], now=T + 110)
+    assert rowinfo(db)["0a1b2c3d"] == (UUID_A, None)
+    # a base reward or Sandbox payment never counts as the clock
+    db.execute("DELETE FROM earnings WHERE ledger_id = 'F1'")
+    db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id) VALUES ('B1', ?, 5, 'base', 'base_reward', 'floor:x')", (T + 9000,))
+    addrow(db, "0b0b0b0b", T + 200)
+    A.match_requests(db, [(T + 200, T + 200)], now=T + 20000)
+    assert rowinfo(db)["0b0b0b0b"] == (None, None)
+
+
+def test_p3_owner_decided_more_than_an_hour_after_the_entry(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("dddd4444", T, tokens=50))
+    ins(db, "E3", T + 3, "99990000-0000-4000-8000-000000000001", None, ctok=51)                  # nobody owns it yet
+    A.match_requests(db, [(T + 3, T + 3)], now=T + 4100)
+    ins(db, "X3", T + 4000, "88880000-0000-4000-8000-000000000001", None, model="model-z", ctok=1)
+    A.match_requests(db, [(T + 4000, T + 4000)], now=T + 4100)
+    assert rowinfo(db)["dddd4444"] == (None, A.GAVE_UP_NONE)                                  # an hour on, still no owner: given up
+    own(db, "E3", "m1")                                                                      # attribution decided later
+    A.match_requests(db, [(T - 86400, T + 86400)], now=T + 4100)
+    assert rowinfo(db)["dddd4444"] == ("99990000-0000-4000-8000-000000000001", None)
+
+
+def test_index_new_retries_rows_around_the_whole_owner_window(tmp_path, monkeypatch):
+    db, root = setup(tmp_path)
+    seen = []
+    monkeypatch.setattr(A, "match_requests", lambda db_, windows, pause=None, now=None: seen.append(windows))
+    put(db, root, "m1", "earnings-archive/a.jsonl", earning("L1", T + 20, UUID_A, ctok=1))
+    A.index_new(db, root)
+    assert seen == [[(T + 20 - 86400, T + 20 + 86400)]]       # the span OWN.attribute re-decides
+
+
+def test_p4_fallback_does_not_run_before_the_row_would_be_given_up(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("bbbb0001", T, tokens=250, start=T - 6))
+    ins(db, "C", T + 30, "cccc0002-0000-4000-8000-000000000001", "m1", ctok=256)         # the entry of a later request
+    A.match_requests(db, [(T + 30, T + 30)], now=T + 40)
+    assert rowinfo(db)["bbbb0001"] == (None, None)                                        # the fallback did not take it
+    store_req(db, root, req_row("cccc0002", T + 29, tokens=250, start=T + 23))
+    ins(db, "B", T + 2, "bbbb0001-0000-4000-8000-000000000001", "m1", ctok=256)
+    A.match_requests(db, [(T, T + 40)], now=T + 50)
+    assert rowinfo(db) == {"bbbb0001": ("bbbb0001-0000-4000-8000-000000000001", None),
+                           "cccc0002": ("cccc0002-0000-4000-8000-000000000001", None)}
+
+
+def test_fallback_runs_on_the_pass_that_gives_up_and_takes_only_an_owned_entry(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("11111111", T, tokens=50))
+    ins(db, "E", T + 30, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=51)
+    ins(db, "U", T + 31, "bbbbbbbb-0000-4000-8000-000000000002", None, ctok=50)               # unowned: never by the fallback
+    assert A.match_requests(db, [(T, T)], now=T + 3000) == (0, 0)                             # not due yet
+    assert rowinfo(db)["11111111"] == (None, None)
+    assert A.match_requests(db, [(T, T)], now=T + 3700) == (0, 0)                             # newest entry is T+31: still not due
+    ins(db, "X", T + 3700, "cccccccc-0000-4000-8000-000000000003", "m1", model="model-z", ctok=1)
+    assert A.match_requests(db, [], now=T + 3800) == (0, 1)                                    # due now, outside any window
+    assert rowinfo(db)["11111111"] == ("aaaaaaaa-0000-4000-8000-000000000001", None)
+
+
+def test_unowned_entry_of_the_same_mac_is_never_a_fallback_match(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("11111111", T, tokens=50))
+    ins(db, "U", T + 31, "bbbbbbbb-0000-4000-8000-000000000002", None, ctok=50)
+    ins(db, "S", T + 32, "cccccccc-0000-4000-8000-000000000003", "m2", ctok=50)
+    settle(db)
+    assert rowinfo(db)["11111111"] == (None, A.GAVE_UP_NONE)
+
+
+def test_a_paid_entry_goes_to_one_row_only_by_prefix_and_by_fallback(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("0a1b2c3d", T, tokens=50, start=T - 5) + req_row("0a1b2c3d", T + 400, tokens=50, start=T + 390))
+    ins(db, "E", T + 3, UUID_A, "m1", ctok=50)
+    settle(db)
+    got = sorted(str(j) for (j,) in db.execute("SELECT job_id FROM request_energy"))
+    assert got == [UUID_A, "None"]                       # the entry is on one row; the other found nothing
+    store_req(db, root, req_row("22222222", T + 5000, tokens=50) + req_row("33333333", T + 5001, tokens=50))
+    ins(db, "F", T + 5010, "dddddddd-0000-4000-8000-000000000004", "m1", ctok=50)
+    settle(db)
+    assert rowinfo(db)["22222222"][0] is None and rowinfo(db)["33333333"][0] is None   # fits both rows: neither takes it
+    db.execute("UPDATE request_energy SET model = 'model-b' WHERE ref = '33333333'")
+    db.commit()
+    settle(db)
+    assert rowinfo(db)["22222222"][0] == "dddddddd-0000-4000-8000-000000000004"
+    # the same entry is not given to a third row afterwards
+    store_req(db, root, req_row("44444444", T + 5002, tokens=50))
+    settle(db)
+    assert rowinfo(db)["44444444"][0] is None
+
+
+def test_retry_of_a_given_up_row_that_still_has_no_entry_writes_nothing(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("0a1b2c3d", T))
+    settle(db)
+    assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_NONE)
+    before = db.total_changes
+    assert A.match_requests(db, [(T, T)], now=LATE + 10 ** 6) == (0, 0)
+    assert db.total_changes == before
+    ins(db, "A1", T + 5, "0a1b2c3d-0000-4000-8000-000000000001", "m1", ctok=1)
+    ins(db, "A2", T + 6, "0a1b2c3d-0000-4000-8000-000000000002", "m1", ctok=1)
+    A.match_requests(db, [(T, T)], now=LATE + 10 ** 6)
+    assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_AMBIGUOUS)         # the reason follows the latest look
+
+
+def test_long_prompt_request_uses_generation_time_for_the_token_allowance(tmp_path):
+    db, root = setup(tmp_path)
+    # 20 s request: 18 s of prompt, 2 s generating 100 tokens (50 tok/s). Final count 152 = 100 + ceiling slack of 52.
+    row = ",".join(str(x) for x in ("11111111", "model-a", T - 20, T, 100, 12.5, 5.0, 3.0, 20, 1)) + ",,2.0\n"
+    put(db, root, "m1", "power/requests-2026-11.csv", ",".join(A.REQUEST_COLUMNS) + ",gen_s\n" + row)
+    A.index_new(db, root)
+    assert db.execute("SELECT gen_s FROM request_energy").fetchone() == (2.0,)
+    ins(db, "E", T + 20, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=152)
+    settle(db)
+    assert jobs(db)[("m1", "11111111")] == "aaaaaaaa-0000-4000-8000-000000000001"
+    assert A._token_ceiling(100, T - 20, T, 2.0) == 152 and A._token_ceiling(100, T - 20, T) == 100 + 5 + 2
+    assert A._token_ceiling(100, T - 20, T, 0) == 107 and A._token_ceiling(100, T - 20, T, 50.0) == 107   # unusable gen_s: whole time
+    # without gen_s (the sidecar does not record it) the allowance is the whole-request rate, as before
+    store_req(db, root, req_row("22222222", T + 5000, tokens=100, start=T + 4980))
+    ins(db, "F", T + 5020, "bbbbbbbb-0000-4000-8000-000000000002", "m1", ctok=152)
+    settle(db)
+    assert jobs(db)[("m1", "22222222")] is None
+
+
+def test_rival_row_uses_its_generation_time_too(tmp_path):
+    db, root = setup(tmp_path)
+    rows = ",".join(str(x) for x in ("11111111", "model-a", T - 20, T, 100, 1, 1, 1, 1, 1)) + ",,2.0\n" \
+        + ",".join(str(x) for x in ("22222222", "model-a", T - 20, T + 1, 100, 1, 1, 1, 1, 1)) + ",,2.0\n"
+    put(db, root, "m1", "power/requests-2026-11.csv", ",".join(A.REQUEST_COLUMNS) + ",gen_s\n" + rows)
+    A.index_new(db, root)
+    ins(db, "E", T + 20, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=152)           # only fits through gen_s, for both rows
+    settle(db)
+    assert jobs(db) == {("m1", "11111111"): None, ("m1", "22222222"): None}
+
+
+def test_doctor_counts_rows_given_up_in_the_last_7_days_by_reason(tmp_path):
+    db, root = setup(tmp_path)
+    now = NOW
+    store_req(db, root, req_row("0a1b2c3d", int(now) - 86400) + req_row("0b0b0b0b", int(now) - 2 * 86400, tokens=50)
+              + req_row("0c0c0c0c", int(now) - 3 * 86400) + req_row("0d0d0d0d", int(now) - 9 * 86400))
+    ins(db, "A1", int(now) - 2 * 86400 + 3, "0b0b0b0b-0000-4000-8000-000000000001", "m1", ctok=1)
+    ins(db, "A2", int(now) - 2 * 86400 + 4, "0b0b0b0b-0000-4000-8000-000000000002", "m1", ctok=1)
+    ins(db, "N", int(now) - 100, "ffffffff-0000-4000-8000-000000000001", "m1", model="model-z", ctok=1)
+    A.match_requests(db, None, now=now)
+    assert A.request_energy_gave_up(db, now) == {"ambiguous": 1, "no_entry": 2}              # the 9-day-old row is not counted
+    db.close()
+    lines = [r for r in DOC.checks(root, tmp_path / "t", tmp_path / "m.json", 1, now) if r[1] == "Request energy given up (7 days)"]
+    assert len(lines) == 1 and lines[0][0] == "INFO" and lines[0][2] == "ambiguous: 1, no_entry: 2"
+
+
+def test_a_matching_error_does_not_stop_the_pass(tmp_path, monkeypatch, capsys):
+    db, root = setup(tmp_path)
+    for exc in (sqlite3.OperationalError("locked"), ValueError("bad"), TypeError("bad"), OverflowError("big"), KeyError("k")):
+        def boom(*a, _e=exc, **k):
+            raise _e
+        monkeypatch.setattr(A, "match_requests", boom)
+        sub = tmp_path / type(exc).__name__
+        sub.mkdir()
+        d2, r2 = setup(sub)
+        put(d2, r2, "m1", "earnings-archive/a.jsonl", earning("L1", T + 20, UUID_A, ctok=1))
+        assert A.index_new(d2, r2) == 1                      # the pass ends normally, so the alert pass runs after it
+        assert type(exc).__name__ in capsys.readouterr().err
+        assert d2.execute("SELECT v FROM acct_meta WHERE k = 'sandbox_owners'").fetchone() == ("1",)
+    monkeypatch.setattr(A, "match_requests", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("not ours")))
+    sub = tmp_path / "other"
+    sub.mkdir()
+    d3, r3 = setup(sub)
+    put(d3, r3, "m1", "earnings-archive/a.jsonl", earning("L1", T + 20, UUID_A, ctok=1))
+    import pytest
+    with pytest.raises(RuntimeError):                       # only the expected kinds are swallowed
+        A.index_new(d3, r3)
+
+
+def test_old_database_gets_gen_s_and_the_given_up_index(tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    db = I.open_db(root / "index.sqlite")
+    db.execute("CREATE TABLE acct_meta (k TEXT PRIMARY KEY, v TEXT)")
+    db.execute("INSERT INTO acct_meta VALUES ('index_version', ?)", (A.INDEX_VERSION,))
+    db.execute("CREATE TABLE request_energy (machine_id TEXT NOT NULL, ref TEXT NOT NULL, model TEXT, start_ts REAL NOT NULL,"
+               " end_ts REAL NOT NULL, output_tokens INTEGER, energy_j REAL, incr_j REAL, gpu_j REAL, samples INTEGER,"
+               " max_concurrency INTEGER, flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))")
+    db.commit()
+    A.create_schema(db)
+    assert "gen_s" in [r[1] for r in db.execute("PRAGMA table_info(request_energy)")]
+    assert A.request_energy_gave_up(db, NOW) == {}
+
+
+# ---- round 2 re-check: the surviving mutants
+
+def test_unowned_entry_uploaded_by_the_same_mac_is_still_not_a_fallback_match(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("11111111", T, tokens=50))
+    ins(db, "U", T + 31, "bbbbbbbb-0000-4000-8000-000000000002", None, ctok=50)
+    db.execute("UPDATE earnings SET source_machine = 'm1' WHERE ledger_id = 'U'")      # the archive is account-wide: the uploader is no owner
+    db.commit()
+    settle(db)
+    assert rowinfo(db)["11111111"] == (None, A.GAVE_UP_NONE)
+
+
+def test_prefix_match_ignores_the_case_of_the_ref(tmp_path):
+    db, root = setup(tmp_path)
+    ins(db, "U", T + 20, UUID_A, "m1", ctok=1)
+    ins(db, "V", T + 30, "ABCDEF01-0000-4000-8000-000000000009", "m1", ctok=1)
+    addrow(db, "0A1B2C3D", T)                      # the row says upper case, the entry lower case
+    addrow(db, "abcdef01", T + 10)                 # the row says lower case, the entry upper case
+    A.match_requests(db, now=LATE)
+    assert rowinfo(db)["0A1B2C3D"][0] == UUID_A and rowinfo(db)["abcdef01"][0] == "ABCDEF01-0000-4000-8000-000000000009"
+
+
+def test_fallback_takes_an_entry_a_little_before_the_end_but_not_too_early(tmp_path):
+    db, root = setup(tmp_path)
+    addrow(db, "11111111", T)
+    addrow(db, "22222222", T + 1000)
+    ins(db, "E1", T - A.MATCH_BEFORE_S + 1, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=50)           # just inside the allowance
+    ins(db, "E2", T + 1000 - A.MATCH_BEFORE_S - 1, "bbbbbbbb-0000-4000-8000-000000000002", "m1", ctok=50)   # one second too early
+    settle(db)
+    assert rowinfo(db)["11111111"][0] == "aaaaaaaa-0000-4000-8000-000000000001"
+    assert rowinfo(db)["22222222"][0] is None
+
+
+def test_index_new_hands_its_pause_to_the_matcher(tmp_path, monkeypatch):
+    db, root = setup(tmp_path)
+    got = []
+
+    def spy(db_, windows=None, pause=None, now=None):
+        got.append(pause)
+        return 0, 0
+    monkeypatch.setattr(A, "match_requests", spy)
+    put(db, root, "m1", "earnings-archive/a.jsonl", earning("L1", T + 20, UUID_A, ctok=1))
+    A.index_new(db, root)
+    assert got and callable(got[0])

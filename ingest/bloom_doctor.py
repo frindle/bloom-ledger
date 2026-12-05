@@ -79,6 +79,10 @@ def checks(root, tokens_path, machines_path, port, now):
                         "")
                 if not rows:
                     add("INFO", "Request energy", "no request rows in the last 24 h", "Rerun the client installer on each Mac so the sampler records requests, and check the Mac served a request.")
+                gave = AX.request_energy_gave_up(db, now)
+                add("INFO", "Request energy given up (7 days)",
+                    ", ".join("%s: %d" % kv for kv in sorted(gave.items())) if gave else "none",
+                    "no_entry: no paid entry was found for the request; ambiguous: more than one fit. A late entry or owner is matched when it arrives." if gave else "")
             except sqlite3.Error:
                 add("INFO", "Request energy", "not available yet", "")
         except Exception as e:

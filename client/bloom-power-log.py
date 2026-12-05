@@ -69,6 +69,17 @@ def find_macmon():
     return None
 
 
+def macmon_interval(req, now):
+    """Fast macmon sampling while a request runs and for FAST_HOLD_S after, slow otherwise."""
+    fast = bool(req.current) or (req.last_active is not None and now - req.last_active < FAST_HOLD_S)
+    return MACMON_FAST_MS if fast else MACMON_SLOW_MS
+
+
+def next_window(win, now):
+    """The window after win: its first dt is then a real interval, measured from win's last sample."""
+    return Window(now, win.last_sample_ts)
+
+
 class Window:
     """Accumulates one row's worth of observations. Pure: no IO."""
 
@@ -166,7 +177,7 @@ class Window:
         if n:
             ws = [s[1] for s in self.samples]
             gs = [s[2] for s in self.samples if s[2] is not None]
-            r_avg, r_max = sum(ws) / n, max(ws)
+            r_avg, r_max = (self.energy_ws / self.covered_s if self.covered_s > 0 else sum(ws) / n), max(ws)
             gpu = round(100 * sum(gs) / len(gs), 1) if gs else ""
             wh = self.energy_ws / 3600.0
             power_ok = 1
@@ -725,8 +736,7 @@ def main(argv=None):
         next_flush = (int(time.time() // ROW_S) + 1) * ROW_S
         next_poll = 0.0
         while True:
-            fast = bool(req.current) or (req.last_active is not None and time.time() - req.last_active < FAST_HOLD_S)
-            reader.set_interval(MACMON_FAST_MS if fast else MACMON_SLOW_MS)
+            reader.set_interval(macmon_interval(req, time.time()))
             time.sleep(FAST_S if req.current else IDLE_S)
             if time.time() >= next_poll:
                 sample_once(win, reader, net=net, req=req)
@@ -742,7 +752,7 @@ def main(argv=None):
                 except OSError as e:
                     print(f"bloom-power-log: write failed: {e}", file=sys.stderr, flush=True)
                 prev = win.counters_last or prev
-                win = Window(now, win.last_sample_ts)
+                win = next_window(win, now)
                 next_flush = (int(now // ROW_S) + 1) * ROW_S
     finally:
         req.flush()
