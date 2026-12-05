@@ -21,6 +21,20 @@ SCHEMA = ("CREATE TABLE IF NOT EXISTS ssd_samples (machine_id TEXT NOT NULL, sam
 LIMITS = {"percentage_used": 255, "available_spare": 100, "available_spare_threshold": 100, "critical_warning": 255, "capacity_bytes": 10 ** 15}
 
 
+# Plain SQL text, no formatting at run time (the column lists above are fixed; test_ssd_writes checks these stay in step).
+_ADD_ATTR = {"dbk_written": "ALTER TABLE ssd_samples ADD COLUMN dbk_written INTEGER",
+             "user_written": "ALTER TABLE ssd_samples ADD COLUMN user_written INTEGER",
+             "swapout_bytes": "ALTER TABLE ssd_samples ADD COLUMN swapout_bytes INTEGER",
+             "top_writers": "ALTER TABLE ssd_samples ADD COLUMN top_writers TEXT"}
+INSERT_COLS = ("machine_id", "sampled_at", "boot", "bytes_written", "percentage_used", "available_spare",
+               "available_spare_threshold", "critical_warning", "media_errors", "unsafe_shutdowns", "bytes_written_life",
+               "bytes_read_life", "capacity_bytes", "dbk_written", "user_written", "swapout_bytes", "top_writers")
+_INSERT = ("INSERT OR REPLACE INTO ssd_samples (machine_id, sampled_at, boot, bytes_written, percentage_used, available_spare,"
+           " available_spare_threshold, critical_warning, media_errors, unsafe_shutdowns, bytes_written_life, bytes_read_life,"
+           " capacity_bytes, dbk_written, user_written, swapout_bytes, top_writers)"
+           " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+
+
 def ensure(db):
     """Create the table, and add any health column an older database lacks (existing rows get NULL there)."""
     db.execute(SCHEMA)
@@ -30,7 +44,7 @@ def ensure(db):
             db.execute("ALTER TABLE ssd_samples ADD COLUMN %s INTEGER" % h)
     for a in ATTR:
         if a not in have:
-            db.execute("ALTER TABLE ssd_samples ADD COLUMN %s %s" % (a, "TEXT" if a == "top_writers" else "INTEGER"))
+            db.execute(_ADD_ATTR[a])
 
 
 MIN_GAP_S = 240           # keep at most one sample per 4 minutes per Mac (the Mac posts every minute)
@@ -89,9 +103,7 @@ def record(db, machine_id, ssd, now):
                       (machine_id,)).fetchone()
     if last and now - last[0] < MIN_GAP_S:
         return None
-    cols = ("machine_id", "sampled_at", "boot", "bytes_written") + HEALTH + ATTR
-    db.execute("INSERT OR REPLACE INTO ssd_samples (%s) VALUES (%s)" % (", ".join(cols), ",".join("?" * len(cols))),
-               (machine_id, now, c["boot"], c["bytes_written"]) + tuple(c[k] for k in HEALTH + ATTR))
+    db.execute(_INSERT, (machine_id, now, c["boot"], c["bytes_written"]) + tuple(c[k] for k in HEALTH + ATTR))
     db.execute("DELETE FROM ssd_samples WHERE machine_id = ? AND sampled_at < ?", (machine_id, now - KEEP_DAYS * DAY))
     db.commit()
     if not last:

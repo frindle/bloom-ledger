@@ -140,10 +140,12 @@ def split(db, mid, lo, hi):
     {"gb" (all internal writes), "attributed_gb" (the part from samples that carry attribution), "darkbloom_pct", "swap_pct",
     "other_pct", "system_pct" (whole percents of the attributed part; None without attribution), "top": [(name, gb)]}."""
     S.ensure(db)
-    q = ("SELECT sampled_at, boot, bytes_written, dbk_written, user_written, swapout_bytes, top_writers FROM ssd_samples"
-         " WHERE machine_id = ? AND sampled_at %s ? ORDER BY sampled_at %s")
-    prev = db.execute(q % ("<=", "DESC LIMIT 1"), (mid, lo)).fetchone()
-    rows = ([tuple(prev)] if prev else []) + [tuple(r) for r in db.execute(q % (">", "ASC"), (mid, lo)) if r[0] <= hi]
+    prev = db.execute("SELECT sampled_at, boot, bytes_written, dbk_written, user_written, swapout_bytes, top_writers"
+                      " FROM ssd_samples WHERE machine_id = ? AND sampled_at <= ? ORDER BY sampled_at DESC LIMIT 1",
+                      (mid, lo)).fetchone()
+    after = db.execute("SELECT sampled_at, boot, bytes_written, dbk_written, user_written, swapout_bytes, top_writers"
+                       " FROM ssd_samples WHERE machine_id = ? AND sampled_at > ? ORDER BY sampled_at ASC", (mid, lo))
+    rows = ([tuple(prev)] if prev else []) + [tuple(r) for r in after if r[0] <= hi]
     total = cov = dbk = user = swap = 0
     names = {}
     for a, b in zip(rows, rows[1:]):
