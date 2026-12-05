@@ -821,3 +821,151 @@ def test_windows_count_only_earnings_owned_by_this_mac():
     earn(c, T0 + 7 * H, 1, model="m3")
     w = J.view(c, T0 + 7 * H, [MID], {})["journal"][0]["check"]["windows"]["6h"]
     assert w["after_micro"] == 43
+
+
+# ---- round 2: speed, restart, clock skew, unseen operation changes ---------------------------------------------------------
+
+def _steps(c, fn):
+    n = [0]
+
+    def tick():
+        n[0] += 1
+        return 0
+    c.set_progress_handler(tick, 1000)
+    try:
+        fn()
+    finally:
+        c.set_progress_handler(None, 0)
+    return n[0]
+
+
+def test_mac_earnings_index_is_idempotent_and_added_to_an_existing_database():
+    c = sqlite3.connect(":memory:")
+    AX.create_schema(c)
+    c.execute("DROP INDEX earnings_mac_ts")   # a database made before the index
+    c.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, source_machine) VALUES ('a', 5, 7, 'inference', 'mac-a')")
+    c.commit()
+    AX.create_schema(c)
+    AX.create_schema(c)
+    assert c.execute("SELECT COUNT(*) FROM earnings").fetchone()[0] == 1
+    plan = " ".join(str(r) for r in c.execute(
+        "EXPLAIN QUERY PLAN SELECT SUM(micro_usd) FROM earnings WHERE COALESCE(owner_machine, source_machine) = 'mac-a' AND ts >= 1 AND ts < 9"
+        " AND COALESCE(kind, '') NOT IN ('base', 'sandbox')"))
+    assert "earnings_mac_ts" in plan and "ts>? AND ts<?" in plan
+
+
+def test_a_mac_with_no_earnings_does_not_scan_the_earnings_table():
+    c = db()
+    c.executemany("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, owner_machine, source_machine) VALUES (?,?,?,?,?,?,?)",
+                  [("e%d" % i, T0 - i, 5, "inference", "m1", "mac-a", "mac-a") for i in range(60_000)])
+    c.commit()
+    full = _steps(c, lambda: c.execute("SELECT COUNT(*) FROM earnings WHERE kind || '' = 'zz'").fetchone())
+    cheap = _steps(c, lambda: J._data(c, ["mac-nobody"]))
+    assert full > 50 and cheap * 50 < full
+    got = []
+    assert _steps(c, lambda: got.append(J._data(c, ["mac-a"]))) * 50 < full and got[0][1] == {"mac-a": T0}
+
+
+def test_view_with_a_mac_that_has_no_earnings_is_cheap_and_says_how_many_rows_it_lists():
+    c = db()
+    c.executemany("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, owner_machine, source_machine) VALUES (?,?,?,?,?,?,?)",
+                  [("e%d" % i, T0 - i, 5, "inference", "m1", "mac-z", "mac-z") for i in range(60_000)])
+    done_row(c)
+    c.commit()
+    full = _steps(c, lambda: c.execute("SELECT COUNT(*) FROM earnings WHERE kind || '' = 'zz'").fetchone())
+    out = []
+    assert _steps(c, lambda: out.append(J.view(c, T0 + 2 * H, [MID], {}))) * 10 < full
+    assert out[0]["limit"] == J.MAX_ROWS and out[0]["journal"][0]["check"]["verdict"] == "too early"
+
+
+def test_page_skips_a_poll_while_one_is_pending_and_names_the_server_limit():
+    import bloom_autopilot_page as APP
+    s = APP.SCRIPT
+    assert "if (busy)" in s and "busy = true" in s and "busy = false" in s
+    assert 'setInterval(function(){ if (!document.hidden) load(false); }' in s   # a poll never forces
+    assert "d.limit" in s and "500" not in s
+
+
+BOOT2 = "2026-12-01T00:00:00Z"
+
+
+def test_restart_post_without_a_resident_list_does_not_keep_the_old_boots_list():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=None, boot=BOOT2), T0 + 60)       # restarted, list not sent yet
+    J.record(c, MID, snap("active", resident=("m2",), boot=BOOT2), T0 + 120)   # the first picture of the new boot: nothing to compare
+    assert residency(c) == []
+    assert c.execute("SELECT resident FROM autopilot_last").fetchone()[0] == '["m2"]'
+    J.record(c, MID, snap("active", resident=("m3",), boot=BOOT2), T0 + 180)   # a real change under the new boot
+    assert [(r["loaded"], r["unloaded"]) for r in residency(c)] == [(["m3"], ["m2"])]
+
+
+def test_restart_with_a_list_first_then_a_post_without_one_keeps_the_new_boots_list():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=("m2",), boot=BOOT2), T0 + 60)
+    J.record(c, MID, snap("active", resident=None, boot=BOOT2), T0 + 120)      # same boot: the last known list stays
+    assert residency(c) == [] and c.execute("SELECT resident FROM autopilot_last").fetchone()[0] == '["m2"]'
+    J.record(c, MID, snap("active", resident=("m3",), boot=BOOT2), T0 + 180)
+    assert [(r["loaded"], r["unloaded"]) for r in residency(c)] == [(["m3"], ["m2"])]
+    J.record(c, MID, snap("active", resident=None, boot="2026-12-02T00:00:00Z"), T0 + 240)   # a second restart
+    assert c.execute("SELECT resident FROM autopilot_last").fetchone()[0] == "null"
+
+
+def test_a_fast_mac_clock_cannot_hide_a_long_gap():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 + 300), T0)                 # the Mac's clock runs 300 s ahead
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 480 + 300), T0 + 480)     # 480 s later by the ledger's clock
+    assert residency(c)[0]["uncertain"] is True
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 + 300), T0)                 # the same clock with a short gap is fine
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60 + 300), T0 + 60)
+    assert residency(c)[0]["uncertain"] is False
+
+
+def test_a_change_is_never_dated_before_the_previous_post():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 + 500), T0)   # a clock 500 s ahead
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 520), T0 + 60)
+    r = residency(c)[0]
+    assert r["at"] == T0 + 500 and r["uncertain"] is True
+
+
+def _unseen_op(c, resident_before, to, result="succeeded"):
+    if resident_before is not None:
+        J.record(c, MID, snap("active", resident=resident_before), T0)
+    o = op(**{"id": "op9", "from": ["m1"], "to": to, "result": result, "started_at": iso(T0 + 100), "finished_at": iso(T0 + 160)})
+    J.record(c, MID, snap("transitioning", resident=resident_before, op=o), T0 + 200)   # the list did not change in a post
+
+
+def test_an_operation_with_no_seen_change_credits_only_models_that_were_not_resident():
+    c = db()
+    _unseen_op(c, ("m1", "m2"), ["m2", "m3"])
+    r = [x for x in rows(c) if x["kind"] == "operation"][0]
+    assert r["was"] == ["m1", "m2"]
+    when, new, old = J.change_of(r)
+    assert new == ["m3"] and old == ["m1"] and when == T0 + 160
+    earn(c, T0 + 300, 9_000, model="m2")   # m2 was already loaded: it earned, but not because of this operation
+    earn(c, T0 + 9 * H, 1, model="m9")
+    v = J.view(c, T0 + 10 * H, [MID], {})
+    op_row = [x for x in v["journal"] if x["kind"] == "operation"][0]
+    assert [p["model"] for p in op_row["check"]["new_models"]] == ["m3"] and op_row["check"]["verdict"] != "earned"
+    assert "was" not in op_row
+
+
+def test_an_operation_whose_resident_list_before_it_is_not_known_is_never_earned():
+    c = db()
+    _unseen_op(c, None, ["m2"])
+    assert [x for x in rows(c) if x["kind"] == "operation"][0]["was"] is None
+    earn(c, T0 + 300, 9_000, model="m2")
+    earn(c, T0 + 9 * H, 1, model="m9")
+    v = J.view(c, T0 + 10 * H, [MID], {})
+    assert [x for x in v["journal"] if x["kind"] == "operation"][0]["check"]["verdict"] == "unknown"
+
+
+def test_an_operation_after_a_restart_has_no_known_list_before_it():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    o = op(id="op8", to=["m2"], result="succeeded", started_at=iso(T0 + 100), finished_at=iso(T0 + 160))
+    J.record(c, MID, snap("transitioning", resident=("m1",), op=o, boot=BOOT2), T0 + 200)
+    assert [x for x in rows(c) if x["kind"] == "operation"][0]["was"] is None

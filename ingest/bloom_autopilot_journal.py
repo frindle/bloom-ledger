@@ -28,7 +28,7 @@ import bloom_network as NET
 
 KEEP_S = 400 * 86400
 PRUNE_EVERY_S = 3600
-MAX_ROWS = 500
+MAX_ROWS = 200
 MAX_MODELS = 16
 DAY_S = 86400
 SHORT_H, LONG_H = 6, 24              # the two windows around a change
@@ -47,7 +47,8 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS autopilot_journal (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, at REAL NOT NULL,"
     " kind TEXT NOT NULL, op_key TEXT, op_kind TEXT, reason TEXT, phase_from TEXT, phase_to TEXT,"
     " from_models TEXT NOT NULL DEFAULT '[]', to_models TEXT NOT NULL DEFAULT '[]', loaded TEXT NOT NULL DEFAULT '[]',"
-    " unloaded TEXT NOT NULL DEFAULT '[]', result TEXT, started_at REAL, finished_at REAL, uncertain INTEGER NOT NULL DEFAULT 0)",
+    " unloaded TEXT NOT NULL DEFAULT '[]', result TEXT, started_at REAL, finished_at REAL, uncertain INTEGER NOT NULL DEFAULT 0,"
+    " was TEXT)",
     "CREATE UNIQUE INDEX IF NOT EXISTS autopilot_journal_op ON autopilot_journal (machine_id, op_key)",
     "CREATE INDEX IF NOT EXISTS autopilot_journal_mac ON autopilot_journal (machine_id, at)",
     "CREATE TABLE IF NOT EXISTS autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
@@ -55,11 +56,12 @@ SCHEMA = (
 )
 MIGRATIONS = (   # columns a table made by an earlier version lacks: (table, column, definition)
     ("autopilot_journal", "uncertain", "uncertain INTEGER NOT NULL DEFAULT 0"),
+    ("autopilot_journal", "was", "was TEXT"),   # the resident list before the post that first saw an operation (JSON, NULL = not known)
     ("autopilot_last", "sent_at", "sent_at REAL"),
     ("autopilot_last", "gone_at", "gone_at REAL"),
 )
 COLS = ("id", "machine_id", "at", "kind", "op_key", "op_kind", "reason", "phase_from", "phase_to", "from_models", "to_models",
-        "loaded", "unloaded", "result", "started_at", "finished_at", "uncertain")
+        "loaded", "unloaded", "result", "started_at", "finished_at", "uncertain", "was")
 
 
 def _ready(db):
@@ -151,11 +153,14 @@ def record(db, machine_id, snap, now):
     if sent is not None and last_sent is not None and sent <= last_sent and last_sent - sent < LATE_S:
         return   # a late or repeated post: an older picture than the one already taken
     prev = last_sent if last_sent is not None else last_seen
+    # The gap is measured from the earlier of the previous post's two clocks: a Mac clock that ran ahead then could not hide
+    # real silence (a fast clock of 300 s and a gap of 480 s must not read as 180 s).
+    prev_gap = min(last_sent, last_seen) if last_sent is not None and last_seen is not None else prev
     skewed = sent is not None and not now - LATE_S <= sent <= now + CLOCK_SKEW_S   # a clock that cannot be believed
     t = now if sent is None or skewed else min(sent, now)
     if prev is not None:
         t = max(t, prev)   # never before the previous post
-    uncertain = skewed or (prev is not None and t - prev > UNCERTAIN_GAP_S)
+    uncertain = skewed or (prev_gap is not None and t - prev_gap > UNCERTAIN_GAP_S)
     try:
         if phase and phase != last_phase and not (last_phase is None and phase == "off"):
             db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, phase_from, phase_to) VALUES (?,?,?,?,?)",
@@ -185,7 +190,7 @@ def record(db, machine_id, snap, now):
             row = db.execute("SELECT finished_at FROM autopilot_journal WHERE machine_id = ? AND op_key = ?", (machine_id, k)).fetchone()
             open_before[k] = row is None or row[0] is None
         if op:
-            _upsert_op(db, machine_id, op, key, t)
+            _upsert_op(db, machine_id, op, key, t, last_res if boot in (None, last_boot) else None)
         if closed:   # the operation is gone: it ended since the last post and the post did not show its end
             db.execute("UPDATE autopilot_journal SET uncertain = CASE WHEN finished_at IS NULL AND ? THEN 1 ELSE uncertain END,"
                        " finished_at = COALESCE(finished_at, ?) WHERE machine_id = ? AND op_key = ?",
@@ -210,7 +215,7 @@ def record(db, machine_id, snap, now):
                    " ON CONFLICT(machine_id) DO UPDATE SET seen_at = excluded.seen_at, phase = excluded.phase,"
                    " resident = excluded.resident, boot = excluded.boot, op_key = excluded.op_key, pruned_at = excluded.pruned_at,"
                    " sent_at = excluded.sent_at, gone_at = excluded.gone_at",
-                   (machine_id, now, phase or last_phase, _j(resident if resident is not None else last_res), boot, keep, pruned,
+                   (machine_id, now, phase or last_phase, _j(resident if resident is not None else last_res if boot in (None, last_boot) else None), boot, keep, pruned,
                     last_sent if sent is None or skewed else sent, gone_next))
         db.commit()
     except Exception:
@@ -218,7 +223,7 @@ def record(db, machine_id, snap, now):
         raise
 
 
-def _upsert_op(db, machine_id, op, key, t):
+def _upsert_op(db, machine_id, op, key, t, was=None):
     """Insert the operation's row, or update it when an earlier post already had it."""
     kind = op.get("kind") if isinstance(op.get("kind"), str) else None
     started, finished = _epoch(op.get("started_at")), _epoch(op.get("finished_at"))
@@ -234,9 +239,9 @@ def _upsert_op(db, machine_id, op, key, t):
                    (kind, reason, _j(frm), _j(frm), _j(to), _j(to), result, started, finished, machine_id, key))
     else:
         db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, op_key, op_kind, reason, from_models, to_models, result,"
-                   " started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   " started_at, finished_at, was) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                    (machine_id, started if started is not None else t, "operation", key, kind, reason, _j(frm), _j(to), result,
-                    started, finished))
+                    started, finished, None if was is None else _j(sorted(was))))
 
 
 # ---- reading --------------------------------------------------------------------------------------------------------------
@@ -246,6 +251,7 @@ def _row(r):
     for k in ("from_models", "to_models", "loaded", "unloaded"):
         d[k] = _load(d[k])
     d["uncertain"] = bool(d.get("uncertain"))
+    d["was"] = _load_res(d.get("was"))
     return d
 
 
@@ -258,7 +264,7 @@ def change_of(row):
     if row["kind"] != "operation" or is_failure(row["result"]):
         return None, [], []
     ok = is_success(row["result"])
-    new = row["loaded"] or (row["to_models"] if ok else [])
+    new = row["loaded"] or ([m for m in row["to_models"] if m not in (row.get("was") or ())] if ok else [])
     old = row["unloaded"] or (row["from_models"] if ok else [])
     seen = bool(row["loaded"] or row["unloaded"])
     when = row["finished_at"] if row["finished_at"] is not None else (row["started_at"] if ok or seen else None)
@@ -347,7 +353,10 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
     for r in sorted(rows, key=lambda x: (x["at"], x["id"])):
         when, new, old = change_of(r)
         if when is not None and (new or old):
-            changes.append((r["id"], when, new, old, bool(r.get("uncertain"))))
+            # an operation whose change was not seen and that cannot say what was loaded before it: which of its target models are
+            # new is not known, so it is never judged "earned"
+            guess = r["kind"] == "operation" and not (r["loaded"] or r["unloaded"]) and bool(new) and r.get("was") is None
+            changes.append((r["id"], when, new, old, bool(r.get("uncertain")) or guess))
     if not changes:
         return {}
     ends, wpos, mpos = {}, {}, {}
@@ -490,13 +499,14 @@ def view(db, now, ids, names=None, mac=None, days=30):
         for r in rows:
             r["check"] = checks.get(r["id"])
             r.pop("op_key", None)
+            r.pop("was", None)
         state = state_of(snap, at, now)
         state.update({"machine_id": mid, "name": (names or {}).get(mid) or mid, "summary": _summary(rows, checks, now),
                       "truncated": count > len(rows), "total": count})
         machines.append(state)
         journal += [r for r in rows if r["at"] >= now - days * DAY_S]
     journal.sort(key=lambda r: (r["at"], r["id"]), reverse=True)
-    return {"at": now, "days": days, "truncated": any(m["truncated"] for m in machines), "total": total, "machines": machines,
+    return {"at": now, "days": days, "truncated": any(m["truncated"] for m in machines), "limit": MAX_ROWS, "total": total, "machines": machines,
             "journal": journal,
             "basis": "Every earnings figure here is an estimate: the ledger matches each paid job to the Mac that served it. Only"
                      " inference jobs are compared (base and Sandbox pay do not depend on the model). Windows are 6 and 24 hours."

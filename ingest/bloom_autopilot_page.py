@@ -88,15 +88,19 @@ function render(d){
   d.machines.forEach(function(m){ box.appendChild(panel(m, d.journal.filter(function(r){ return r.machine_id === m.machine_id; }))); });
   var cut = d.machines.filter(function(m){ return m.truncated; });
   $("cut").hidden = !cut.length;
-  $("cut").textContent = cut.length ? "Only the newest 500 changes are listed for " + cut.map(function(m){ return m.name + " (" + m.total + " recorded)"; }).join(", ") + ", so its counts are incomplete." : "";
+  $("cut").textContent = cut.length ? "Only the newest " + d.limit + " changes are listed for " + cut.map(function(m){ return m.name + " (" + m.total + " recorded)"; }).join(", ") + ", so its counts are incomplete." : "";
   $("none").hidden = d.machines.length > 0; $("basis").textContent = d.basis || ""; $("err").textContent = "";
 }
-function load(){
+var busy = false, again = false;   // one request at a time: a poll that finds one pending is skipped, a change of period waits for it
+function load(force){
+  if (busy) { if (force) again = true; return; }
+  busy = true;
   fetch("/v1/autopilot/journal?days=" + encodeURIComponent($("days").value), {cache: "no-store"})
     .then(function(r){ return r.ok ? r.json() : Promise.reject(); }).then(render)
-    .catch(function(){ $("err").textContent = "Could not load the Autopilot journal."; });
+    .catch(function(){ $("err").textContent = "Could not load the Autopilot journal."; })
+    .then(function(){ busy = false; if (again) { again = false; load(false); } });
 }
-$("days").addEventListener("change", load); load(); setInterval(function(){ if (!document.hidden) load(); }, 30000);
+$("days").addEventListener("change", function(){ load(true); }); load(false); setInterval(function(){ if (!document.hidden) load(false); }, 30000);
 """
 
 
