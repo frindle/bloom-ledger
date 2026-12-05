@@ -71,7 +71,7 @@ function panel(m, rows){
   var wrap = document.createElement("div"); wrap.className = "scroll"; wrap.style.overflowX = "auto";
   var t = document.createElement("table"); t.style.cssText = "width:100%;min-width:40rem";
   var hd = document.createElement("thead"), hr = document.createElement("tr");
-  ["When", "What Autopilot did", "Verdict", "Earnings check"].forEach(function(x){ hr.appendChild(cell("th", x)); hr.lastChild.scope = "col"; });
+  ["When", "What Autopilot did", "Verdict", "Earnings check"].forEach(function(x){ var th = cell("th", x); th.scope = "col"; hr.appendChild(th); });
   hd.appendChild(hr); t.appendChild(hd);
   var tb = document.createElement("tbody");
   rows.forEach(function(r){

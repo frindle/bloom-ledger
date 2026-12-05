@@ -33,6 +33,7 @@ KEEP_S = 400 * 86400
 PRUNE_EVERY_S = 3600
 MAX_ROWS = 200
 MAX_MODELS = 16
+MAX_BOOTS = 16                       # earlier boots kept per Mac, to tell a late post of an old boot from a restart
 DAY_S = 86400
 SHORT_H, LONG_H = 6, 24              # the two windows around a change
 UNCERTAIN_GAP_S = 300                # more than this between two posts: when a change in between happened is not known
@@ -55,13 +56,14 @@ SCHEMA = (
     "CREATE UNIQUE INDEX IF NOT EXISTS autopilot_journal_op ON autopilot_journal (machine_id, op_key)",
     "CREATE INDEX IF NOT EXISTS autopilot_journal_mac ON autopilot_journal (machine_id, at)",
     "CREATE TABLE IF NOT EXISTS autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
-    " boot TEXT, op_key TEXT, pruned_at REAL, sent_at REAL, gone_at REAL)",
+    " boot TEXT, op_key TEXT, pruned_at REAL, sent_at REAL, gone_at REAL, boots TEXT)",
 )
 MIGRATIONS = (   # columns a table made by an earlier version lacks: (table, column, definition)
     ("autopilot_journal", "uncertain", "uncertain INTEGER NOT NULL DEFAULT 0"),
     ("autopilot_journal", "was", "was TEXT"),   # the resident list before the post that first saw an operation (JSON, NULL = not known)
     ("autopilot_last", "sent_at", "sent_at REAL"),
     ("autopilot_last", "gone_at", "gone_at REAL"),
+    ("autopilot_last", "boots", "boots TEXT"),   # the boots this Mac's provider had before the latest one (JSON list, newest last)
 )
 COLS = ("id", "machine_id", "at", "kind", "op_key", "op_kind", "reason", "phase_from", "phase_to", "from_models", "to_models",
         "loaded", "unloaded", "result", "started_at", "finished_at", "uncertain", "was")
@@ -148,13 +150,16 @@ def record(db, machine_id, snap, now):
     # "nothing is loaded": the last known list stays and no change is written.
     resident = sorted(set(_strs(ap.get("resident")))) if isinstance(ap.get("resident"), list) else None
     boot = dbk.get("started_at") if isinstance(dbk.get("started_at"), str) else None
-    last = db.execute("SELECT phase, resident, boot, op_key, pruned_at, sent_at, seen_at, gone_at FROM autopilot_last WHERE machine_id = ?",
-                      (machine_id,)).fetchone()
+    last = db.execute("SELECT phase, resident, boot, op_key, pruned_at, sent_at, seen_at, gone_at, boots FROM autopilot_last"
+                      " WHERE machine_id = ?", (machine_id,)).fetchone()
     last_phase, last_res, last_boot, last_key, pruned, last_sent, last_seen, gone_at = (
         (last[0], _load_res(last[1]), last[2], last[3], last[4], last[5], last[6], last[7]) if last else (None,) * 8)
+    old_boots = [b for b in _load(last[8]) if isinstance(b, str)] if last else []
     sent = _epoch(snap.get("sent_at"))
     if sent is not None and last_sent is not None and sent <= last_sent and last_sent - sent < LATE_S:
         return   # a late or repeated post: an older picture than the one already taken
+    if boot is not None and last_boot is not None and boot != last_boot and boot in old_boots:
+        return   # a late or replayed post of an earlier boot: a provider's start time never comes back, so this is no restart
     prev = last_sent if last_sent is not None else last_seen
     # The gap is measured from the earlier of the previous post's two clocks: a Mac clock that ran ahead then could not hide
     # real silence (a fast clock of 300 s and a gap of 480 s must not read as 180 s).
@@ -172,6 +177,7 @@ def record(db, machine_id, snap, now):
         key = closed = held = None
         closing = t
         keep, gone_next = None, None
+        restarted = bool(last and boot is not None and last_boot is not None and boot != last_boot and last_res != [])
         if op:
             kind = op.get("kind") if isinstance(op.get("kind"), str) else None
             started = _epoch(op.get("started_at"))
@@ -187,6 +193,18 @@ def record(db, machine_id, snap, now):
                     closed, closing, gone_next = last_key, gone_next, None
             else:
                 closed = last_key
+        if restarted:
+            # the provider restarted: whatever it had loaded is gone. Without this row a model loaded before the restart would look
+            # resident until now, and a later reload of it would credit the old load. The old list may not be known: the row then
+            # ends every earlier residency all the same. The row goes in before this post's operation row, so every row written
+            # before it is an earlier boot's, and it is stamped when the new boot began (inside the gap since the previous post),
+            # not when the post got here; a boot time that cannot be read puts it at the previous post and the gap is uncertain.
+            born = _epoch(boot)
+            at_r = min(max(born, prev), t) if born is not None and prev is not None else prev if prev is not None else t
+            db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, reason, unloaded, uncertain) VALUES (?,?,?,?,?,?)",
+                       (machine_id, at_r, "residency", "restart", _j(sorted(last_res or [])), 1 if uncertain or born is None else 0))
+            if closed:   # an operation still open from the old boot ended with it, at the last post that saw it
+                closing = min(closing, prev) if prev is not None else closing
         # an operation row takes a residency change only while it was open before this post (or is new in it)
         open_before = {}
         for k in {key, last_key} - {None}:
@@ -198,13 +216,7 @@ def record(db, machine_id, snap, now):
             db.execute("UPDATE autopilot_journal SET uncertain = CASE WHEN finished_at IS NULL AND ? THEN 1 ELSE uncertain END,"
                        " finished_at = COALESCE(finished_at, ?) WHERE machine_id = ? AND op_key = ?",
                        (1 if uncertain else 0, closing, machine_id, closed))
-        if last and boot is not None and last_boot is not None and boot != last_boot and last_res != []:
-            # the provider restarted: whatever it had loaded is gone. Without this row a model loaded before the restart would look
-            # resident until now, and a later reload of it would credit the old load. The old list may not be known: the row then
-            # ends every earlier residency all the same.
-            db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, reason, unloaded, uncertain) VALUES (?,?,?,?,?,?)",
-                       (machine_id, t, "residency", "restart", _j(sorted(last_res or [])), 1 if uncertain else 0))
-        if resident is not None and last_res is not None and boot == last_boot and set(resident) != set(last_res) and (
+        if resident is not None and last_res is not None and boot in (None, last_boot) and set(resident) != set(last_res) and (
                 ap.get("active") is True or phase in ACTIVE_PHASES or last_phase in ACTIVE_PHASES):
             loaded, unloaded = sorted(set(resident) - set(last_res)), sorted(set(last_res) - set(resident))
             target = key or closed or held
@@ -219,13 +231,16 @@ def record(db, machine_id, snap, now):
         if pruned is None or now - pruned >= PRUNE_EVERY_S:
             db.execute("DELETE FROM autopilot_journal WHERE machine_id = ? AND at < ?", (machine_id, now - KEEP_S))
             pruned = now
-        db.execute("INSERT INTO autopilot_last (machine_id, seen_at, phase, resident, boot, op_key, pruned_at, sent_at, gone_at)"
-                   " VALUES (?,?,?,?,?,?,?,?,?)"
+        # a post with no start time keeps the boot known before it: the next real restart is still seen as one
+        now_boot = boot if boot is not None else last_boot
+        boots = ([b for b in old_boots if b != now_boot] + ([last_boot] if last_boot not in (None, now_boot) else []))[-MAX_BOOTS:]
+        db.execute("INSERT INTO autopilot_last (machine_id, seen_at, phase, resident, boot, op_key, pruned_at, sent_at, gone_at, boots)"
+                   " VALUES (?,?,?,?,?,?,?,?,?,?)"
                    " ON CONFLICT(machine_id) DO UPDATE SET seen_at = excluded.seen_at, phase = excluded.phase,"
                    " resident = excluded.resident, boot = excluded.boot, op_key = excluded.op_key, pruned_at = excluded.pruned_at,"
-                   " sent_at = excluded.sent_at, gone_at = excluded.gone_at",
-                   (machine_id, now, phase or last_phase, _j(resident if resident is not None else last_res if boot in (None, last_boot) else None), boot, keep, pruned,
-                    last_sent if sent is None or skewed else sent, gone_next))
+                   " sent_at = excluded.sent_at, gone_at = excluded.gone_at, boots = excluded.boots",
+                   (machine_id, now, phase or last_phase, _j(resident if resident is not None else last_res if boot in (None, last_boot) else None), now_boot, keep, pruned,
+                    last_sent if sent is None or skewed else sent, gone_next, _j(boots)))
         db.commit()
     except Exception:
         db.rollback()
@@ -401,7 +416,7 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
     changes, restarts = [], []
     for r in sorted(rows, key=lambda x: (x["at"], x["id"])):
         if is_restart(r):   # every model was unloaded: it ends the time each earlier load stayed resident, and has no verdict
-            restarts.append((r["id"], r["at"]))
+            restarts.append((r["id"], r["at"]))   # (write order, when it took effect)
             continue
         when, new, old = change_of(r)
         if when is not None and (new or old):
@@ -415,7 +430,9 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
     wspecs, mspecs = [], []
     for rid, when, new, _old, _unc, _why in changes:
         for m in new:   # resident until a later change unloaded it, or the provider restarted
-            ends[rid, m] = min(min([w for _i, w, _n, o, _u, _y in changes if w > when and m in o] + [w for _i, w in restarts if w > when], default=now), now)
+            # the restart ends every row written before it (by write order: a restart can be stamped no later than the change)
+            ends[rid, m] = min(min([w for _i, w, _n, o, _u, _y in changes if w > when and m in o]
+                                   + [max(a, when) for i, a in restarts if i > rid], default=now), now)
             mpos[rid, m] = len(mspecs)
             mspecs.append((m, when, ends[rid, m]))
         for h in (SHORT_H, LONG_H):

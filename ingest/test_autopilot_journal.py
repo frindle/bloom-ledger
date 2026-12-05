@@ -6,9 +6,13 @@ import sys
 import time
 from pathlib import Path
 
+import os
+import subprocess
+
 import bloom_accounting_index as AX
 import bloom_autopilot_journal as J
 import bloom_now_store as NOW
+from dom_support import find, walk
 from server_fixture import web  # noqa: F401
 
 HERE = Path(__file__).resolve().parent
@@ -985,15 +989,16 @@ def test_a_restart_ends_what_an_earlier_load_earned_so_the_old_load_is_not_credi
     c = db()
     J.record(c, MID, snap("active", resident=("m1",)), T0)
     J.record(c, MID, snap("active", resident=("m1", "m2")), T0 + 60)            # m2 loaded on day 0
-    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT2), T0 + 10 * D)   # restarted on day 10: m2 is gone
-    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT2), T0 + 10 * D + 60)   # reloaded
+    boot10 = iso(T0 + 10 * D - 30)
+    J.record(c, MID, snap("active", resident=("m1",), boot=boot10), T0 + 10 * D)   # restarted on day 10: m2 is gone
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=boot10), T0 + 10 * D + 60)   # reloaded
     earn(c, T0 + 12 * D, 700, model="m2")
     earn(c, T0 + 13 * D, 1, model="m9")
     res = [r for r in rows(c) if r["kind"] == "residency"]
     assert [(r["reason"], r["loaded"], r["unloaded"]) for r in res] == [(None, ["m2"], []), ("restart", [], ["m1", "m2"]), (None, ["m2"], [])]
     assert [r["uncertain"] for r in res] == [False, True, False]   # the restart came after a ten day silence
     first, restart, second = [x[2] for x in _new_models(c, T0 + 14 * D)]
-    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D
+    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D - 30
     assert second["new_models"][0]["earned_micro"] == 700
     assert restart["reason"] == "restart" and restart["verdict"] == "unknown" and restart["new_models"] == []
     assert J._summary([J._row(r) for r in c.execute("SELECT " + ", ".join(J.COLS) + " FROM autopilot_journal")], {}, T0 + 14 * D)["changes_30d"] == 2
@@ -1004,13 +1009,13 @@ def test_a_restart_with_no_known_list_before_it_still_ends_every_earlier_load():
     J.record(c, MID, snap("active", resident=None), T0)                            # the list was never known
     c.execute("INSERT INTO autopilot_journal (machine_id, at, kind, loaded) VALUES (?,?,?,?)", (MID, T0 + 60, "residency", '["m2"]'))
     c.commit()
-    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT2), T0 + 10 * D)
+    J.record(c, MID, snap("active", resident=("m1",), boot=iso(T0 + 10 * D - 30)), T0 + 10 * D)
     restart = [r for r in rows(c) if r["reason"] == "restart"]
     assert len(restart) == 1 and restart[0]["unloaded"] == []
     earn(c, T0 + 12 * D, 700, model="m2")
     earn(c, T0 + 13 * D, 1, model="m9")
     first = _new_models(c, T0 + 14 * D)[0][2]
-    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D
+    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D - 30
 
 
 def test_no_restart_row_for_a_first_post_the_same_boot_or_a_known_empty_list():
@@ -1081,3 +1086,257 @@ def test_overlapping_intervals_of_a_model_get_the_same_sums_as_one_scan_each():
     specs = [("m0", T0 + a * 1000, T0 + b * 1000) for a, b in ((0, 100), (50, 150), (50, 100), (120, 170), (0, 170), (170, 171), (9, 9))] + \
             [("m1", T0 + 20_000, T0 + 90_000), ("m1", T0 + 20_000, T0 + 190_000), ("m3", T0, T0 + 10)]
     assert J._model_sums(c, MID, specs) == {i: v for i, v in J._piece_sums(c, MID, specs).items() if specs[i][2] > specs[i][1]}
+
+
+# ---- round 4: the restart ends every earlier row, is stamped when the boot began, and is told from a late post ----------------
+
+BOOT_A, BOOT_B = iso(T0 - D), iso(T0 + 100)
+
+
+def _op_checks(c, now):
+    """[(kind, reason, op_key-less summary)] of the checks of the journal, oldest first."""
+    v = J.view(c, now, [MID], {}, None, 400)
+    return sorted(((r["at"], r["id"], r["kind"], r["reason"], r["check"]) for r in v["journal"] if r["kind"] != "phase"),
+                  key=lambda x: (x[0], x[1]))
+
+
+def _earned(chk):
+    return [(p["model"], p["earned_micro"], p["resident_until"]) for p in chk["new_models"]]
+
+
+def test_an_operation_open_at_the_restart_ends_with_the_old_boot_and_the_reload_is_the_only_one_credited():
+    c = db()
+    o = op(id="op1", **{"from": [], "to": ["m2"], "started_at": iso(T0 + 30)})
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("transitioning", resident=("m1", "m2"), boot=BOOT_A, op=o), T0 + 60)   # m2 loading, op still open
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B), T0 + 120)                     # restart: the op is gone with the boot
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT_B), T0 + 180)                # m2 loaded again
+    earn(c, T0 + 2 * D, 700, model="m2")
+    earn(c, T0 + 3 * D, 1, model="m9")
+    c.commit()
+    rs = rows(c)
+    restart = [r for r in rs if r["reason"] == "restart"]
+    old_op = [r for r in rs if r["kind"] == "operation"][0]
+    assert len(restart) == 1 and restart[0]["id"] > old_op["id"]
+    assert old_op["finished_at"] == T0 + 60   # the last post of the old boot, not the restart post
+    out = _op_checks(c, T0 + 4 * D)
+    got_op = [ck for _a, _i, k, r, ck in out if k == "operation"][0]
+    got_reload = [ck for _a, _i, k, r, ck in out if k == "residency" and r is None][0]
+    assert _earned(got_op) == [("m2", 0, restart[0]["at"])] and _earned(got_reload)[0][:2] == ("m2", 700)
+    assert got_op["verdict"] != "earned" and got_reload["verdict"] == "earned"
+
+
+def test_an_operation_that_succeeded_with_no_seen_change_is_ended_by_the_restart_too():
+    c = db()
+    o = op(id="op1", **{"from": [], "to": ["m2"], "started_at": iso(T0 + 30), "result": "succeeded"})
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("transitioning", resident=("m1",), boot=BOOT_A, op=o), T0 + 60)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B), T0 + 120)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT_B), T0 + 180)
+    earn(c, T0 + 2 * D, 700, model="m2")
+    earn(c, T0 + 3 * D, 1, model="m9")
+    c.commit()
+    out = _op_checks(c, T0 + 4 * D)
+    got_op = [ck for _a, _i, k, r, ck in out if k == "operation"][0]
+    got_reload = [ck for _a, _i, k, r, ck in out if k == "residency" and r is None][0]
+    assert [p["earned_micro"] for p in got_op["new_models"]] == [0] and _earned(got_reload)[0][:2] == ("m2", 700)
+
+
+def test_a_restart_row_is_written_before_the_operation_the_restart_post_shows():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    o = op(id="op5", **{"from": [], "to": ["m2"], "started_at": iso(T0 + 150), "result": "succeeded", "finished_at": iso(T0 + 170)})
+    J.record(c, MID, snap("transitioning", resident=("m1",), boot=BOOT_B, op=o), T0 + 180)
+    rs = rows(c)
+    r_id = [r["id"] for r in rs if r["reason"] == "restart"][0]
+    assert [r["id"] for r in rs if r["kind"] == "operation"][0] > r_id   # a new boot's operation is not ended by its own restart
+    earn(c, T0 + 2 * D, 700, model="m2")
+    earn(c, T0 + 3 * D, 1, model="m9")
+    c.commit()
+    got = [ck for _a, _i, k, _r, ck in _op_checks(c, T0 + 4 * D) if k == "operation"][0]
+    assert _earned(got)[0][:2] == ("m2", 700)
+
+
+def test_after_an_ingest_outage_the_restart_is_stamped_when_the_new_boot_began():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT_A), T0 + 60)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=iso(T0 + D)), T0 + 10 * D)   # the new boot started on day 1, seen on day 10
+    earn(c, T0 + 5 * D, 700, model="m2")
+    earn(c, T0 + 11 * D, 1, model="m9")
+    c.commit()
+    restart = [r for r in rows(c) if r["reason"] == "restart"][0]
+    assert restart["at"] == T0 + D and restart["uncertain"] is True   # the silence was long
+    first = [ck for _a, _i, k, r, ck in _op_checks(c, T0 + 12 * D) if k == "residency" and r is None][0]
+    assert _earned(first) == [("m2", 0, T0 + D)] and first["verdict"] != "earned"
+
+
+def test_the_restart_stamp_is_clamped_between_the_previous_post_and_this_one_and_an_unreadable_boot_uses_the_previous_post():
+    def stamp(boot, sent=None):
+        c = db()
+        J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A, sent=T0), T0)
+        J.record(c, MID, snap("active", resident=("m1",), boot=boot, sent=sent), T0 + 60)
+        return [(r["at"], r["uncertain"]) for r in rows(c) if r["reason"] == "restart"]
+    assert stamp(iso(T0 - 50), sent=T0 + 60) == [(T0, False)]       # born before the previous post: no earlier than that post
+    assert stamp(iso(T0 + 30), sent=T0 + 60) == [(T0 + 30, False)]  # inside the gap: when it began
+    assert stamp(iso(T0 + 90), sent=T0 + 60) == [(T0 + 60, False)]  # born after the post that carries it (a bad clock): no later than the post
+    assert stamp("not a time", sent=T0 + 60) == [(T0, True)]        # unreadable: the previous post, and the gap is uncertain
+
+
+def test_a_post_without_a_start_time_keeps_the_boot_known_before_it():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=None), T0 + 60)
+    assert c.execute("SELECT boot FROM autopilot_last").fetchone()[0] == BOOT_A
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B), T0 + 120)
+    assert len([r for r in rows(c) if r["reason"] == "restart"]) == 1
+    # without a start time the resident list is still compared with the last one
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=None), T0 + 60)
+    assert [(r["loaded"], r["unloaded"]) for r in residency(c)] == [(["m2"], [])]
+
+
+def test_a_first_boot_is_no_restart_and_a_missing_boot_never_starts_one():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=None), T0)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0 + 60)   # the first boot seen: nothing to restart from
+    J.record(c, MID, snap("active", resident=("m1",), boot=None), T0 + 120)
+    assert not [r for r in rows(c) if r["reason"] == "restart"]
+
+
+def test_a_boot_flipping_back_and_forth_or_a_stale_post_of_an_old_boot_is_one_restart_at_most():
+    c = db()
+    for i, b in enumerate((BOOT_A, BOOT_B, BOOT_A, BOOT_B, BOOT_A)):
+        J.record(c, MID, snap("active", resident=("m1",), boot=b), T0 + 60 * i)
+    assert len([r for r in rows(c) if r["reason"] == "restart"]) == 1
+    assert c.execute("SELECT boot FROM autopilot_last").fetchone()[0] == BOOT_B   # the stale posts changed nothing
+    c = db()   # a post more than an hour old that still carries the old boot (the bad-clock path)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A, sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B, sent=T0 + 120), T0 + 120)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A, sent=T0 - 4000), T0 + 200)
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B, sent=T0 + 260), T0 + 260)
+    assert len([r for r in rows(c) if r["reason"] == "restart"]) == 1
+    # a real second restart (a third boot) still writes its own row
+    J.record(c, MID, snap("active", resident=("m1",), boot=iso(T0 + 300)), T0 + 320)
+    assert len([r for r in rows(c) if r["reason"] == "restart"]) == 2
+
+
+def test_a_database_made_before_the_boot_history_gets_the_column():
+    c = sqlite3.connect(":memory:")
+    c.execute("CREATE TABLE autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
+              " boot TEXT, op_key TEXT, pruned_at REAL, sent_at REAL, gone_at REAL)")
+    J._ready(c)
+    assert "boots" in {r[1] for r in c.execute("PRAGMA table_info(autopilot_last)")}
+
+
+def test_an_uncertain_row_that_is_also_a_guess_says_gap_first():
+    c = db()
+    J.record(c, MID, snap("active", resident=None), T0)   # the list is not known
+    o = op(id="op9", **{"from": [], "to": ["m2"], "result": "succeeded", "started_at": iso(T0 + 30)})
+    J.record(c, MID, snap("transitioning", resident=None, op=o), T0 + 60)       # an operation with no end time
+    J.record(c, MID, snap("active", resident=None), T0 + 1000)                  # gone after a gap: when it ended is not known
+    earn(c, T0 + 2 * H, 5)
+    c.commit()
+    r = [x for x in rows(c) if x["kind"] == "operation"][0]
+    assert r["uncertain"] is True and r["was"] is None
+    chk = [x["check"] for x in J.view(c, T0 + 30 * H, [MID], {})["journal"] if x["kind"] == "operation"][0]
+    assert chk["uncertain"] is True and chk["reason"] == "gap" and chk["verdict"] == "unknown"
+
+
+def test_unattributed_money_is_summed_over_every_piece_of_an_overlapping_interval():
+    c = db()
+    for i in range(60):   # rows no Mac owns that this Mac uploaded: only "unattributed"
+        c.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, owner_machine, source_machine) VALUES (?,?,?,?,?,?,?)",
+                  ("u%d" % i, T0 + i * 1000, 5 + i % 3, "inference", "m0", None, MID))
+    for i in range(30):   # and some it owns
+        earn(c, T0 + i * 2000 + 7, 11, model="m0")
+    c.commit()
+    specs = [("m0", T0 + 0, T0 + 60_000), ("m0", T0 + 10_000, T0 + 40_000), ("m0", T0 + 25_000, T0 + 55_000), ("m0", T0 + 5_000, T0 + 7_000)]
+    got = J._model_sums(c, MID, specs)
+    want = J._piece_sums(c, MID, specs)
+    assert got == want and got[0][1] > 0 and got[0][0] > 0 and got[1][1] > 0 and got[2][1] > 0
+
+
+def test_restart_rows_never_end_a_later_row_even_when_stamped_earlier():
+    # a restart stamped at the new boot's start (before this row's own time) still only ends rows written before it
+    rows_ = [{"id": 1, "at": T0, "kind": "residency", "loaded": ["m2"], "unloaded": [], "reason": None, "uncertain": False,
+              "machine_id": MID, "op_key": None, "op_kind": None, "phase_from": None, "phase_to": None, "from_models": [], "to_models": [],
+              "result": None, "started_at": None, "finished_at": None, "was": None},
+             {"id": 2, "at": T0 + 100, "kind": "residency", "loaded": [], "unloaded": ["m2"], "reason": "restart", "uncertain": True,
+              "machine_id": MID, "op_key": None, "op_kind": None, "phase_from": None, "phase_to": None, "from_models": [], "to_models": [],
+              "result": None, "started_at": None, "finished_at": None, "was": None},
+             {"id": 3, "at": T0 + 50, "kind": "residency", "loaded": ["m2"], "unloaded": [], "reason": None, "uncertain": False,
+              "machine_id": MID, "op_key": None, "op_kind": None, "phase_from": None, "phase_to": None, "from_models": [], "to_models": [],
+              "result": None, "started_at": None, "finished_at": None, "was": None}]
+    c = db()
+    out = J.check(c, MID, rows_, T0 + 10 * D)
+    assert out[1]["new_models"][0]["resident_until"] == T0 + 100
+    assert out[3]["new_models"][0]["resident_until"] == T0 + 10 * D   # written after the restart row: a later boot's load
+
+
+def _render_page(tmp_path, body):
+    import bloom_autopilot_page as PG
+    page = tmp_path / "autopilot.html"
+    page.write_text(PG.page())
+    sp = tmp_path / "s.json"
+    ok = {"status": 200, "body": body}
+    sp.write_text(json.dumps({"fetch": {"/v1/autopilot/journal?days=": ok, "/v1/autopilot/journal?days=30": ok}, "steps": []}))
+    res = subprocess.run(["node", str(HERE / "dom_harness.js"), str(page), str(sp)], capture_output=True, text=True, timeout=60,
+                         env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
+    assert res.returncode == 0 and res.stdout, res.stderr[-600:]
+    out = json.loads(res.stdout)
+    assert out["errors"] == [] and out["inner_html_writes"] == 0
+    return out["dom"]
+
+
+def test_the_page_renders_each_state_line_row_pill_and_check_from_the_journal_keys(tmp_path):
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_A), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT_A), T0 + 60)       # m2 loaded
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT_B), T0 + 120)           # restart
+    earn(c, T0 + 80, 2_500_000, model="m2")   # while m2 was resident (until the restart at T0 + 100)
+    earn(c, T0 + 40 * H, 1, model="m9")
+    c.commit()
+    now = T0 + 41 * H
+    body = J.view(c, now, [MID], {MID: "Mac Alpha"}, None, 30)
+    body["machines"][0].update({"enrolled": True, "phase": "active", "paused": False, "active": True, "observe_only": False,
+                                "resident": ["m1", "m7"], "selected_n": 3, "downloads": False, "posted": True})
+    dom = _render_page(tmp_path, body)
+    macs = find(dom, "macs")
+    sec = macs["children"][0]
+    assert [n["text"] for n in walk(sec) if n["tag"] == "h2"] == ["Mac Alpha"]
+    assert [n["text"] for n in walk(sec) if n["tag"] == "dt"] == [
+        "Enrolled", "Phase", "Paused", "Autopilot in control", "Loaded now", "Models Autopilot may use", "Downloads on its behalf"]
+    assert [n["text"] for n in walk(sec) if n["tag"] == "dd"] == ["yes", "active", "no", "yes", "m1, m7", "3", "off"]
+    assert [n["text"] for n in walk(sec) if n["tag"] == "th"] == ["When", "What Autopilot did", "Verdict", "Earnings check"]
+    trs = [n for n in walk(sec) if n["tag"] == "tr"][1:]
+    cells = [[td["text"] for td in tr["children"]] for tr in trs]
+    assert len(cells) == len(body["journal"]) == 3
+    whats = [row[1] for row in cells]
+    assert "Provider restarted (was loaded: m1, m2)" in whats
+    assert any(w.startswith("Models changed between two posts (loaded: m2; unloaded: none)") for w in whats)
+    assert any(w.startswith("Phase now active") for w in whats)
+    loaded = [row for row in cells if row[1].startswith("Models changed")][0]
+    assert loaded[2] == "Earned" and "m2 earned about $2.50 while loaded" in loaded[3]
+    assert "6 h after $2.50 vs $0.00 before" in loaded[3] and "24 h after $2.50 vs $0.00 before" in loaded[3]
+    assert loaded[0] == "2027-01-15 08:01 UTC"
+    restart = [row for row in cells if row[1].startswith("Provider restarted")][0]
+    assert restart[2] == "Unknown" and "The provider restarted" in restart[3]
+    pills = [n for n in walk(sec) if n["tag"] == "span" and "pill" in n["class"].split()]
+    assert sorted(n["text"] for n in pills) == ["Earned", "Unknown"] and sorted(n["class"] for n in pills) == ["pill off", "pill ok"]
+    assert [n["text"] for n in walk(sec) if n["tag"] == "p" and "meta" in n["class"].split()][0].startswith("1 changes in 7 days, 1 in 30 days; 1 of the 1 30-day changes whose first 6 hours are over earned (estimate). Average change in earnings a day, 24 h after vs 24 h before: $2.50 (1 changes).")
+
+
+def test_the_page_says_so_for_a_mac_that_is_not_enrolled_or_has_no_rows_and_names_the_cut(tmp_path):
+    c = db()
+    c.commit()
+    body = J.view(c, T0, [MID, "mac-b"], {}, None, 30)
+    body["machines"][1].update({"truncated": True, "total": 777, "name": "Mac Bee"})
+    body["limit"] = 200
+    dom = _render_page(tmp_path, body)
+    notes = [n["text"] for n in walk(find(dom, "macs")) if n["tag"] == "p" and "note" in n["class"].split()]
+    assert notes == ["Not enrolled in Autopilot: nothing to record."] * 2
+    cut = find(dom, "cut")
+    assert cut["hidden"] is False and cut["text"] == "Only the newest 200 changes are listed for Mac Bee (777 recorded), so its counts are incomplete."
+    assert find(dom, "none")["hidden"] is True and find(dom, "basis")["text"] == body["basis"]
