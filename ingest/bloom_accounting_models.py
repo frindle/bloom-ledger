@@ -6,10 +6,11 @@ Sandbox stream go to a "sandbox" bucket, minutes with no job payment to an "idle
 own work ran), and base rewards to a "base" bucket with no power. The buckets and models of a period add up to the
 summary's earnings and metered power cost for the same period and Mac. Bookkeeping estimates, not tax advice."""
 import bloom_accounting_config as CF
-import bloom_accounting_index as IX
 import bloom_accounting_periods as PR
 import bloom_accounting_report as RP
 
+# The Mac an earning counts for; the same expression as bloom_accounting_index.EARN_MACHINE_SQL (a test keeps them equal),
+# written out here because semgrep blocks SQL built by concatenation.
 RATE_KEYS = ("rate_schedule", "rate_adder_usd_per_kwh", "universal_charge_usd_per_kwh", "county_fee_pct")
 BUCKETS = ("sandbox", "idle", "other", "base")
 OUT_OF_SCHEDULE = "UNKNOWN: some metered minutes fall outside the entered rate schedule"
@@ -105,12 +106,12 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
     rates_set = bool(settings) and all(settings.get(k) is not None for k in RATE_KEYS)
     accs = {}
     # Job payments, one SQL group per Mac, minute and model. A job's weight is its completion tokens, at least 1.
-    sql = ("SELECT " + IX.EARN_MACHINE_SQL + ", ts / 60, COALESCE(model, ''), COUNT(*),"
+    sql = ("SELECT COALESCE(earnings.owner_machine, earnings.source_machine), ts / 60, COALESCE(model, ''), COUNT(*),"
            " SUM(MAX(COALESCE(completion_tokens, 0), 1)), SUM(COALESCE(completion_tokens, 0)), SUM(micro_usd)"
            " FROM earnings WHERE ts >= ? AND ts < ? AND COALESCE(kind, 'job') NOT IN ('sandbox', 'base')")
     args = [lo, hi]
     if machine:
-        sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
+        sql += " AND COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
         args.append(machine)
     jobs = {}   # (Mac, minute) -> [(row, weight)]; earnings are credited here, the minute's power below
     sql += " GROUP BY 1, 2, 3"
@@ -121,10 +122,10 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
         a["earned_micro"] += micro or 0
         jobs.setdefault((m, mn), []).append((a, weight))
     # Sandbox and base payments are bucket earnings whatever the minute.
-    sql = ("SELECT " + IX.EARN_MACHINE_SQL + ", kind, COUNT(*), SUM(COALESCE(completion_tokens, 0)), SUM(micro_usd)"
+    sql = ("SELECT COALESCE(earnings.owner_machine, earnings.source_machine), kind, COUNT(*), SUM(COALESCE(completion_tokens, 0)), SUM(micro_usd)"
            " FROM earnings WHERE ts >= ? AND ts < ? AND kind IN ('sandbox', 'base')")
     if machine:
-        sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
+        sql += " AND COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
     sql += " GROUP BY 1, 2"
     for m, kind, n, tokens, micro in db.execute(sql, args):
         a = _acc(accs, m, kind, kind)

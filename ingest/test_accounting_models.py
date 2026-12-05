@@ -263,3 +263,8 @@ def test_measured_is_per_mac_and_period_and_needs_rates():
     assert r["m4", "alpha"]["basis"] == "measured" and r["m5", "alpha"]["basis"] == "estimated"
     assert run(db)["basis"] == "mixed"
     assert by(run(db, settings=None))["m4", "alpha"]["power_micro"] is None
+
+
+def test_the_literal_machine_expression_matches_the_index_constant():
+    import inspect
+    assert AX.EARN_MACHINE_SQL in inspect.getsource(MD)
