@@ -40,8 +40,10 @@ hold marker is present; recorded in restore.restarts of ledger-control.json), th
 
 Never run: darkbloom start / switch / --model / --force, `models location <PATH>`, a write to provider.toml, anything as root.
 State: <home>/ledger-share.json. The status post carries only enums, a path kind, counts, ages."""
+import fcntl
 import json
 import os
+import plistlib
 import re
 import secrets
 import signal
@@ -63,6 +65,7 @@ CHILD = str(HERE / "bloom_share_child.py")
 CONFIG_NAME = "control.json"
 CONFIG_KEY = "models_share"
 STATE_NAME = "ledger-share.json"
+LOCK_NAME = "ledger-share.lock"
 OWNER = W.OWNER_SHARE                    # "bl-share"
 HOLD_REASON = "models share is down"
 MARKER_FILE = ".bloom-ledger-share-id"
@@ -81,7 +84,10 @@ MOUNT_TIMEOUT_S = 20
 KEYCHAIN_TIMEOUT_S = 10
 UMOUNT_TIMEOUT_S = 30
 CMD_TIMEOUT_S = 60
+OUT_CAP = 262144                # _run keeps at most this many bytes of a command's output
+DL_EXIT_TICKS = 3               # a failing `autopilot status` is reported as downloads: unknown only after this many runs in a row
 LOG_TIMEOUT_S = 30
+RESET_WAIT_S = 30               # --reset-keychain-hold waits this long for a run in progress to finish
 LOOKUP_TIMEOUT_S = 5
 CONNECT_TIMEOUT_S = 2
 # worst-case tick: the budget, plus the one command that may start just inside it, plus two missed runs. The hold is renewed at
@@ -203,7 +209,7 @@ def _run(argv, timeout):
         return None, ""
     except Exception:  # noqa: BLE001 - never let an argv-bearing exception out
         return 127, ""
-    return p.returncode, (out or b"")[:262144].decode("utf-8", "replace")
+    return p.returncode, (out or b"")[:OUT_CAP].decode("utf-8", "replace")
 
 
 def _connect(ip, port=445, timeout=CONNECT_TIMEOUT_S):
@@ -235,6 +241,33 @@ def save_state(home, st):
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text(json.dumps(st, sort_keys=True))
     os.replace(tmp, p)
+
+
+def _lock(home, wait_s=0.0):
+    """Exclusive flock on <home>/ledger-share.lock, shared by one run and --reset-keychain-hold so neither overwrites the other's
+    state. ("ok", fd), ("busy", None) when it stays locked for wait_s, or ("error", None) when the lock file cannot be opened."""
+    try:
+        fd = os.open(str(Path(home) / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError:
+        return "error", None
+    end = time.time() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "ok", fd
+        except OSError:
+            if time.time() >= end:
+                os.close(fd)
+                return "busy", None
+            time.sleep(0.2)
+
+
+def _unlock(fd):
+    if fd is not None:
+        try:
+            os.close(fd)                     # closing the descriptor drops the lock
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- the hold marker (the file main already uses)
@@ -536,12 +569,27 @@ def _snap(home, now):
 
 
 def autopilot_view(snap):
-    """(enrolled, paused): from provider.toml's settings and the daemon state; either one saying so is enough."""
+    """(enrolled, paused): from provider.toml's settings and the daemon state; either one saying so is enough. paused is None when
+    neither source has the key (unknown: never read as "not paused")."""
     prov = (snap.get("settings") or {}).get("provider") or {}
     live = (snap.get("darkbloom") or {}).get("autopilot") or {}
     enrolled = prov.get("backend.model_autopilot.enabled") is True or live.get("enabled") is True
-    paused = prov.get("backend.model_autopilot.paused") is True or live.get("paused") is True
-    return enrolled, paused
+    said = [v for v in (prov.get("backend.model_autopilot.paused"), live.get("paused")) if isinstance(v, bool)]
+    return enrolled, (any(said) if said else None)
+
+
+def client_python(agents_dir=None):
+    """The Python this Mac's share LaunchAgent runs (read from its plist), else the one running this code. Hints that tell the owner
+    to run a command use it, never a bare /usr/bin/python3 (without the Command Line Tools that opens an install dialog)."""
+    plist = Path(agents_dir or (Path.home() / "Library" / "LaunchAgents")) / "dev.bloom-ledger.share.plist"
+    try:
+        with open(str(plist), "rb") as f:
+            exe = plistlib.load(f).get("ProgramArguments", [None])[0]
+        if isinstance(exe, str) and os.path.isabs(exe) and os.access(exe, os.X_OK):
+            return exe
+    except Exception:  # noqa: BLE001 - no plist, or an odd one: fall back
+        pass
+    return sys.executable
 
 
 def _bin(binary):
@@ -581,9 +629,18 @@ def parse_downloads(text):
     return {"on": node["enabled"], "max_storage_gb": store, "max_models": models}
 
 
-def read_downloads(run, bin_):
+def read_downloads_ex(run, bin_):
+    """(downloads or None, "ok"|"shape"|"exit"): "exit" is a status command that failed or timed out, "shape" one that ran but printed
+    something other than the expected object."""
     rc, out = run([bin_, "autopilot", "status", "--json"], CMD_TIMEOUT_S)
-    return parse_downloads(out) if rc == 0 else None
+    if rc != 0:
+        return None, "exit"
+    dl = parse_downloads(out)
+    return dl, ("ok" if dl is not None else "shape")
+
+
+def read_downloads(run, bin_):
+    return read_downloads_ex(run, bin_)[0]
 
 
 def downloads_cmd(bin_, action, limits=None):
@@ -628,7 +685,8 @@ def _quiet(snap, home, now):
 
 # ---------------------------------------------------------------- the macOS privacy prompt (read-only detection)
 # AUTHREQ_RESULT lines carry only the msgID and the answer, not the app id, so they are fetched too and matched to prompts by msgID
-PROMPT_PREDICATE = ('process == "tccd" AND (eventMessage CONTAINS "io.darkbloom.provider" OR eventMessage CONTAINS "AUTHREQ_RESULT")')
+PROMPT_PREDICATE = ('process == "tccd" AND ((eventMessage CONTAINS "AUTHREQ_PROMPTING" AND eventMessage CONTAINS "io.darkbloom.provider") '
+                    'OR eventMessage CONTAINS "AUTHREQ_RESULT")')
 
 
 def prompt_argv():
@@ -651,7 +709,11 @@ def prompt_pending(text):
 
 
 def check_prompt(run):
+    """True (an unanswered prompt), False, or None when the read hit the output cap: the result line of a prompt may be in the part that
+    was cut off, so a truncated read says nothing."""
     rc, out = run(prompt_argv(), LOG_TIMEOUT_S)
+    if rc == 0 and len(out.encode("utf-8", "replace")) >= OUT_CAP:
+        return None
     return rc == 0 and prompt_pending(out)
 
 
@@ -674,7 +736,21 @@ def location_status(cfg, run, binary=None):
     eff = parse_location(out) if rc == 0 else None
     if not eff:
         return "unknown", None
-    return ("ok" if _same_path(os.path.normpath(os.path.expanduser(eff)), weights_path(cfg)) else "different"), eff
+    got, want = os.path.normpath(os.path.expanduser(eff)), weights_path(cfg)
+    if _same_path(got, want):
+        return "ok", eff
+    rg, rw = _realpath(got, run), _realpath(want, run)     # a symlinked parent still names the same folder
+    if rg is None or rw is None:
+        return "unknown", eff
+    return ("ok" if _same_path(rg, rw) else "different"), eff
+
+
+def _realpath(path, run):
+    """os.path.realpath of `path`, resolved in a child process with a hard timeout (the path may be under a dead share); None when
+    that failed."""
+    rc, out = run([sys.executable, CHILD, "realpath", path], LOOKUP_TIMEOUT_S)
+    lines = out.splitlines() if rc == 0 else []
+    return os.path.normpath(lines[-1]) if lines and lines[-1].startswith("/") else None
 
 
 # ---------------------------------------------------------------- one run
@@ -693,6 +769,16 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
     cfg = config(client_dir)
     if cfg is None:
         return wind_down(home, cur(), run, binary, snap_fn or (lambda: _snap(home, now)))
+    how, lock_fd = _lock(home)
+    if how == "busy":                           # --reset-keychain-hold is editing the state: this run is skipped, the next one goes on
+        return status_block(home, client_dir, now)
+    try:
+        return _step_locked(home, client_dir, cfg, now, cur, run, connect, binary, snap_fn)
+    finally:
+        _unlock(lock_fd)
+
+
+def _step_locked(home, client_dir, cfg, now, cur, run, connect, binary, snap_fn):
     st = load_state(home)
     if st.get("down_since") is not None:        # renew the hold first, with the current time: a slow tick cannot outlive it
         st["hold"] = "ours" if hold(home, cur()) else "other"
@@ -823,14 +909,18 @@ def _prompt_watch(st, now, run, snap_fn):
         return
     if now - st.get("prompt_checked", -10 ** 9) >= PROMPT_CHECK_S:
         st["prompt_checked"] = now
-        st["privacy_prompt"] = bool(check_prompt(run))
+        seen = check_prompt(run)
+        if seen is not None:                 # a truncated read leaves what was known
+            st["privacy_prompt"] = seen
 
 
 def _settle_pending(st, enrolled_paused):
-    """A crash between running a command and saving its result left a pending flag: decide from what Darkbloom says now."""
-    if st.pop("pause_pending", None) and not st.get("paused_by_us") and enrolled_paused is not None:
-        if enrolled_paused:
-            st["paused_by_us"] = True
+    """A crash between running a command and saving its result left a pending flag: decide from what Darkbloom says now. An unknown
+    read keeps the flag for a run that can tell (dropping it would turn our pause into the owner's on the next run)."""
+    if enrolled_paused is None:
+        return
+    if st.pop("pause_pending", None) and not st.get("paused_by_us") and enrolled_paused:
+        st["paused_by_us"] = True
 
 
 def _down(home, st, now, cur, run, binary, snap_fn):
@@ -853,13 +943,17 @@ def _down(home, st, now, cur, run, binary, snap_fn):
     if not st.get("paused_by_us"):
         if paused:
             st["owner_pause"] = True         # the owner's pause: never ours to resume
+        elif paused is None:
+            pass                             # unknown: not "not paused", so no pause from us (tried again next run)
         elif not st.get("owner_pause"):
             st["pause_pending"] = True       # saved before the command: a crash between the pause and the state save is still ours
             save_state(home, st)
             rc, _ = run(autopilot_cmd(bin_, "pause"), CMD_TIMEOUT_S)
-            st.pop("pause_pending", None)
             if rc == 0:
+                st.pop("pause_pending", None)
                 st["paused_by_us"] = True
+            # else the flag stays: a pause that timed out or failed may still have taken effect; the next run settles it from
+            # what Darkbloom says (paused -> ours, not paused -> dropped and tried again)
     _down_downloads(home, st, run, bin_)
 
 
@@ -868,8 +962,13 @@ def _down_downloads(home, st, run, bin_):
     stays off (never ours to re-enable)."""
     if st.get("dl_by_us") or st.get("dl_off_before"):
         return
-    dl = read_downloads(run, bin_)
-    st["dl_unknown"] = dl is None            # reported as downloads: unknown (the status shape was not the expected one)
+    dl, kind = read_downloads_ex(run, bin_)
+    if kind == "exit":                       # the command failed: reported as unknown only once it has failed DL_EXIT_TICKS runs in a row
+        st["dl_exit_fails"] = st.get("dl_exit_fails", 0) + 1
+        st["dl_unknown"] = st["dl_exit_fails"] >= DL_EXIT_TICKS
+    else:
+        st.pop("dl_exit_fails", None)
+        st["dl_unknown"] = dl is None        # reported as downloads: unknown (the status shape was not the expected one)
     if st.get("dl_pending"):                 # a crash between the disable and the state save
         if dl is None:
             return
@@ -889,11 +988,11 @@ def _down_downloads(home, st, run, bin_):
     st["dl_pending"] = True
     save_state(home, st)
     rc, _ = run(downloads_cmd(bin_, "disable"), CMD_TIMEOUT_S)
-    st.pop("dl_pending", None)
     if rc == 0:
+        st.pop("dl_pending", None)
         st["dl_by_us"] = True
-    else:
-        st.pop("dl_limits", None)
+    # else the pending flag and the limits stay: a disable that timed out or failed may still have taken effect (likely when the
+    # share is dead); the next run settles it from what Darkbloom says (off -> ours, on -> dropped and tried again)
 
 
 def _baseline(st, snap_fn):
@@ -911,9 +1010,9 @@ def _ours_pending(st):
 
 
 def _resume_pause(st, run, bin_, snap_fn, once=False):
-    """Resume Autopilot only if the pause is ours. True when nothing is left to do. An unreadable snapshot is not "not paused": our
-    record stays and the next run tries again (up to RESUME_TRIES). On the one-shot paths (the feature turned off) an unreadable
-    snapshot only allows resuming a pause whose command may have run (pending)."""
+    """Resume Autopilot only if the pause is ours. True when nothing is left to do. An unreadable or unknown state is never "the
+    owner resumed it": our record stays and the next run tries again (up to RESUME_TRIES). Giving up, and the one-shot paths (the
+    feature turned off), send exactly one `autopilot resume` for a pause that is ours (or may be, when its command was pending)."""
     pending = bool(st.get("pause_pending")) and not st.get("paused_by_us")
     if not (st.get("paused_by_us") or st.get("pause_pending")):
         return True
@@ -921,17 +1020,12 @@ def _resume_pause(st, run, bin_, snap_fn, once=False):
         paused_now = autopilot_view(snap_fn())[1]
     except Exception:  # noqa: BLE001
         paused_now = None
-    if paused_now is None:
-        if once:
-            if not pending:
-                return True
-        else:
+    unknown = paused_now is None
+    if unknown:
+        if not once:
             st["resume_fail"] = st.get("resume_fail", 0) + 1
-            if st["resume_fail"] >= RESUME_TRIES:
-                st.pop("pause_pending", None)
-                st["paused_by_us"] = False
-                return True
-            return False
+            if st["resume_fail"] < RESUME_TRIES:
+                return False
     elif pending:
         st.pop("pause_pending", None)
         if not paused_now:
@@ -986,7 +1080,7 @@ def _restore_downloads(st, run, bin_, once=False):
 
 
 def _clear_down_state(st):
-    for k in ("down_since", "restart_checked", "resume_fail", "dl_fail", "owner_pause", "dl_off_before", "hold", "dl_limits", "dl_unknown"):
+    for k in ("down_since", "restart_checked", "resume_fail", "dl_fail", "owner_pause", "dl_off_before", "hold", "dl_limits", "dl_unknown", "dl_exit_fails"):
         st.pop(k, None)
 
 
@@ -1116,6 +1210,33 @@ def write_config(path, raw):
     return True
 
 
+def reset_keychain_hold(home, wait_s=None, out=print):
+    """Clear the Keychain hold under the same lock a run holds, then read the state back: the message says what really happened
+    (a run still in progress is waited for, up to RESET_WAIT_S, and never overwrites this). Returns the exit code."""
+    how, fd = _lock(home, RESET_WAIT_S if wait_s is None else wait_s)
+    if how != "ok":
+        out("a run is in progress (or the lock file cannot be opened): the keychain hold was NOT cleared; run this again in a minute"
+            if how == "busy" else "cannot open the lock file in the ledger folder: the keychain hold was NOT cleared")
+        return 1
+    try:
+        st = load_state(home)
+        had = st.get("kc_hold") is not None
+        for k in ("kc_hold", "next_try", "why"):
+            st.pop(k, None)
+        save_state(home, st)
+        left = load_state(home)
+    except OSError:
+        out("the state file could not be written: the keychain hold was NOT cleared")
+        return 1
+    finally:
+        _unlock(fd)
+    if left.get("kc_hold") is not None:
+        out("the keychain hold is still set: NOT cleared; run this again")
+        return 1
+    out("keychain hold cleared; the next run reads the Keychain again" if had else "there was no keychain hold; nothing to clear")
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) == 2 and argv[0] == "--write-marker":
@@ -1135,12 +1256,7 @@ def main(argv=None):
         wind_down(home, time.time(), _run, None, lambda: _snap(home, time.time()))
         return 0
     if argv[:1] == ["--reset-keychain-hold"]:
-        st = load_state(home)
-        for k in ("kc_hold", "next_try", "why"):
-            st.pop(k, None)
-        save_state(home, st)
-        print("keychain hold cleared; the next run reads the Keychain again")
-        return 0
+        return reset_keychain_hold(home)
     block = step(home, HERE)
     if "--print" in argv:
         print(json.dumps(block, sort_keys=True))
