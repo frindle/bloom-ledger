@@ -1757,3 +1757,51 @@ def test_the_doctor_shows_the_downloads_unknown_and_privacy_prompt_lines_and_the
     assert dk[0] == "WARN" and dk[2] == "unknown" and "expected shape or kept failing" in dk[3] and "not turned off" in dk[3]
     monkeypatch.setattr(M, "_run", lambda a, t: (1, "") if a[:3] == [BIN, "models", "location"] else f.run(a, t))
     assert [r for r in rows() if r[1] == "Darkbloom models location"][0][:3] == ("INFO", "Darkbloom models location", "could not read")
+
+
+def test_pending_pause_survives_an_unknown_read(mac):
+    """Killed after `autopilot pause` ran but before the state save, then an unknown read: the pending flag must survive it, or
+    the next run takes our pause for the owner's and never resumes it."""
+    settle(mac)
+    real_save = M.save_state
+
+    def crashing_save(home, st):
+        real_save(home, st)
+        if st.get("pause_pending"):
+            mac.paused = True
+            raise RuntimeError("killed")
+    M.save_state = crashing_save
+    try:
+        with pytest.raises(RuntimeError):
+            go_down(mac)
+    finally:
+        M.save_state = real_save
+    assert M.load_state(mac.home)["pause_pending"] is True
+    mac.paused_unknown = True
+    mac.step(90)                       # still down, unknown read
+    assert M.load_state(mac.home).get("pause_pending") is True
+    mac.paused_unknown = False
+    mac.step(120)                      # still down, known paused
+    mac.up = {ETH, TB}
+    for i in range(8):
+        mac.step(150 + 30 * i)
+    assert not mac.paused
+
+
+def test_timed_out_pause_that_took_effect_is_ours(mac):
+    settle(mac)
+    orig = mac.run
+
+    def run(argv, timeout):
+        if argv[:3] == [BIN, "autopilot", "pause"]:
+            mac.calls.append(list(argv))
+            mac.paused = True
+            return None, ""
+        return orig(argv, timeout)
+    mac.run = run
+    go_down(mac)
+    mac.step(90)
+    mac.up = {ETH, TB}
+    for i in range(8):
+        mac.step(150 + 30 * i)
+    assert not mac.paused

@@ -915,10 +915,12 @@ def _prompt_watch(st, now, run, snap_fn):
 
 
 def _settle_pending(st, enrolled_paused):
-    """A crash between running a command and saving its result left a pending flag: decide from what Darkbloom says now."""
-    if st.pop("pause_pending", None) and not st.get("paused_by_us") and enrolled_paused is not None:
-        if enrolled_paused:
-            st["paused_by_us"] = True
+    """A crash between running a command and saving its result left a pending flag: decide from what Darkbloom says now. An unknown
+    read keeps the flag for a run that can tell (dropping it would turn our pause into the owner's on the next run)."""
+    if enrolled_paused is None:
+        return
+    if st.pop("pause_pending", None) and not st.get("paused_by_us") and enrolled_paused:
+        st["paused_by_us"] = True
 
 
 def _down(home, st, now, cur, run, binary, snap_fn):
@@ -947,9 +949,11 @@ def _down(home, st, now, cur, run, binary, snap_fn):
             st["pause_pending"] = True       # saved before the command: a crash between the pause and the state save is still ours
             save_state(home, st)
             rc, _ = run(autopilot_cmd(bin_, "pause"), CMD_TIMEOUT_S)
-            st.pop("pause_pending", None)
             if rc == 0:
+                st.pop("pause_pending", None)
                 st["paused_by_us"] = True
+            # else the flag stays: a pause that timed out or failed may still have taken effect; the next run settles it from
+            # what Darkbloom says (paused -> ours, not paused -> dropped and tried again)
     _down_downloads(home, st, run, bin_)
 
 
