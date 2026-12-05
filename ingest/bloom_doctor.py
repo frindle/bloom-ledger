@@ -91,6 +91,8 @@ def checks(root, tokens_path, machines_path, port, now):
             db.close()
     ids = set(I.load_tokens(tokens_path, machines_path).values())
     add("PASS" if ids else "WARN", "Macs added", "%d" % len(ids), "Add one at /setup or Machines, then run the shown command on the Mac.")
+    for name, detail in fan_lines(root, sorted(ids), now):
+        add("INFO", "Fans: " + name, detail)
     try:
         with urllib.request.urlopen("http://127.0.0.1:%s/healthz" % port, timeout=3) as r:
             add("PASS" if r.status == 200 else "FAIL", "Server answers on port %s" % port, "healthz %s" % r.status, "Look at the server log for the error.")
@@ -98,6 +100,41 @@ def checks(root, tokens_path, machines_path, port, now):
         add("WARN", "Server answers on port %s" % port, "not reachable from here", "Start it (docker compose up -d, or the launchd service), then rerun doctor.")
     g = IG.bloomgauge_state()
     add("INFO", "BloomGauge (optional)", "switched on" if g == "enabled" else "optional: not set up", "Nothing to do. It is never required.")
+    return out
+
+
+def fan_lines(root, ids, now):
+    """[(Mac name, text)]: each Mac's newest stored fan speeds and their age, or why there are none. Never raises."""
+    out = []
+    db = None
+    try:
+        import bloom_fans_store as FS
+        path = Path(root) / "index.sqlite"
+        if not path.exists():
+            return [(m, "no data yet") for m in ids]
+        db = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=5)
+        names = {}
+        try:
+            names = {m: n.strip() for m, n in db.execute("SELECT machine_id, display_name FROM machine_profiles") if isinstance(n, str) and n.strip()}
+        except sqlite3.Error:
+            pass
+        for mid in ids:
+            who = names.get(mid, mid)
+            try:
+                got = FS.latest(db, mid) if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'fan_samples'").fetchone() else None
+            except sqlite3.Error:
+                got = None
+            if not got:
+                out.append((who, "no fan samples stored (an older client, a Mac without fans, or its fan sampler is not working)"))
+                continue
+            age = max(0, int(now - got["sampled_at"]))
+            parts = ["fan %d %d rpm%s" % (f["fan"], round(f["rpm"]), " (%d%%)" % round(f["pct"]) if f["pct"] is not None else "") for f in got["fans"]]
+            out.append((who, "%s, %s ago" % (", ".join(parts), "%d s" % age if age < 120 else "%d min" % (age // 60) if age < 7200 else "%d h" % (age // 3600))))
+    except Exception as e:  # noqa: BLE001
+        out.append(("all Macs", "unreadable: " + type(e).__name__))
+    finally:
+        if db is not None:
+            db.close()
     return out
 
 

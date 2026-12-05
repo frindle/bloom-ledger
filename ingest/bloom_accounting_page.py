@@ -1145,6 +1145,7 @@ def script_js():
           else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
           else if (a.alert === "runaway-process") txt = (a.level === "alert" ? "ALERT: " : "Note: ") + (a.name || a.machine_id) + ": " + a.text;
           else if (a.alert === "provider-recover-failed" || a.alert === "sandbox-watch" || a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0) txt = a.text;
+          else if (String(a.alert).indexOf("fan") === 0) txt = a.text
           else if (a.alert === "settings-drift") txt = a.text + (a.fix ? " To put it back, run: " + a.fix : "");
           else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
