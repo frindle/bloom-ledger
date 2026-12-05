@@ -39,7 +39,8 @@ _DDL = (
     " flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))",
     "CREATE INDEX IF NOT EXISTS request_energy_end ON request_energy (machine_id, end_ts)",
     "CREATE INDEX IF NOT EXISTS request_energy_job ON request_energy (job_id)",
-    # a day's or a period's requests by overlap (bloom_accounting_models), read from the index alone, no table row
+    # a day's or a period's requests by overlap (bloom_accounting_models): walks one Mac's end_ts range; the query also reads job_id
+    # (the other-model rule), which this index lacks, so each row in range is read from the table
     "CREATE INDEX IF NOT EXISTS request_energy_span ON request_energy (machine_id, end_ts, start_ts, model, energy_j, flags)",
     # covers the by-model tie of a payment to its request (bloom_accounting_models): job id, then the request's Mac, model and start
     "CREATE INDEX IF NOT EXISTS request_energy_job2 ON request_energy (job_id, machine_id, model, start_ts)",

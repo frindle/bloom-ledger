@@ -930,15 +930,99 @@ def test_a_request_counts_for_a_payment_only_when_their_models_are_the_same():
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 60, wh=100.0, tok=4)
     request(db, "r1", T0 + 2, 3600.0 * 30, model=None, job="J1")      # the request row has no model
-    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                      # the payment is alpha's: not tied
+    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                      # the payment is alpha's: not tied, the request is left out
     out = run(db)
     no_negative(out)
     r = by(out)
     assert r["m4", "alpha"]["basis"] == "estimated" and r["m4", "alpha"]["wh"] == pytest.approx(100.0)
-    assert r["m4", "unknown"]["wh"] == pytest.approx(30.0) and r["m4", "idle"]["wh"] == pytest.approx(70.0)
+    assert ("m4", "unknown") not in r and r["m4", "unattributed"]["wh"] == pytest.approx(100.0)   # left out, not measured
     assert out["totals"]["wh"] == pytest.approx(200.0)
     db.execute("UPDATE request_energy SET model = 'alpha'")           # the same model: tied, so measured
     r = by(run(db))
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(30.0)
+
+
+def test_a_request_tied_only_to_another_models_payment_is_left_out_and_the_day_is_estimated():
+    db = make()
+    for d in (15, 16):
+        t = utc(2026, 10, d, 12, 0)
+        minute(db, t, wh=100.0, tok=4)
+        minute(db, t + 60, wh=100.0, tok=4)
+        earn(db, t + 65, 900, "alpha", 4, job="J%d" % d)                  # alpha's payment, a minute later ...
+        request(db, "r%d" % d, t + 2, 3600.0 * 50, model="beta", job="J%d" % d)   # ... for a request logged under beta
+    whole = MD.model_net(db, "2026-10-15", "2026-10-16", settings=S)
+    r = by(whole)
+    no_negative(whole)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(200.0) and r["m4", "alpha"]["basis"] == "estimated"
+    assert r["m4", "alpha"]["earned_micro"] == 1800 and r["m4", "unattributed"]["wh"] == pytest.approx(200.0)
+    assert ("m4", "beta") not in r or (r["m4", "beta"]["wh"] == 0 and r["m4", "beta"]["earned_micro"] == 0)
+    assert whole["totals"]["wh"] == pytest.approx(400.0)
+    check_sum([MD.model_net(db, "2026-10-%d" % d, "2026-10-%d" % d, settings=S) for d in (15, 16)], whole, "mismatch")
+    db.execute("UPDATE request_energy SET model = 'alpha'")               # the same model: tied, so measured
+    assert by(run(db))["m4", "alpha"]["basis"] == "measured"
+
+
+def test_a_request_with_a_payment_of_its_own_model_is_kept_whatever_else_the_job_paid():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    earn(db, T0 + 5, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 6, 100, "beta", 4, job="J1")                            # a second payment of the job, another model
+    request(db, "r1", T0 + 2, 3600.0 * 30, model="alpha", job="J1")
+    r = by(MD.model_net(db, DAY, DAY, settings=S))
+    assert r["m4", "alpha"]["wh"] == pytest.approx(30.0) and r["m4", "alpha"]["basis"] == "measured"
+
+
+def test_the_two_tie_plans_never_tie_a_request_to_a_payment_of_another_model():
+    db = make()
+    request(db, "r1", T0, 1.0, model="beta", job="J1")
+    request(db, "r2", T0 + 60, 1.0, model="alpha", job="J2")
+    earn(db, T0 + 5, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 65, 900, "alpha", 4, job="J2")
+    for sql in (MD._PAID_BY_REQUEST_SQL, MD._PAID_BY_PAYMENT_SQL):
+        rows = db.execute(sql, ("m4", T0 - 100, T0 + 1000, "m4")).fetchall()
+        assert [(r[0], r[4]) for r in rows] == [("alpha", "alpha")]
+
+
+def test_the_tie_follows_the_owner_not_the_uploader_in_every_query():
+    db = make()
+    request(db, "r1", T0, 1.0, model="alpha", machine="m5", job="J1")
+    earn(db, T0 + 5, 900, "alpha", 4, machine="m4", owner="m5", job="J1")       # uploaded by m4, earned by m5
+    for sql in (MD._PAID_BY_REQUEST_SQL, MD._PAID_BY_PAYMENT_SQL):
+        assert len(db.execute(sql, ("m5", T0 - 100, T0 + 1000, "m5")).fetchall()) == 1
+        assert db.execute(sql, ("m4", T0 - 100, T0 + 1000, "m4")).fetchall() == []
+    assert MD._pay_counts(db, None, T0 - 100, T0 + 1000, {}) == {("m5", "alpha", T0 // 86400): 1}
+    assert MD._pay_counts(db, "m5", T0 - 100, T0 + 1000, {}) == {("m5", "alpha", T0 // 86400): 1}
+    assert MD._pay_counts(db, "m4", T0 - 100, T0 + 1000, {}) == {}
+    minute(db, T0, wh=100.0, tok=4, machine="m5")
+    for kw in ({}, {"machine": "m5"}):
+        r = by(run(db, **kw))
+        assert r["m5", "alpha"]["basis"] == "measured" and r["m5", "alpha"]["wh"] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_the_model_mismatch_follows_the_owner_not_the_uploader():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4, machine="m5")
+    minute(db, T0 + 60, wh=100.0, tok=4, machine="m5")
+    earn(db, T0 + 65, 900, "alpha", 4, machine="m4", owner="m5", job="J1")      # uploaded by m4, earned by m5, paid a minute later
+    request(db, "r1", T0 + 2, 3600.0 * 50, model="beta", machine="m5", job="J1")
+    r = by(run(db))
+    assert r["m5", "alpha"]["wh"] == pytest.approx(100.0) and r["m5", "alpha"]["basis"] == "estimated"
+    assert ("m5", "beta") not in r
+    db.execute("DELETE FROM request_energy")                                      # the job's own-model request, with a stray beta payment
+    request(db, "r2", T0 + 62, 3600.0 * 30, model="alpha", machine="m5", job="J1")
+    earn(db, T0 + 66, 100, "beta", 4, machine="m5", job="J1")
+    r = by(run(db))
+    assert r["m5", "alpha"]["wh"] == pytest.approx(30.0) and r["m5", "alpha"]["basis"] == "measured"
+
+
+def test_a_mac_with_payments_and_no_requests_does_not_stop_the_ties_of_the_next_mac():
+    db = make()
+    for m in ("m1", "m4"):                                                # m1 sorts first and has no request at all
+        minute(db, T0, wh=100.0, tok=4, machine=m)
+        earn(db, T0 + 5, 900, "alpha", 4, machine=m, job="J" + m)
+    request(db, "r1", T0 + 2, 3600.0 * 30, job="Jm4")
+    r = by(run(db))
+    assert r["m1", "alpha"]["basis"] == "estimated" and r["m1", "alpha"]["wh"] == pytest.approx(100.0)
     assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(30.0)
 
 
@@ -1028,6 +1112,44 @@ def check_sum(parts, whole, ctx):
     for lab in {k for k, _f in acc} | set(w):
         for f in ("wh", "power_micro", "earned_micro", "jobs"):
             assert acc.get((lab, f), 0) == pytest.approx(w[lab][f] if lab in w else 0, abs=1e-4), (ctx, lab, f)
+
+
+def _other_model_tie(pay, req_machine="m4"):
+    """Mac m4, two good minutes; alpha's request of 50 Wh (job J1) and one payment of beta's on J1 described by `pay` (kwargs
+    of earn). Returns the report rows by (Mac, label)."""
+    db = make()
+    for mac in ("m4", "m5"):
+        minute(db, T0, wh=100.0, tok=0, machine=mac)
+        minute(db, T0 + 60, wh=100.0, tok=0, machine=mac)
+    request(db, "r1", T0 + 2, 3600.0 * 50, model="alpha", machine=req_machine, job="J1")
+    earn(db, T0 + 65, 900, "beta", 0, job="J1", **pay)
+    return by(run(db))
+
+
+@pytest.mark.parametrize("kind", ["sandbox", "base"])
+def test_a_sandbox_or_base_payment_of_another_model_does_not_leave_the_request_out(kind):
+    r = _other_model_tie({"kind": kind})
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0)
+
+
+@pytest.mark.parametrize("kind", ["job", None])
+def test_a_job_payment_of_another_model_on_the_same_mac_leaves_the_request_out(kind):
+    r = _other_model_tie({"kind": kind})
+    assert ("m4", "alpha") not in r and r["m4", "beta"]["basis"] == "estimated"
+    assert sum(v["wh"] for k, v in r.items() if k[0] == "m4") == pytest.approx(200.0)      # nothing measured, all estimated
+
+
+def test_a_payment_of_another_model_on_another_mac_does_not_leave_the_request_out():
+    for pay in ({"machine": "m5"}, {"machine": "m5", "owner": "m5"}):
+        r = _other_model_tie(pay)
+        assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0), pay
+
+
+def test_the_other_model_rule_reads_the_owner_before_the_uploader():
+    r = _other_model_tie({"machine": "m5", "owner": "m4"})        # uploaded by m5, owned by m4: this Mac's payment
+    assert ("m4", "alpha") not in r
+    r = _other_model_tie({"machine": "m4", "owner": "m5"})        # uploaded by m4, owned by m5: the other Mac's payment
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0)
 
 
 def fleet(rnd):
@@ -1148,11 +1270,18 @@ def prop_oracle(db):
     measured, and the payment keys (Mac, model, day) with a payment whose own request was measured (so never estimated)."""
     good = set(db.execute("SELECT machine_id, ts / 60 FROM power_minutes WHERE power_ok"))
     status, req_wh, tied = {}, {}, {}
+    job_models = {}                                    # (Mac, job id) -> the models of its job payments on that Mac
+    for m, model, job in db.execute("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), job_id"
+                                    " FROM earnings WHERE COALESCE(kind, 'job') NOT IN ('sandbox', 'base') AND job_id IS NOT NULL"):
+        job_models.setdefault((m, job), set()).add(model)
     for m, model, st, en, joules, flags, job in db.execute(
             "SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j, flags, job_id FROM request_energy"):
         first = int(st // 60)
         last = max(first, math.ceil(en / 60) - 1)
+        # tied by job id only to job payments of this Mac that are all of other models
+        theirs = job_models.get((m, job), set()) if job is not None else set()
         left_out = (bool({"contended", "partial", "sandbox"} & set((flags or "").split(","))) or joules is None or joules < 0
+                    or (bool(theirs) and model not in theirs)
                     or first // 1440 != last // 1440 or any((m, k) not in good for k in range(first, last + 1)))
         for d in range(first // 1440, last // 1440 + 1):
             status[(m, model, d)] = not left_out and status.get((m, model, d), True)

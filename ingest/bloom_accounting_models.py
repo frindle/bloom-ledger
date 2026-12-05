@@ -16,7 +16,7 @@ measurement and the estimate disagree, the cap decides. A minute without a good 
 base rewards are a "base" bucket with no power.
 
 Measured energy comes from the request_energy table (measured whole-system energy per request, owned by the energy
-branch). A request is left out when it is contended, partial or sandbox, has no energy, crosses a UTC midnight, or touches a
+branch). A request is left out when it is contended, partial or sandbox, is tied only to payments of another model, has no energy, crosses a UTC midnight, or touches a
 minute without a good reading. A (Mac, model, UTC day) is measured only when it has a request that is not left out, none
 that is (a left-out request counts on every day it touches), and every job payment of that Mac and model that day is
 tied by job id to a request that counts (same Mac, same model); otherwise the whole key keeps its estimate, so no payment's energy is dropped
@@ -43,11 +43,19 @@ DAY_MIN = 1440
 _NO_DAYS = frozenset()
 
 # Every request of one Mac that overlaps [first, end) of the window: (Mac, model, start, end, joules, flagged), flagged being
-# contended (your own work ran during it), partial (its energy is known to miss part of the request) or sandbox (the
-# Sandbox VM's load is in its energy).
+# contended (your own work ran during it), partial (its energy is known to miss part of the request), sandbox (the
+# Sandbox VM's load is in its energy) or tied by job id (same Mac) only to payments of another model.
 _REQUESTS_MAC_SQL = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j,"
                      " COALESCE(',' || flags || ',', '') LIKE '%,contended,%' OR COALESCE(',' || flags || ',', '') LIKE '%,partial,%'"
                  " OR COALESCE(',' || flags || ',', '') LIKE '%,sandbox,%'"
+                     " OR (job_id IS NOT NULL AND EXISTS (SELECT 1 FROM earnings AS e WHERE e.job_id = request_energy.job_id"
+                     " AND COALESCE(e.owner_machine, e.source_machine) = request_energy.machine_id"
+                     " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
+                     " AND COALESCE(NULLIF(e.model, ''), 'unknown') <> COALESCE(NULLIF(request_energy.model, ''), 'unknown'))"
+                     " AND NOT EXISTS (SELECT 1 FROM earnings AS e WHERE e.job_id = request_energy.job_id"
+                     " AND COALESCE(e.owner_machine, e.source_machine) = request_energy.machine_id"
+                     " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
+                     " AND COALESCE(NULLIF(e.model, ''), 'unknown') = COALESCE(NULLIF(request_energy.model, ''), 'unknown')))"
                      " FROM request_energy WHERE start_ts < ? AND end_ts >= ? AND machine_id = ?")
 # How many job payments each (Mac, model, UTC day) has (whole days: lo and hi are UTC midnights).
 _PAY_COUNT_SQL = ("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), ts / 86400, COUNT(*)"
@@ -101,7 +109,8 @@ def _requests(rows, good, d_lo, d_hi):
     """(ok, measured) for request rows (Mac, model, start, end, joules, flagged), looking at UTC days d_lo..d_hi.
 
     good is {Mac: {minute with a good reading}} covering those days. A request is left out when it is contended,
-    partial or sandbox (the Sandbox VM's load is in its energy), has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
+    partial or sandbox (the Sandbox VM's load is in its energy), is tied by job id only to job payments of another model
+    on the same Mac (the flag _REQUESTS_MAC_SQL sets), has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
     its model unmeasured on every day it touches. ok lists the others: (Mac, model, day, start, end, first minute, last
     minute, Wh); measured is the set of (Mac, model, day) with at least one ok request and none left out (judged by the
     requests alone: _settle also asks for the payments)."""
