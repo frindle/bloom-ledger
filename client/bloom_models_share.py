@@ -988,11 +988,11 @@ def _down_downloads(home, st, run, bin_):
     st["dl_pending"] = True
     save_state(home, st)
     rc, _ = run(downloads_cmd(bin_, "disable"), CMD_TIMEOUT_S)
-    st.pop("dl_pending", None)
     if rc == 0:
+        st.pop("dl_pending", None)
         st["dl_by_us"] = True
-    else:
-        st.pop("dl_limits", None)
+    # else the pending flag and the limits stay: a disable that timed out or failed may still have taken effect (likely when the
+    # share is dead); the next run settles it from what Darkbloom says (off -> ours, on -> dropped and tried again)
 
 
 def _baseline(st, snap_fn):

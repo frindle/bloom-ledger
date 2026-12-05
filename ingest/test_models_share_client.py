@@ -1303,6 +1303,10 @@ def test_uninstall_winds_the_share_down_before_deleting_its_state():
     assert wind < body.index('rm -f "$DBK/ledger-share.json"') and wind < body.index('rm -rf "${APP:?}/client"') and wind < body.index("sandbox-maintenance.json")
     assert "$APP/client/bloom_models_share.py" in body[:wind + 100] and "-lt 200" in body[:wind + 400] and "/usr/bin/python3" not in body[:wind + 400] and "PlistBuddy" in body[:wind]      # bounded
     assert "going on" in body[wind:wind + 900]                                                          # continues if it fails
+    assert 'rm -f "$DBK/ledger-share.json"' in body and '"$DBK/ledger-share.json.tmp"' in body and '"$DBK/ledger-share.lock"' in body
+    rm = body[body.index('rm -f "$DBK/ledger-share.json"'):]
+    rm = rm[:rm.index("\n")]
+    assert '"$DBK/ledger-share.json.tmp"' in rm and '"$DBK/ledger-share.lock"' in rm                     # the temp file and lock go too
 
 
 # ---------------------------------------------------------------- restart and the tick deadline
@@ -1805,3 +1809,56 @@ def test_timed_out_pause_that_took_effect_is_ours(mac):
     for i in range(8):
         mac.step(150 + 30 * i)
     assert not mac.paused
+
+
+def test_a_timed_out_downloads_disable_that_took_effect_is_ours_and_restored(mac):
+    settle(mac)
+    orig = mac.run
+
+    def run(argv, timeout):
+        if argv[:4] == [BIN, "autopilot", "downloads", "disable"]:
+            mac.calls.append(list(argv))
+            mac.dl["on"] = False
+            return None, ""
+        return orig(argv, timeout)
+    mac.run = run
+    go_down(mac)
+    assert M.load_state(mac.home).get("dl_pending") and M.load_state(mac.home)["dl_limits"]["max_storage_gb"] == 200
+    blk = mac.step(90)
+    assert blk["downloads_off"] is True and len(mac.cmds("autopilot", "downloads")) == 1
+    mac.up = {ETH, TB}
+    mac.step(120)
+    assert mac.cmds("autopilot", "downloads")[-1] == [BIN, "autopilot", "downloads", "enable", "--max-storage-gb", "200", "--max-models", "3"]
+    assert mac.dl == {"on": True, "max_storage_gb": 200, "max_models": 3}
+
+
+def test_a_failed_downloads_disable_that_did_not_take_effect_is_tried_again(mac):
+    settle(mac)
+    mac.rc["autopilot downloads disable"] = 1
+    go_down(mac)
+    assert mac.dl["on"] is True and len(mac.cmds("autopilot", "downloads")) == 1
+    del mac.rc["autopilot downloads disable"]
+    blk = mac.step(90)
+    assert mac.cmds("autopilot", "downloads")[-1] == [BIN, "autopilot", "downloads", "disable"] and mac.dl["on"] is False
+    assert blk["downloads_off"] is True
+    mac.up = {ETH, TB}
+    mac.step(120)
+    assert mac.dl == {"on": True, "max_storage_gb": 200, "max_models": 3}
+
+
+def test_a_pending_pause_that_never_took_effect_is_made_again_while_still_down(mac):
+    settle(mac)
+    orig = mac.run
+    first = {"done": False}
+
+    def run(argv, timeout):
+        if argv[:3] == [BIN, "autopilot", "pause"] and not first["done"]:
+            first["done"] = True
+            mac.calls.append(list(argv))
+            return None, ""                     # timed out and did nothing
+        return orig(argv, timeout)
+    mac.run = run
+    go_down(mac)
+    assert not mac.paused
+    mac.step(90)
+    assert len(mac.cmds("autopilot", "pause")) == 2 and mac.paused
