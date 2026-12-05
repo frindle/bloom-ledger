@@ -33,6 +33,16 @@
 #                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
 #                   --force, start, update, report, uninstall or pause. Refused when ~/.darkbloom/sandbox-healer.json names another healer.
 #                   Rerunning without it turns it off again
+#   --models-share  keep Darkbloom's model weights on another Mac's shared folder mounted (writes control.json next to the client and
+#                   installs the dev.bloom-ledger.share LaunchAgent, every 30 s). Needs --share-server NAME (the library Mac's
+#                   Bonjour name), --share-name NAME (its SMB share), --share-mount PATH (where to mount it), --share-subdir DIR
+#                   (this Mac's weights folder under it, e.g. hf-cache-mac1), --share-marker ID (printed by --share-library on the
+#                   library Mac) and --share-user NAME (the share account). Optional: --share-address ADDR (repeatable, up to 4:
+#                   an extra IPv4 address or host name, e.g. a Thunderbolt link), --share-read-only. Mounts with mount_smbfs using
+#                   a password saved once as a Keychain item that /usr/bin/security may read (README, Models share). While the
+#                   share is gone it holds Darkbloom Autopilot and its downloads (resumed/re-enabled only if it turned them off).
+#                   Off unless given; rerunning without it turns it off (and undoes anything it still holds)
+#   --share-library DIR  on the library Mac: write the share's marker file DIR/.bloom-ledger-share-id once and print its id
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -50,8 +60,8 @@ APP="$HOME/Library/Application Support/bloom-ledger"
 AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
-JOBS="power archive ship manifest earnings find now update"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+JOBS="power archive ship manifest earnings find now update share"
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -69,6 +79,16 @@ while [ $# -gt 0 ]; do
     --auto-recover) AUTO_RECOVER=1; shift ;;
     --remote-actions) REMOTE_ACTIONS=1; shift ;;
     --sandbox-heal) SANDBOX_HEAL=1; shift ;;
+    --models-share) MODELS_SHARE=1; shift ;;
+    --share-server) [ $# -ge 2 ] || die "--share-server needs the library Mac's Bonjour name"; SHARE_SERVER="$2"; shift 2 ;;
+    --share-name) [ $# -ge 2 ] || die "--share-name needs the SMB share name"; SHARE_NAME="$2"; shift 2 ;;
+    --share-mount) [ $# -ge 2 ] || die "--share-mount needs the folder to mount the share at"; SHARE_MOUNT="$2"; shift 2 ;;
+    --share-subdir) [ $# -ge 2 ] || die "--share-subdir needs the weights folder under the share"; SHARE_SUBDIR="$2"; shift 2 ;;
+    --share-marker) [ $# -ge 2 ] || die "--share-marker needs the id --share-library printed"; SHARE_MARKER="$2"; shift 2 ;;
+    --share-user) [ $# -ge 2 ] || die "--share-user needs an account name"; SHARE_USER="$2"; shift 2 ;;
+    --share-read-only) SHARE_RO=1; shift ;;
+    --share-address) [ $# -ge 2 ] || die "--share-address needs an IPv4 address or host name"; SHARE_ADDRS="${SHARE_ADDRS:+$SHARE_ADDRS,}$2"; shift 2 ;;
+    --share-library) [ $# -ge 2 ] || die "--share-library needs the shared folder on this Mac"; SHARE_LIBRARY="$2"; shift 2 ;;
     --replace-old) REPLACE_OLD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     --delete-data) DELETE_DATA=1; shift ;;
@@ -76,6 +96,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$MODELS_SHARE" = 1 ] && { [ -z "$SHARE_SERVER" ] || [ -z "$SHARE_NAME" ] || [ -z "$SHARE_MOUNT" ] || [ -z "$SHARE_SUBDIR" ] || [ -z "$SHARE_MARKER" ] || [ -z "$SHARE_USER" ]; }; then
+  die "--models-share needs --share-server, --share-name, --share-mount, --share-subdir, --share-marker and --share-user"
+fi
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS"
 UID_NUM=$(id -u)
 [ "$UID_NUM" -ne 0 ] || die "run it as your normal user, not with sudo"
@@ -107,13 +130,36 @@ unload() {
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  # Models share: stop the job, then let the module undo its Autopilot pause / downloads switch-off / hold once, BEFORE the state
+  # file, the marker and the client are deleted. Bounded (90 s); the uninstall goes on if it fails or times out.
+  if [ -f "$AGENTS/$PREFIX.share.plist" ] && [ -f "$APP/client/bloom_models_share.py" ]; then
+    unload "$PREFIX.share"
+    _wpy=""
+    for _c in "$APP/python/bin/python3" /usr/bin/python3 python3; do
+      if command -v "$_c" >/dev/null 2>&1; then _wpy="$_c"; break; fi
+    done
+    if [ -n "$_wpy" ]; then
+      "$_wpy" "$APP/client/bloom_models_share.py" --wind-down >/dev/null 2>&1 &
+      _wp=$!
+      _w=0
+      while kill -0 "$_wp" 2>/dev/null && [ "$_w" -lt 90 ]; do _w=$((_w + 1)); sleep 1; done
+      if kill -0 "$_wp" 2>/dev/null; then
+        kill "$_wp" 2>/dev/null || true
+        say "models share wind-down did not finish in 90 s; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
+      elif ! wait "$_wp" 2>/dev/null; then
+        say "models share wind-down did not complete; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
+      fi
+    else
+      say "no Python found for the models share wind-down; going on. Check Autopilot and its downloads by hand."
+    fi
+  fi
   for j in $JOBS; do unload "$PREFIX.$j"; rm -f "$AGENTS/$PREFIX.$j.plist"; done
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
   rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
-  rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
+  rm -f "$DBK/ledger-share.json" "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
   # the marker's lock file and the ledger's own control state (it holds the auto-recover state); the marker itself only when
   # one of our owners (bl-*) wrote it, never another tool's
   rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/sandbox-maintenance.tmp" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
@@ -260,7 +306,7 @@ printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
   "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
-if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$AUTO_RECOVER" = 1 ]; then
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$AUTO_RECOVER" = 1 ] || [ "$MODELS_SHARE" = 1 ]; then
   printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
     "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$AUTO_RECOVER" = 1 ] && echo true || echo false)" \
     "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
@@ -268,6 +314,16 @@ if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 
 fi
 if [ "$AUTO_RECOVER" = 1 ]; then
   say "auto-recover is on for this Mac (restarts a stalled or stopped provider once enrolled in Autopilot); rerun the installer without --auto-recover to turn it off"
+fi
+if [ "$MODELS_SHARE" = 1 ]; then
+  "$PY" "$BIN/bloom_models_share.py" --write-config "$BIN/control.json" "$SHARE_SERVER" "$SHARE_NAME" "$SHARE_MOUNT" "$SHARE_SUBDIR" "$SHARE_MARKER" "$SHARE_USER" "$([ "$SHARE_RO" = 1 ] && echo true || echo false)" "$SHARE_ADDRS" \
+    || die "--models-share: a value is not valid (server and share names, an absolute mount folder, a weights folder under it, the marker id)"
+  say "models share is on: this Mac keeps the share mounted and holds Autopilot and its downloads while it is gone. Save the share password once as a Keychain item that /usr/bin/security may read (README, Models share, Keychain item), then run the two darkbloom commands there"
+fi
+if [ -n "$SHARE_LIBRARY" ]; then
+  [ -d "$SHARE_LIBRARY" ] || die "--share-library: $SHARE_LIBRARY is not a folder"
+  SHARE_ID=$("$PY" "$BIN/bloom_models_share.py" --write-marker "$SHARE_LIBRARY") || die "could not write the share marker in $SHARE_LIBRARY"
+  say "share marker id (use it as --share-marker on the Macs that mount this share): $SHARE_ID"
 fi
 if [ "$SANDBOX_HEAL" = 1 ]; then
   say "Sandbox self-heal is on for this Mac (watches its own Sandbox, recovers slots, re-enrolls); rerun the installer without --sandbox-heal to turn it off"
@@ -396,6 +452,13 @@ plist manifest daily bloom-manifest.py daily
 plist find 600 bloom-find.py
 plist now 60 bloom-now.py
 plist update 3600 bloom-update.py
+if [ "$MODELS_SHARE" = 1 ]; then
+  plist share 30 bloom-share.py
+else
+  # turned off: undo our Autopilot pause / downloads switch-off and hold once, only if the job was installed
+  [ -f "$AGENTS/$PREFIX.share.plist" ] && "$PY" "$BIN/bloom_models_share.py" --wind-down >/dev/null 2>&1 || true
+  unload "$PREFIX.share"; rm -f "$AGENTS/$PREFIX.share.plist"
+fi
 if [ "$EARNINGS" = 1 ]; then
   plist earnings 300 bloom-earnings-archive.py
 else

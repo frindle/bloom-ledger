@@ -209,6 +209,25 @@ curl -sS -X POST "$BLOOM_INGEST_URL/v1/notify" \
 
 `title` is 1 to 100 characters, `message` 1 to 1000, `priority` (optional) -1, 0 or 1. The Mac's display name is added to the title unless it is already there. Each Mac may send 30 an hour (`429` after that). `503 {"error": "pushover not configured"}` means no keys are saved or set. The title and message are never logged.
 
+## Optional: models share (weights on another Mac)
+
+For a Mac whose Darkbloom model weights live on another Mac's shared folder. Off unless you install with `--models-share`. The example values below (192.0.2.x, 198.51.100.x, `libmac`, `modelreader`) are made up.
+
+How it mounts: `/sbin/mount_smbfs -o nobrowse //USER:PASSWORD@HOST/SHARE MOUNTPOINT` (macOS's own NetFS login does not work against every library Mac). The mount point is a folder your user owns, not under /Volumes; it is kept at mode 0555 while nothing is mounted, so nothing can land on the Mac's own disk under it. With `read_only` true the option is `-o rdonly,nobrowse`.
+
+Known trade-off: the password is in mount_smbfs's argument list while it mounts, so another local process could read it then. Normally that is well under a second, but a mount_smbfs that hangs and is killed can stay stuck in the kernel with its argument list visible for longer; that is why the job backs off for 5 minutes after a hung mount and why the account must be a share-only account that can do nothing else (read-only to everything but its own subfolder). The password is otherwise never in a log, the state file, the status post, an alert or an error.
+
+One-time steps:
+
+1. On the library Mac: turn on File Sharing and share the volume. Run `./install.sh --upgrade --share-library /Volumes/YourShare` once; it writes the marker file `.bloom-ledger-share-id` and prints its id. For a writable share, give each Mac its own subfolder (for example an APFS clone of the library cache) that only the share account may write; two Macs never write the same subfolder.
+2. Put the password in the login Keychain of the user who runs the job, as an internet password with access for `/usr/bin/security` (so the LaunchAgent reads it with no prompt): `security add-internet-password -a modelreader -s 198.51.100.2 -r "smb " -l libmac -T /usr/bin/security -w` (it asks for the password; repeat per address text, `-s 192.0.2.10` and so on). The Keychain item is matched on that address text. Without the access entry, the read pops a dialog on a headless Mac; the job treats that as `keychain_denied` after a short timeout and backs off.
+3. On each Mac: `./install.sh --upgrade --models-share --share-server libmac --share-user modelreader --share-name SHARE --share-mount /path/to/mountpoint --share-subdir hf-cache --share-marker ID [--share-read-only] [--share-address 198.51.100.2]`. `--share-address` (repeatable, up to 4; an IPv4 address or a host name) adds addresses the Bonjour name does not give, such as a Thunderbolt point-to-point address; an address reached through a Thunderbolt port ranks first.
+4. Once the share shows as up in the doctor, run these two by hand (the job never does): `darkbloom models location <mount_point>/<weights_subdir>`, then `darkbloom restart`. The doctor compares `darkbloom models location`'s effective location with that path and prints the two commands when they differ.
+
+States: `up`, `down` (library Mac not found), `remounting`, `needs_password` (no saved item for any address), `keychain_denied` (the login Keychain is locked or refused the read: tried again every 15 minutes; if the read hangs, the likely cause is that the item's access list lacks `/usr/bin/security`, a dialog may be on the headless screen, and no secret is read again until you fix the item and run `python3 /path/to/client/bloom_models_share.py --reset-keychain-hold`), `denied` (the share refused the account), `wrong_marker`, `disabled`. The job runs every 30 s. If `darkbloom autopilot status --json` is not in the expected shape, downloads are left on and the doctor and the ledger say `downloads: unknown`. While the share is gone the job pauses Autopilot (only if you had it on) and turns Autopilot downloads off (recording their limits); when the share is back it resumes both, with the same limits. A pause you make yourself while ours is in place is resumed by us too (it cannot tell them apart); a pause that was already in place is never touched. Turning the feature off while our hold is in place restores everything once.
+
+First use on a headless Mac: macOS asks the Darkbloom provider once for network volume access. The job only detects an unanswered prompt (read-only, from the unified log) and alerts; open Screen Sharing and click Allow once. It never answers the prompt.
+
 ## Optional: BloomGauge
 
 Nothing here needs BloomGauge. If it runs on a Mac and its Manager is picking the model, the ledger's own automatic switching stays out of the way on that Mac (see docs/fleet-advice.md). If you use it, tick the box in `/setup`, answer yes in the Mac installer, or set `BLOOM_BLOOMGAUGE=1`. Status shows "optional: not set up" until then, and that is never counted as a problem.
