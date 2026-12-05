@@ -131,21 +131,24 @@ unload() {
 
 if [ "$UNINSTALL" = 1 ]; then
   # Models share: stop the job, then let the module undo its Autopilot pause / downloads switch-off / hold once, BEFORE the state
-  # file, the marker and the client are deleted. Bounded (90 s); the uninstall goes on if it fails or times out.
+  # file, the marker and the client are deleted. Bounded (200 s: its worst case is three 60 s commands); the uninstall goes on if it
+  # fails or times out. It runs the Python this job's LaunchAgent runs (read from its plist), then the standalone one, never the
+  # system python (without the Command Line Tools that opens an install dialog on a headless Mac).
   if [ -f "$AGENTS/$PREFIX.share.plist" ] && [ -f "$APP/client/bloom_models_share.py" ]; then
     unload "$PREFIX.share"
     _wpy=""
-    for _c in "$APP/python/bin/python3" /usr/bin/python3 python3; do
-      if command -v "$_c" >/dev/null 2>&1; then _wpy="$_c"; break; fi
+    _plpy=$(/usr/libexec/PlistBuddy -c "Print :ProgramArguments:0" "$AGENTS/$PREFIX.share.plist" 2>/dev/null) || _plpy=""
+    for _c in "$_plpy" "$APP/python/bin/python3"; do
+      if [ -n "$_c" ] && [ -x "$_c" ]; then _wpy="$_c"; break; fi
     done
     if [ -n "$_wpy" ]; then
       "$_wpy" "$APP/client/bloom_models_share.py" --wind-down >/dev/null 2>&1 &
       _wp=$!
       _w=0
-      while kill -0 "$_wp" 2>/dev/null && [ "$_w" -lt 90 ]; do _w=$((_w + 1)); sleep 1; done
+      while kill -0 "$_wp" 2>/dev/null && [ "$_w" -lt 200 ]; do _w=$((_w + 1)); sleep 1; done
       if kill -0 "$_wp" 2>/dev/null; then
         kill "$_wp" 2>/dev/null || true
-        say "models share wind-down did not finish in 90 s; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
+        say "models share wind-down did not finish in 200 s; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
       elif ! wait "$_wp" 2>/dev/null; then
         say "models share wind-down did not complete; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
       fi
