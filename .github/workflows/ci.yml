@@ -8,7 +8,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     container: python:3.12
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
       - run: bash tests/update_sh_test.sh
       - run: apt-get update && apt-get install -y shellcheck && shellcheck -S warning client/install.sh deploy/mac/*.sh update.sh tests/e2e/*.sh
   image:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     needs: test
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +40,7 @@ jobs:
 
   browser:
     name: browser new-user path (compose)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: start the compose stack
@@ -64,7 +64,7 @@ jobs:
 
   upgrade:
     name: upgrade keeps data (old update.sh install)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
