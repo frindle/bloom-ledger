@@ -37,7 +37,8 @@ USAGE_KEEP_S = 3600            # a Sandbox that has it is asked again after this
 STATUS_KEEP_S = 600            # `direct-egress status --json` is read at most this often
 CMD_TIMEOUT_S = 60
 SANDBOX_TIMEOUT_S = 30
-RESTART_TIMEOUT_S = 600
+RESTART_TIMEOUT_S = W.RESTART_TIMEOUT_S      # shared with auto-recover
+OWNER = "bl-restore"
 PROBE_TIMEOUT_S = 5
 MAX_ITEMS = 16
 SANDBOX_REL = "app/DarkbloomSandbox.app/Contents/MacOS/darkbloom-sandbox"
@@ -271,6 +272,10 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         return skip(*first) if first else last
     plain = [a for a in eligible if not a["restart"]]
     chosen = plain[:1] or eligible
+    need_restart = any(a["restart"] for a in chosen)
+    mark = SimpleNamespace(marker=Path(home) / W.MARKER_NAME)
+    if need_restart and not W.claim_marker(mark, W.RESTART_MARKER_S, "settings restore", OWNER, now):
+        return skip(chosen[0], "hold")               # another owner holds the marker: change and restart nothing
     t0 = time.time()
     ok, tried = True, None
     for a in chosen:
@@ -293,6 +298,8 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         except (OSError, subprocess.SubprocessError):
             rc = 1
         ok = rc == 0
+    if need_restart:
+        W.clear_marker(mark, OWNER)
     rs["failed_at"] = None if ok else now
     done = {"at": _stamp(now), "key": tried["keys"][0], "outcome": "ok" if ok else "failed", "seconds": int(time.time() - t0)}
     rs["last"] = done

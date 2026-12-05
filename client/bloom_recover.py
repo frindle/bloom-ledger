@@ -52,8 +52,8 @@ RECENT_RESTART_S = 600             # after any restart, give the provider this l
 LADDER_S = (15 * 60, 30 * 60, 60 * 60)   # minimum time from a try to the next one; the last step repeats
 HEALTHY_RESET_S = 30 * 60
 ALERT_AFTER = 2                    # failed tries before the ledger is told
-RESTART_TIMEOUT_S = 900            # darkbloom restart waits up to 600 s to drain and 180 s for the new process
-MARKER_S = RESTART_TIMEOUT_S + 300
+RESTART_TIMEOUT_S = W.RESTART_TIMEOUT_S   # shared with auto-restore
+MARKER_S = W.RESTART_MARKER_S
 TAIL_MARKER_S = 180
 PS_TIMEOUT_S = 5
 
@@ -327,6 +327,11 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
         return _block(rc, now, "blocked", phase, cond, "no-binary", held)
     if dry:
         return _block(rc, now, "waiting", phase, cond, "dry-run", held)
+    # the marker is claimed first, in one locked step: another owner's hold means no restart from us
+    if not W.claim_marker(_marker(home), MARKER_S, "provider recovery", OWNER, now):
+        rc["since"] = {}
+        save()
+        return _block(rc, now, "blocked", phase, cond, "hold", held)
     # a restart: counted (and the Sandbox healer told to wait) before it runs, so a restart that fails still counts
     rs = R._rs(st)
     rs["restarts"] = [t for t in rs["restarts"] if now - t < 24 * 3600] + [now]
@@ -334,7 +339,6 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
     rc["tries"] += 1
     rc["last_try"] = now
     rc["since"] = {}
-    W.set_marker(_marker(home), MARKER_S, "provider recovery", OWNER, now)
     st["recover"] = rc
     C._save(home, st)
     t0 = time.time()
@@ -347,8 +351,7 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
         rc["failed"] += 1
         rc["judged"] = rc["tries"]
     rc["last"] = {"at": _stamp(now), "outcome": "ok" if okr else "failed", "condition": cond, "seconds": int(time.time() - t0)}
-    W.clear_marker(_marker(home), OWNER)
-    W.set_marker(_marker(home), TAIL_MARKER_S, "provider recovery settling", OWNER, time.time())
+    W.claim_marker(_marker(home), TAIL_MARKER_S, "provider recovery settling", OWNER, time.time(), shrink=True)   # one locked step, no gap
     st["recover"] = rc
     C._save(home, st)
     return _block(rc, now, "failing" if rc["failed"] >= ALERT_AFTER else "restarted", phase, cond, held=held)
