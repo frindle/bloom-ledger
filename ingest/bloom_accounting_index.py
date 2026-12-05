@@ -5,14 +5,17 @@ import csv
 import datetime as dt
 import os
 import json
+import math
 import re
+import sqlite3
+import sys
 import time
 
 import bloom_accounting_owner as OWN
 import bloom_escalate as ESC
 import bloom_accounting_localwork as LW
 
-TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "earnings", "account_totals", "acct_cursor", "acct_parse_errors", "local_work")
+TABLES = ("power_minutes", "dbk_machines", "sandbox_bridge", "sandbox_attempts", "net_bridge", "usage_bridge", "request_energy", "earnings", "account_totals", "acct_cursor", "acct_parse_errors", "local_work")
 
 _DDL = (
     "CREATE TABLE IF NOT EXISTS power_minutes (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, wh REAL, interval_s REAL,"
@@ -31,8 +34,16 @@ _DDL = (
     " dbk_cpu_ms INTEGER, dbk_cpu_mj INTEGER, dbk_gpu_ms INTEGER, sbx_cpu_ms INTEGER, sbx_cpu_mj INTEGER,"
     " sbx_gpu_ms INTEGER, own_cpu_ms INTEGER, own_cpu_mj INTEGER, own_gpu_ms INTEGER, sys_gpu_ms INTEGER,"
     " cpu_mj INTEGER, gpu_mj INTEGER, dbk_local INTEGER, PRIMARY KEY (machine_id, ts))",
+    "CREATE TABLE IF NOT EXISTS request_energy (machine_id TEXT NOT NULL, ref TEXT NOT NULL, model TEXT, start_ts REAL NOT NULL,"
+    " end_ts REAL NOT NULL, output_tokens INTEGER, energy_j REAL, incr_j REAL, gpu_j REAL, samples INTEGER, max_concurrency INTEGER,"
+    " flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))",
+    "CREATE INDEX IF NOT EXISTS request_energy_end ON request_energy (machine_id, end_ts)",
+    "CREATE INDEX IF NOT EXISTS request_energy_job ON request_energy (job_id)",
+    "CREATE INDEX IF NOT EXISTS request_energy_open ON request_energy (end_ts) WHERE job_id IS NULL AND match_note IS NULL",
+    "CREATE INDEX IF NOT EXISTS request_energy_gaveup ON request_energy (end_ts) WHERE job_id IS NULL AND match_note IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, micro_usd INTEGER NOT NULL,"
-    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT, owner_method TEXT)",
+    " kind TEXT, model TEXT, job_id TEXT, completion_tokens INTEGER, source_machine TEXT, provider_id TEXT, provider_key TEXT, owner_machine TEXT, owner_method TEXT,"
+    " prompt_tokens INTEGER)",
     "CREATE TABLE IF NOT EXISTS sandbox_attempts (machine_id TEXT NOT NULL, attempt_id TEXT NOT NULL, seen_ts INTEGER, bytes INTEGER,"
     " PRIMARY KEY (machine_id, attempt_id))",
     "CREATE INDEX IF NOT EXISTS sandbox_attempts_id ON sandbox_attempts (attempt_id)",
@@ -66,6 +77,9 @@ def create_schema(db):
         for t in TABLES:
             db.execute("DROP TABLE IF EXISTS " + t)
         db.execute("INSERT OR REPLACE INTO acct_meta (k, v) VALUES ('index_version', ?)", (INDEX_VERSION,))
+    cols = [r[1] for r in db.execute("PRAGMA table_info(request_energy)")]
+    if cols and "match_note" not in cols:       # why a row was given up on (before the index that uses it)
+        db.execute("ALTER TABLE request_energy ADD COLUMN match_note TEXT")
     for ddl in tuple(_DDL) + LW.DDL:
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
@@ -74,6 +88,8 @@ def create_schema(db):
         db.execute("ALTER TABLE power_minutes ADD COLUMN heavy_procs TEXT")
     if "owner_method" not in [r[1] for r in db.execute("PRAGMA table_info(earnings)")]:   # how a Sandbox payment was placed
         db.execute("ALTER TABLE earnings ADD COLUMN owner_method TEXT")
+    if "prompt_tokens" not in [r[1] for r in db.execute("PRAGMA table_info(earnings)")]:   # new rows only (2026-12-04)
+        db.execute("ALTER TABLE earnings ADD COLUMN prompt_tokens INTEGER")
     for t in ("power_minutes", "net_bridge"):      # net_scope (2026-11-19): NULL on rows stored before = all traffic incl. LAN
         if "net_scope" not in [r[1] for r in db.execute(f"PRAGMA table_info({t})")]:
             db.execute(f"ALTER TABLE {t} ADD COLUMN net_scope TEXT")
@@ -92,6 +108,7 @@ _ROUTES = (
     (re.compile(r"^sandbox-attempts/receipts\.csv\Z"), "attempts"),
     (re.compile(r"^power/net-bytes-\d{4}-\d{2}\.csv\Z"), "net"),
     (re.compile(r"^power/usage-\d{4}-\d{2}\.csv\Z"), "usage"),
+    (re.compile(r"^power/requests-\d{4}-\d{2}\.csv\Z"), "requests"),
     (re.compile(r"^local-work/log\.jsonl\Z"), "localwork"),
     (re.compile(r"^earnings-archive/totals\.jsonl\Z"), "totals"),
     (re.compile(r"^earnings-archive/[^/]+\.jsonl\Z"), "earnings"),
@@ -117,7 +134,7 @@ def mark_parsed(db, machine_id, sha):
 
 
 def parse_earnings_line(line):
-    """One archived earnings JSONL line -> dict(ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens), or None."""
+    """One archived earnings JSONL line -> dict(ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens, prompt_tokens), or None."""
     try:
         e = json.loads(line)
         ts = int(dt.datetime.fromisoformat(str(e.get("created_at")).replace("Z", "+00:00")).timestamp())
@@ -130,9 +147,11 @@ def parse_earnings_line(line):
     jid = e.get("job_id")
     kind = "base" if e.get("model") == "base_reward" or str(jid).startswith("floor:") else ("sandbox" if (isinstance(e.get("model"), str) and e.get("model").startswith("sandbox:")) or str(jid).startswith("sandbox:") else "job")
     ctok = e.get("completion_tokens")
+    ptok = e.get("prompt_tokens")
     ids = {k: (e.get(k)[:128] if isinstance(e.get(k), str) and e.get(k) else None) for k in ("provider_id", "provider_key")}
     return {"ledger_id": lid, "ts": ts, "micro_usd": amt, "kind": kind, "model": e.get("model"), "job_id": jid,
-            "completion_tokens": ctok if isinstance(ctok, int) and not isinstance(ctok, bool) else 0, **ids}
+            "completion_tokens": ctok if isinstance(ctok, int) and not isinstance(ctok, bool) else 0,
+            "prompt_tokens": ptok if isinstance(ptok, int) and not isinstance(ptok, bool) and ptok >= 0 else None, **ids}
 
 
 def ingest_from_ts():
@@ -214,9 +233,9 @@ def store_earnings(db, machine_id, sha, payload, since_ts=None, span=None):
                 first_bad = line
         elif row["ts"] >= since_ts:
             cur = db.execute("INSERT OR IGNORE INTO earnings (ledger_id, ts, micro_usd, kind, model, job_id, completion_tokens,"
-                             " source_machine, provider_id, provider_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                             " source_machine, provider_id, provider_key, prompt_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                              (row["ledger_id"], row["ts"], row["micro_usd"], row["kind"], row["model"], row["job_id"],
-                              row["completion_tokens"], machine_id, row["provider_id"], row["provider_key"]))
+                              row["completion_tokens"], machine_id, row["provider_id"], row["provider_key"], row["prompt_tokens"]))
             stored += cur.rowcount
             _widen(span, row["ts"])
     if bad:
@@ -565,6 +584,208 @@ def apply_usage_bridge(db, scope=None):
     db.commit()
 
 
+# Per-request energy from the sampler's power/requests-YYYY-MM.csv (bloom_power_lib.REQUEST_COLUMNS), one row per Darkbloom
+# request. job_id is filled in by match_requests once the paid entry for it is known.
+REQUEST_COLUMNS = ("ref", "model", "start_ts", "end_ts", "output_tokens", "energy_j", "incr_j", "gpu_j", "samples",
+                   "max_concurrency", "flags")
+REQUEST_FLAGS = ("partial", "short", "contended", "sandbox", "estimated")
+MATCH_PREFIX_S = 3600          # a request and its paid entry whose job_id starts with the request's ref: within this
+MATCH_BEFORE_S, MATCH_AFTER_S = 5, 60   # failing that: the entry was created this long before / after the request ended
+MATCH_TOKEN_CONST = 2          # fallback token slack: this plus the request's tokens per second x MATCH_SAMPLE_S
+MATCH_SAMPLE_S = 1.0           # the sampler reads the daemon state every 0.5 s and the daemon writes it about as often
+MATCH_CHUNK = 500              # rows matched between two commits and pauses
+GAVE_UP_NONE, GAVE_UP_AMBIGUOUS = "no_entry", "ambiguous"   # request_energy.match_note: the row is not looked at again
+
+
+def _num(r, col, kind=float, lo=0.0):
+    """A request sidecar number: None when absent, blank, not a number or below lo."""
+    try:
+        v = float((r.get(col) or "").strip())
+    except ValueError:
+        return None
+    if v != v or v < lo or v == float("inf"):
+        return None
+    return int(v) if kind is int else v
+
+
+def store_requests(db, machine_id, payload):
+    """Request-energy sidecar rows -> request_energy (by header name; a headerless increment uses the sidecar order).
+    Re-reading a row updates it and keeps its job_id. Returns the span [lo, hi] of end_ts stored (ints), or [None, None]."""
+    cols = list(REQUEST_COLUMNS)
+    span = [None, None]
+    for vals in csv.reader(payload.splitlines()):
+        if vals and vals[0] == "ref":
+            cols = vals
+            continue
+        r = dict(zip(cols, vals))
+        ref = (r.get("ref") or "").strip()[:64]
+        start, end = _num(r, "start_ts"), _num(r, "end_ts")
+        if not ref or start is None or end is None or end < start:
+            continue
+        flags = ",".join(f for f in REQUEST_FLAGS if f in (r.get("flags") or "").split(","))
+        db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, output_tokens, energy_j, incr_j, gpu_j,"
+                   " samples, max_concurrency, flags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                   " ON CONFLICT (machine_id, ref, start_ts) DO UPDATE SET model = excluded.model, end_ts = excluded.end_ts,"
+                   " output_tokens = excluded.output_tokens, energy_j = excluded.energy_j, incr_j = excluded.incr_j,"
+                   " gpu_j = excluded.gpu_j, samples = excluded.samples, max_concurrency = excluded.max_concurrency,"
+                   " flags = excluded.flags",
+                   (machine_id, ref, (r.get("model") or "")[:200] or None, start, end, _num(r, "output_tokens", int),
+                    _num(r, "energy_j"), _num(r, "incr_j"), _num(r, "gpu_j"), _num(r, "samples", int),
+                    _num(r, "max_concurrency", int), flags))
+        _widen(span, int(end))
+    db.commit()
+    return span
+
+
+def _prefix_ranges(ref):
+    """[(lo, hi)] job_id ranges holding every id that starts with ref, in the spellings a ref can have (hi = ref with its last
+    character incremented), so the lookup uses the job_id index instead of LIKE on an expression."""
+    out = []
+    for p in dict.fromkeys((ref, ref.lower(), ref.upper())):
+        if ord(p[-1]) < 0x10FFFF:
+            out.append((p, p[:-1] + chr(ord(p[-1]) + 1)))
+    return out
+
+
+def _token_ceiling(otok, start, end):
+    """The highest completion_tokens a paid entry may hold for a request whose last seen count was otok. output_tokens trails
+    the final count by about what the request generates in one sample interval (tokens per second x MATCH_SAMPLE_S), taken
+    over the whole request (daemon-state.json has no first-token time to take the generation time from)."""
+    span = end - start
+    return otok + math.ceil(otok / max(span, 1.0) * MATCH_SAMPLE_S) + MATCH_TOKEN_CONST
+
+
+_OPEN_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_open"
+                 " WHERE job_id IS NULL AND match_note IS NULL AND end_ts BETWEEN ? AND ? ORDER BY end_ts, machine_id, ref, start_ts")
+_OPEN_GAP = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_open"
+             " WHERE job_id IS NULL AND match_note IS NULL AND end_ts > ? AND end_ts < ? ORDER BY end_ts, machine_id, ref, start_ts")
+_GAVEUP_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_gaveup"
+                   " WHERE job_id IS NULL AND match_note IS NOT NULL AND end_ts BETWEEN ? AND ? ORDER BY end_ts, machine_id, ref, start_ts")
+
+
+def match_requests(db, windows=None, pause=None, now=None):
+    """Set request_energy.job_id on rows that have none, never one paid entry on two rows.
+    Rule 1 (prefix): an entry whose job_id starts with the row's ref, created within MATCH_PREFIX_S of its end, owned by the
+    row's Mac or by nobody yet (owner_machine NULL); a ref that fits two entries is left alone. Rule 2 (fallback), for what
+    rule 1 left, and only on the pass that would otherwise give the row up (so it cannot take an entry whose own row or a
+    competing row has not come in yet): an entry owned by the row's Mac (owner_machine = the Mac, never the uploader: the
+    archive is account-wide), of its model, created from MATCH_BEFORE_S before to MATCH_AFTER_S after the row's end, with
+    completion_tokens from the row's output_tokens up to _token_ceiling; it counts only when it is the row's one candidate
+    and no other unmatched row has it as a candidate.
+    Rows looked at: the open ones (no job_id, no match_note) and the given-up ones whose end_ts lies in one of `windows`
+    ([(lo, hi)] of the earnings and request rows that just came in; None = every row), and every open row that is due.
+    A row is due, and given up (match_note) when still unmatched, once earnings up to its end + MATCH_PREFIX_S are in:
+    "now" for that is the newest job entry's time, but never later than the wall clock `now`, so one future-dated entry
+    cannot end every row's wait. A given-up row is tried again when entries arrive near it, so a late entry or a late
+    owner still matches. Work runs in chunks, calling pause() between them. -> (prefix matches, fallback matches)."""
+    seen, rows = set(), []
+    def take(sql, args):
+        for r in db.execute(sql, args):
+            if r[:3] not in seen:
+                seen.add(r[:3])
+                rows.append(r)
+    newest = db.execute("SELECT MAX(ts) FROM earnings WHERE kind = 'job'").fetchone()[0]
+    if newest is not None:
+        newest = min(newest, time.time() if now is None else now)
+    due = None if newest is None else newest - MATCH_PREFIX_S      # rows ending at or before this are due
+    for lo, hi in (windows if windows is not None else [(-1e18, 1e18)]):
+        take(_OPEN_BETWEEN, (lo - MATCH_PREFIX_S, hi + MATCH_PREFIX_S))
+        take(_GAVEUP_BETWEEN, (lo - MATCH_PREFIX_S, hi + MATCH_PREFIX_S))
+    if due is not None:         # open rows that are due and lie outside every window (the windows' own rows are already in)
+        top = -1e18
+        for lo, hi in sorted(windows if windows is not None else []):
+            if lo - MATCH_PREFIX_S > top:
+                take(_OPEN_GAP, (top, min(lo - MATCH_PREFIX_S, due + 1)))
+            top = max(top, hi + MATCH_PREFIX_S)
+        if windows is not None and top < due:
+            take(_OPEN_GAP, (top, due + 1))
+    rows.sort(key=lambda r: (r[4], r[0], r[1], r[2]))
+    n_prefix = n_fallback = 0
+    left = []
+    for i, (mid, ref, start, model, end, otok) in enumerate(rows):
+        if i and i % MATCH_CHUNK == 0:
+            db.commit()
+            if pause:
+                pause()
+        hits = set()
+        for lo_id, hi_id in _prefix_ranges(ref):
+            hits.update(j for (j,) in db.execute(
+                "SELECT e.job_id FROM earnings e INDEXED BY earnings_job WHERE e.job_id >= ? AND e.job_id < ? AND e.ts BETWEEN ? AND ?"
+                " AND (e.owner_machine = ? OR e.owner_machine IS NULL)"
+                " AND NOT EXISTS (SELECT 1 FROM request_energy r WHERE r.job_id = e.job_id)",
+                (lo_id, hi_id, int(end) - MATCH_PREFIX_S, int(end) + MATCH_PREFIX_S, mid)))
+        if len(hits) == 1:
+            db.execute("UPDATE request_energy SET job_id = ?, match_note = NULL WHERE machine_id = ? AND ref = ? AND start_ts = ?",
+                       (hits.pop(), mid, ref, start))
+            n_prefix += 1
+        elif due is not None and end <= due:        # the fallback runs only when the row would be given up now
+            left.append((mid, ref, start, model, end, otok, bool(hits)))
+    db.commit()
+    for i, (mid, ref, start, model, end, otok, had) in enumerate(left):
+        if i and i % MATCH_CHUNK == 0:
+            db.commit()
+            if pause:
+                pause()
+        cands = []
+        if model and otok is not None:
+            cands = _fallback_candidates(db, mid, model, end, otok, _token_ceiling(otok, start, end), ref, start)
+            had = had or bool(cands)
+        j = None
+        if len(cands) == 1 and not _rival_rows(db, mid, model, cands[0], ref, start):
+            j = cands[0][0]
+        if j is not None:
+            db.execute("UPDATE request_energy SET job_id = ?, match_note = NULL WHERE machine_id = ? AND ref = ? AND start_ts = ?",
+                       (j, mid, ref, start))
+            n_fallback += 1
+        else:
+            note = GAVE_UP_AMBIGUOUS if had else GAVE_UP_NONE
+            db.execute("UPDATE request_energy SET match_note = ? WHERE machine_id = ? AND ref = ? AND start_ts = ? AND job_id IS NULL"
+                       " AND match_note IS NOT ?", (note, mid, ref, start, note))
+    db.commit()
+    return n_prefix, n_fallback
+
+
+def _fallback_candidates(db, mid, model, end, otok, ceiling, ref, start):
+    """[(job_id, ts, completion_tokens)] unused entries the Mac mid earned that fit a request's end, model and tokens."""
+    return [(j, t, c) for j, t, c in db.execute(
+        "SELECT e.job_id, e.ts, e.completion_tokens FROM earnings e WHERE e.ts BETWEEN ? AND ? AND e.owner_machine = ?"
+        " AND e.model = ? AND e.job_id IS NOT NULL AND e.completion_tokens BETWEEN ? AND ?"
+        " AND NOT EXISTS (SELECT 1 FROM request_energy r WHERE r.job_id = e.job_id)",
+        (int(end - MATCH_BEFORE_S) - 1, int(end + MATCH_AFTER_S) + 1, mid, model, otok, ceiling))
+        if end - MATCH_BEFORE_S <= t <= end + MATCH_AFTER_S]
+
+
+def _rival_rows(db, mid, model, cand, ref, start):
+    """True when another unmatched row of the Mac could take the entry cand = (job_id, ts, completion_tokens) by the fallback."""
+    _j, t, c = cand
+    for r_ref, r_start, r_end, r_tok in db.execute(
+            "SELECT ref, start_ts, end_ts, output_tokens FROM request_energy WHERE machine_id = ? AND job_id IS NULL"
+            " AND model = ? AND end_ts BETWEEN ? AND ?", (mid, model, t - MATCH_AFTER_S - 1, t + MATCH_BEFORE_S + 1)):
+        if (r_ref, r_start) != (ref, start) and r_tok is not None and r_tok <= c <= _token_ceiling(r_tok, r_start, r_end) \
+                and r_end - MATCH_BEFORE_S <= t <= r_end + MATCH_AFTER_S:
+            return True
+    return False
+
+
+def request_energy_health(db, now):
+    """[(machine_id, rows in the last 24 h, matched rows, rule)] per Mac with request rows, rule "prefix" (the paid entry's
+    job_id starts with the ref), "fallback" (matched by model, time and tokens), "both" or "" (nothing matched)."""
+    out = []
+    for mid, n, m in db.execute("SELECT machine_id, COUNT(*), COUNT(job_id) FROM request_energy WHERE end_ts >= ?"
+                                " GROUP BY machine_id ORDER BY machine_id", (now - 86400,)).fetchall():
+        kinds = {("prefix" if j.lower().startswith(ref.lower()) else "fallback") for ref, j in db.execute(
+            "SELECT ref, job_id FROM request_energy WHERE machine_id = ? AND end_ts >= ? AND job_id IS NOT NULL", (mid, now - 86400))}
+        out.append((mid, n, m, "both" if len(kinds) == 2 else (kinds.pop() if kinds else "")))
+    return out
+
+
+def request_energy_gave_up(db, now):
+    """{reason: rows} of request rows given up on (no entry found, or ambiguous) that ended in the last 7 days."""
+    return dict(db.execute("SELECT match_note, COUNT(*) FROM request_energy INDEXED BY request_energy_gaveup"
+                           " WHERE job_id IS NULL AND match_note IS NOT NULL AND end_ts >= ? GROUP BY match_note ORDER BY match_note",
+                           (now - 7 * 86400,)))
+
+
 class _Turns:
     """Hold `lock` in short turns. `pause()` lets it go for a moment once the current turn has lasted `turn_s`, so the
     HTTP handlers waiting on the same lock get in between objects. With lock None it does nothing."""
@@ -607,6 +828,7 @@ def index_new(db, root, lock=None, turn_s=0.5, on_change=None):
 def _index_new(db, root, turns, on_change):
     n = 0
     span = [None, None]
+    req_span = [None, None]
     rows = db.execute("SELECT o.machine_id, o.sha256 FROM objects o LEFT JOIN acct_cursor c ON c.machine_id = o.machine_id"
                       " AND c.sha256 = o.sha256 WHERE o.kind = 'log' AND c.sha256 IS NULL ORDER BY o.received_at, o.rowid").fetchall()
     for machine_id, sha in rows:
@@ -646,6 +868,11 @@ def _index_new(db, root, turns, on_change):
             if got[0] is not None:   # the payments these runs earned are placed (exactly) below, whatever placed them before
                 _widen(span, got[0])
                 _widen(span, got[1])
+        elif kind == "requests":
+            got = store_requests(db, machine_id, text)
+            if got[0] is not None:
+                _widen(req_span, got[0])
+                _widen(req_span, got[1])
         elif kind in ("sandbox", "net", "usage"):
             got = {"sandbox": store_sandbox, "net": store_net, "usage": store_usage}[kind](db, machine_id, text)
             if got[0] is not None:
@@ -660,6 +887,15 @@ def _index_new(db, root, turns, on_change):
         # every connection with an entry within a day of what came in.
         OWN.attribute(db, span[0] - 86400, span[1] + 86400, pause=turns.pause)
         on_change("earned", "", span[0] - 86400, span[1] + 86400)
+    windows = [(span[0] - 86400, span[1] + 86400)] if span[0] is not None else []   # owners were decided that far around
+    if req_span[0] is not None:
+        windows.append(tuple(req_span))
+    if windows:     # only rows near what came in; after the owners are decided: a paid entry belongs to the Mac that earned it
+        try:
+            match_requests(db, windows, turns.pause)
+        except (sqlite3.Error, ValueError, TypeError, ArithmeticError, LookupError) as e:
+            # Matching is a convenience: a failure there must not stop the rest of the pass (alerts, spend, pushes).
+            print("request matching failed: %s: %s" % (type(e).__name__, e), file=sys.stderr, flush=True)
     if db.execute("SELECT 1 FROM acct_meta WHERE k = 'sandbox_owners'").fetchone() is None:
         # Once per ledger: place the Sandbox payments indexed before Sandbox attribution existed (no full rebuild needed).
         OWN.attribute_sandbox(db, pause=turns.pause)

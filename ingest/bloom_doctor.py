@@ -70,6 +70,21 @@ def checks(root, tokens_path, machines_path, port, now):
             else:
                 add({"ok": "PASS", "waiting": "INFO"}.get(g["state"], "WARN"), "Digest lines (optional)", g["detail"],
                     "Check BLOOM_DIGEST_URL, BLOOM_DIGEST_TZ and that secrets/digest_token holds the receiver's token.")
+            try:
+                import bloom_accounting_index as AX
+                rows = AX.request_energy_health(db, now)
+                for mid, n, m, rule in rows:
+                    add("PASS" if n else "INFO", "Request energy, Mac %s" % mid,
+                        "%d request rows in the last 24 h, %s matched to earnings%s" % (n, ("%d%%" % round(100 * m / n)) if n else "0%", (" (rule: %s)" % rule) if rule else ""),
+                        "")
+                if not rows:
+                    add("INFO", "Request energy", "no request rows in the last 24 h", "Rerun the client installer on each Mac so the sampler records requests, and check the Mac served a request.")
+                gave = AX.request_energy_gave_up(db, now)
+                add("INFO", "Request energy given up (7 days)",
+                    ", ".join("%s: %d" % kv for kv in sorted(gave.items())) if gave else "none",
+                    "no_entry: no paid entry was found for the request; ambiguous: more than one fit. A late entry or owner is matched when it arrives." if gave else "")
+            except sqlite3.Error:
+                add("INFO", "Request energy", "not available yet", "")
         except Exception as e:
             add("FAIL", "Settings readable", type(e).__name__, "The database may be damaged; see the previous check.")
         finally:

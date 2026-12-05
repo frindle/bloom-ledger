@@ -22,6 +22,10 @@ Every minute appends ONE row to ~/.darkbloom/power/power-log-YYYY-MM.csv (new fi
                           (proc_pid_rusage, the operator's own processes, no root) and per-client GPU time (ioreg
                           AGXDeviceUserClient), snapshotted each row (UsageProbe) and split into Darkbloom /
                           Sandbox / own / system, plus macmon's whole-CPU and whole-GPU energy for the row.
+    requests-YYYY-MM.csv  NOT in the power log either: power/requests-YYYY-MM.csv, one row per Darkbloom request
+                          (L.REQUEST_COLUMNS, L.RequestEnergy): the whole-system, GPU and above-idle joules of the macmon
+                          intervals the request ran in, split equally among the requests running in each interval.
+                          While a request runs, daemon-state.json is read and macmon sampled every 0.5 s (idle: 1 s).
 READ-ONLY toward Darkbloom: reads daemon-state.json, the sandbox status.json, lsof/ps/nettop; never calls the
 darkbloom CLI or writes provider.toml; ioreg and proc_pid_rusage only read counters. macmon missing/crashing never exits the loop: rows say power_ok=0
 note='power unavailable'; nettop missing leaves the byte columns "".
@@ -46,6 +50,10 @@ import bloom_power_lib as L  # noqa: E402
 
 POLL_S = 5.0
 ROW_S = 60.0
+FAST_S = 0.5           # state read + macmon interval while a request runs
+IDLE_S = 1.0           # state read while none runs (a one-second request is still seen)
+FAST_HOLD_S = 30.0     # macmon stays at the fast interval this long after the last request
+MACMON_FAST_MS, MACMON_SLOW_MS = 500, 1000
 MAX_DT = 5.0           # a gap between macmon samples longer than this is sleep/stall, not measured energy
 
 
@@ -61,13 +69,24 @@ def find_macmon():
     return None
 
 
+def macmon_interval(req, now):
+    """Fast macmon sampling while a request runs and for FAST_HOLD_S after, slow otherwise."""
+    fast = bool(req.current) or (req.last_active is not None and now - req.last_active < FAST_HOLD_S)
+    return MACMON_FAST_MS if fast else MACMON_SLOW_MS
+
+
+def next_window(win, now):
+    """The window after win: its first dt is then a real interval, measured from win's last sample."""
+    return Window(now, win.last_sample_ts)
+
+
 class Window:
     """Accumulates one row's worth of observations. Pure: no IO."""
 
-    def __init__(self, start_ts):
+    def __init__(self, start_ts, prev_sample_ts=None):
         self.start = start_ts
         self.samples = []            # (ts, watts, gpu)
-        self.last_sample_ts = None
+        self.last_sample_ts = prev_sample_ts     # the previous window's last sample: the first dt is then a real interval (only the process's very first sample counts 1 s)
         self.energy_ws = 0.0         # watt-seconds, trapezoid-free: watts * capped dt
         self.covered_s = 0.0
         self.polls = 0
@@ -158,7 +177,7 @@ class Window:
         if n:
             ws = [s[1] for s in self.samples]
             gs = [s[2] for s in self.samples if s[2] is not None]
-            r_avg, r_max = sum(ws) / n, max(ws)
+            r_avg, r_max = (self.energy_ws / self.covered_s if self.covered_s > 0 else sum(ws) / n), max(ws)
             gpu = round(100 * sum(gs) / len(gs), 1) if gs else ""
             wh = self.energy_ws / 3600.0
             power_ok = 1
@@ -261,6 +280,10 @@ class MacmonReader:
 
     def __init__(self, binary):
         self.binary = binary
+        self.interval_ms = MACMON_SLOW_MS     # the interval wanted
+        self.running_ms = None                # the interval the running macmon was started with
+        self.restart_now = False
+        self.lock = threading.Lock()          # interval_ms, running_ms, proc and restart_now change under it
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.proc = None
@@ -274,8 +297,11 @@ class MacmonReader:
         backoff = 5
         while not self.stop.is_set():
             try:
-                self.proc = subprocess.Popen([self.binary, "pipe", "-i", "1000"], stdout=subprocess.PIPE,
-                                             stderr=subprocess.DEVNULL, text=True)
+                with self.lock:          # the interval is read where the process is made: set_interval cannot slip between
+                    self.running_ms = self.interval_ms
+                    self.restart_now = False
+                    self.proc = subprocess.Popen([self.binary, "pipe", "-i", str(self.running_ms)], stdout=subprocess.PIPE,
+                                                 stderr=subprocess.DEVNULL, text=True)
                 for line in self.proc.stdout:
                     parsed = L.parse_macmon_line(line)
                     if parsed:
@@ -284,9 +310,24 @@ class MacmonReader:
                 self.proc.wait()
             except OSError:
                 pass
+            with self.lock:
+                again, self.restart_now = self.restart_now, False
+            if again:                    # set_interval asked for it: no backoff
+                continue
             if self.stop.wait(backoff):
                 break
             backoff = min(backoff * 2, 300)
+
+    def set_interval(self, ms):
+        """Run macmon at ms from now on. The running macmon is restarted only when it runs at another interval."""
+        with self.lock:
+            self.interval_ms = ms
+            try:
+                if self.proc is not None and self.proc.poll() is None and self.running_ms != ms and not self.restart_now:
+                    self.restart_now = True
+                    self.proc.terminate()
+            except OSError:
+                pass
 
     def drain(self):
         out = []
@@ -588,10 +629,41 @@ class UsageProbe:
         return out
 
 
-def sample_once(win, reader, sandbox_read=None, net=None):
-    now = time.time()
+def feed_power(win, reader):
+    """Move the macmon samples read since the last call into the minute window -> [(ts, system_w, gpu_w or None)]."""
+    out = []
     for ts, w, g, *parts in reader.drain():
         win.add_power(ts, w, g, parts[0] if parts else None)
+        out.append((ts, w, parts[0][1] if parts and parts[0] else None))
+    return out
+
+
+def request_step(req, samples, now):
+    """One look at daemon-state.json for the per-request energy; a failure here never costs a power row."""
+    if req is None:
+        return
+    try:
+        req.step(now, L.read_running_requests(L.HOME_DIR / "daemon-state.json", now), samples)
+    except Exception as e:  # noqa: BLE001
+        print(f"bloom-power-log: request energy failed: {type(e).__name__}", file=sys.stderr, flush=True)
+
+
+def write_request(row):
+    try:
+        L.append_request_row(L.HOME_DIR, row)
+    except OSError as e:
+        print(f"bloom-power-log: request row write failed: {e}", file=sys.stderr, flush=True)
+
+
+def fast_step(win, reader, req):
+    """The light look between two full polls: macmon samples and the running requests, nothing else."""
+    now = time.time()
+    request_step(req, feed_power(win, reader), now)
+
+
+def sample_once(win, reader, sandbox_read=None, net=None, req=None):
+    now = time.time()
+    samples = feed_power(win, reader)
     ds = L.read_daemon_state(L.HOME_DIR / "daemon-state.json", now)
     up = dbk_process_up(ds.get("pid"))
     if sandbox_read is None:
@@ -605,6 +677,10 @@ def sample_once(win, reader, sandbox_read=None, net=None):
         others = []
         win.notes.add(f"other-work probe failed: {type(e).__name__}")
     win.add_poll(up, ds, others, sandbox)
+    if req is not None:
+        req.other_work = any(not o.startswith(L.SYSTEM_HEAVY_TAG) for o in others)
+        req.sandbox = sandbox[0] > 0
+    request_step(req, samples, now)
     if net is not None:              # after probe_other_work: its ps run is what NetProbe classifies with
         try:
             net.sample(win, now, ds.get("pid"))
@@ -640,15 +716,16 @@ def main(argv=None):
     net = NetProbe(nettop)
     usage = UsageProbe()
     usage.prime()
+    req = L.RequestEnergy(write=write_request)
     prev = None
     try:
         if a.once:
             win = Window(time.time())
             end = time.time() + a.seconds
             while time.time() < end:
-                sample_once(win, reader, net=net)
+                sample_once(win, reader, net=net, req=req)
                 time.sleep(min(POLL_S, max(0.1, end - time.time())))
-            sample_once(win, reader, net=net)
+            sample_once(win, reader, net=net, req=req)
             row = win.row(time.time(), prev)
             row.update(usage.close_row(win.sandbox_jobs))
             if not a.no_write:
@@ -657,9 +734,15 @@ def main(argv=None):
             return 0
         win = Window(time.time())
         next_flush = (int(time.time() // ROW_S) + 1) * ROW_S
+        next_poll = 0.0
         while True:
-            time.sleep(POLL_S)
-            sample_once(win, reader, net=net)
+            reader.set_interval(macmon_interval(req, time.time()))
+            time.sleep(FAST_S if req.current else IDLE_S)
+            if time.time() >= next_poll:
+                sample_once(win, reader, net=net, req=req)
+                next_poll = time.time() + POLL_S
+            else:
+                fast_step(win, reader, req)
             now = time.time()
             if now >= next_flush:
                 row = win.row(now, prev)
@@ -669,9 +752,10 @@ def main(argv=None):
                 except OSError as e:
                     print(f"bloom-power-log: write failed: {e}", file=sys.stderr, flush=True)
                 prev = win.counters_last or prev
-                win = Window(now)
+                win = next_window(win, now)
                 next_flush = (int(now // ROW_S) + 1) * ROW_S
     finally:
+        req.flush()
         reader.close()
         nettop.close()
 
