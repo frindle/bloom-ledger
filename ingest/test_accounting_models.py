@@ -417,27 +417,52 @@ def test_requests_outside_metered_minutes_leave_the_row_estimated_or_mixed():
     assert by(MD.model_net(db, DAY, "2026-10-16", settings=S))["m4", "alpha"]["basis"] == "mixed"
 
 
+def build_random(rnd):
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    for d in range(3):
+        base = T0 + 86400 * d
+        for k in range(8):
+            wh = rnd.choice([0.0, 50.0, 200.0])
+            kind = rnd.choice(["idle", "gpu", "gpu", "other", "sbx", "gap"])
+            minute(db, base + 60 * k, wh=wh, tok=4 if kind in ("gpu", "sbx") else 0, other=int(kind == "other"),
+                   sbx=int(kind == "sbx"), ok=int(kind != "gap"))
+            if rnd.random() < 0.5:
+                earn(db, base + 60 * k + rnd.choice([1, 61]), 1000, rnd.choice(["a", "b"]), 4)
+            if rnd.random() < 0.5 and d != 1:      # day two stays an estimate
+                request(db, "r%d_%d" % (d, k), base + 60 * k + 2, 3600.0 * rnd.choice([0.0, 20.0, 40.0, 500.0]),
+                        model=rnd.choice(["a", "b", "c"]), dur=rnd.choice([10.0, 10.0, 100.0, 200.0]),
+                        flags=rnd.choice([None, None, "contended"]))
+    return db
+
+
 def test_no_row_goes_negative_across_estimated_measured_and_mixed_days():
     import random
-    rnd = random.Random(7)
-    for trial in range(40):
-        db = make()
-        db.execute(REQUEST_ENERGY)
-        for d in range(3):
-            base = T0 + 86400 * d
-            for k in range(8):
-                wh = rnd.choice([0.0, 50.0, 200.0])
-                kind = rnd.choice(["idle", "gpu", "gpu", "other", "sbx", "gap"])
-                minute(db, base + 60 * k, wh=wh, tok=4 if kind in ("gpu", "sbx") else 0, other=int(kind == "other"),
-                       sbx=int(kind == "sbx"), ok=int(kind != "gap"))
-                if rnd.random() < 0.5:
-                    earn(db, base + 60 * k + rnd.choice([1, 61]), 1000, rnd.choice(["a", "b"]), 4)
-                if rnd.random() < 0.5 and d != 1:      # day two stays an estimate
-                    request(db, "r%d_%d" % (d, k), base + 60 * k + 2, 3600.0 * rnd.choice([0.0, 20.0, 40.0]),
-                            model=rnd.choice(["a", "b", "c"]))
+    seeds = 300
+    for seed in range(seeds):
+        db = build_random(random.Random(seed))
         out = MD.model_net(db, DAY, "2026-10-17", settings=S)
         no_negative(out)
-        assert out["totals"]["wh"] == pytest.approx(sum(r[0] or 0 for r in db.execute("SELECT wh FROM power_minutes WHERE power_ok")))
+        assert all(r["minute_share"] is None or 0 <= r["minute_share"] <= 1 for r in out["rows"]), seed
+        assert out["totals"]["wh"] == pytest.approx(sum(r[0] or 0 for r in db.execute("SELECT wh FROM power_minutes WHERE power_ok"))), seed
+        assert out["totals"]["power_micro"] == pytest.approx(round(out["totals"]["wh"] * 100)), seed
+        # a model with no request row that day, none of whose payment minutes has a request start in it, keeps its estimate
+        for d in range(3):
+            day = "2026-10-%d" % (15 + d)
+            lo = utc(2026, 10, 15 + d, 0, 0)
+            reqs = db.execute("SELECT model, CAST(start_ts AS INTEGER) / 60 FROM request_energy WHERE start_ts >= ? AND start_ts < ?",
+                              (lo, lo + 86400)).fetchall()
+            starts = {mn for _m, mn in reqs}
+            with_req = {m for m, _mn in reqs}
+            measured_day = MD.model_net(db, day, day, settings=S)
+            plain = build_random(random.Random(seed))
+            plain.execute("DELETE FROM request_energy")
+            estimate = by(MD.model_net(plain, day, day, settings=S))
+            for model in ("a", "b"):
+                pays = {ts // 60 for (ts,) in db.execute("SELECT ts FROM earnings WHERE model = ? AND ts >= ? AND ts < ?", (model, lo, lo + 86400))}
+                if model in with_req or pays & starts or ("m4", model) not in estimate:
+                    continue
+                assert by(measured_day)["m4", model]["wh"] == pytest.approx(estimate["m4", model]["wh"]), (seed, day, model)
 
 
 def test_a_payment_in_an_own_work_minute_is_a_job_earning_and_the_minute_is_charged_to_it():
@@ -462,3 +487,165 @@ def test_idle_is_unpriced_on_a_measured_day_when_a_replaced_minute_was_unpriced(
     r = by(out)
     assert r["m4", "idle"]["power_micro"] is None and r["m4", "idle"]["net_micro"] is None
     assert r["m4", "alpha"]["power_micro"] is None and out["power_known"] is False
+
+
+def kinds_db(kind):
+    """One 100 Wh minute of the given kind with a 85 Wh request starting in it, and a quiet idle minute after it."""
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4 if kind in ("plain", "sbx") else 0, other=int(kind in ("own", "ownpay")), sbx=int(kind == "sbx"),
+           ok=int(kind != "gap"))
+    minute(db, T0 + 60, wh=10.0)
+    if kind in ("plain", "ownpay"):
+        earn(db, T0 + 5, 700, "alpha", 4)
+    request(db, "r1", T0 + 2, 3600.0 * 85)
+    return db
+
+
+@pytest.mark.parametrize("kind,charged", [("plain", 85.0), ("ownpay", 85.0), ("own", 0.0), ("sbx", 0.0), ("gap", 0.0)])
+def test_a_request_is_charged_only_from_a_minute_whose_energy_is_a_models_to_give(kind, charged):
+    db = kinds_db(kind)
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    got = r["m4", "alpha"]["wh"] if ("m4", "alpha") in r else 0.0
+    assert got == pytest.approx(charged)
+    assert got <= 100.0 + 1e-9
+    assert out["totals"]["wh"] == pytest.approx(10.0 if kind == "gap" else 110.0)
+    if charged == 0.0 and kind != "gap":     # the minute's energy stays where it was booked, once
+        assert r["m4", {"own": "other", "sbx": "sandbox"}[kind]]["wh"] == pytest.approx(100.0)
+
+
+def test_a_request_never_takes_more_than_its_minute_metered():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4)
+    earn(db, T0 + 5, 700, "alpha", 4)
+    request(db, "r1", T0 + 2, 3600.0 * 300)
+    request(db, "r2", T0 + 3, 3600.0 * 100, model="beta")
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "alpha"]["wh"] + r["m4", "beta"]["wh"] == pytest.approx(100.0)
+    assert r["m4", "alpha"]["power_micro"] + r["m4", "beta"]["power_micro"] == 10000
+    assert r["m4", "idle"]["wh"] == pytest.approx(0.0)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(75.0)
+
+
+def test_a_model_whose_requests_were_left_out_keeps_its_estimate_on_a_measured_day():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4)                       # alpha is measured here
+    minute(db, T0 + 120, wh=60.0, tok=4)                  # beta only has a contended request
+    minute(db, T0 + 180, wh=40.0, tok=4)                  # beta's payment with no request row at all
+    earn(db, T0 + 5, 700, "alpha", 4)
+    earn(db, T0 + 125, 500, "beta", 4)
+    earn(db, T0 + 185, 400, "beta", 4)
+    request(db, "a", T0 + 2, 3600.0 * 30)
+    request(db, "b", T0 + 122, 3600.0 * 9, model="beta", flags="contended")
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "beta"]["wh"] == pytest.approx(100.0) and r["m4", "beta"]["power_micro"] == 10000
+    assert r["m4", "beta"]["basis"] == "estimated" and r["m4", "beta"]["net_micro"] == 900 - 10000
+    assert r["m4", "alpha"]["wh"] == pytest.approx(30.0) and r["m4", "alpha"]["basis"] == "measured"
+    assert r["m4", "idle"]["wh"] == pytest.approx(70.0)
+    assert out["totals"]["wh"] == pytest.approx(200.0)
+    # a model that is measured on one day and only estimated on another is mixed
+    minute(db, T0 + 86400, wh=50.0, tok=4)
+    earn(db, T0 + 86400 + 5, 100, "beta", 4)
+    m = by(MD.model_net(db, DAY, "2026-10-16", settings=S))
+    assert m["m4", "beta"]["basis"] == "estimated"
+    request(db, "b2", T0 + 86400 + 2, 3600.0 * 5, model="beta")
+    m = by(MD.model_net(db, DAY, "2026-10-16", settings=S))
+    assert m["m4", "beta"]["basis"] == "mixed" and m["m4", "beta"]["wh"] == pytest.approx(105.0)
+
+
+def test_a_model_left_out_loses_only_the_minutes_the_measurement_took():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4)                       # alpha's request starts here, beta's payment lands here too
+    earn(db, T0 + 5, 700, "beta", 4)
+    request(db, "a", T0 + 2, 3600.0 * 80, model="alpha")
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(80.0) and r["m4", "beta"]["wh"] == pytest.approx(0.0)
+    assert r["m4", "idle"]["wh"] == pytest.approx(20.0)
+
+
+def test_a_request_that_runs_into_a_minute_without_a_reading_is_left_out_whole():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4)
+    minute(db, T0 + 60, wh=50.0, ok=0)
+    earn(db, T0 + 5, 700, "alpha", 4)
+    request(db, "long", T0 + 40, 3600.0 * 80, dur=50.0)   # ends in the gap minute
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "alpha"]["basis"] == "estimated" and r["m4", "alpha"]["wh"] == pytest.approx(100.0)
+    assert ("m4", "idle") not in r or r["m4", "idle"]["wh"] == pytest.approx(0.0)
+    minute(db, T0 + 120, wh=100.0, tok=4)                 # a request over two good minutes is measured
+    minute(db, T0 + 180, wh=20.0)
+    request(db, "ok", T0 + 130, 3600.0 * 30, model="beta", dur=70.0)
+    out = run(db)
+    no_negative(out)
+    assert by(out)["m4", "beta"]["wh"] == pytest.approx(30.0)
+
+
+def test_minute_share_stays_within_one_when_requests_overlap():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0, tok=4)
+    earn(db, T0 + 5, 700, "alpha", 4)
+    for k in range(5):
+        request(db, "r%d" % k, T0 + 2 + k, 3600.0 * 1, dur=55.0)    # five requests of 55 s inside one 60 s minute
+    out = run(db)
+    r = by(out)["m4", "alpha"]
+    assert 0 <= r["minute_share"] <= 1 and r["minutes"] > 1
+
+
+def test_a_payment_after_midnight_for_a_measured_request_is_not_charged_again():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    t = utc(2026, 10, 15, 23, 59)
+    minute(db, t, wh=100.0, tok=4)
+    minute(db, t + 60, wh=100.0, tok=4)                    # 00:00 on the 16th
+    earn(db, t + 61, 900, "alpha", 4)
+    db.execute("UPDATE earnings SET job_id = 'J1'")
+    request(db, "r1", t + 2, 3600.0 * 95)
+    db.execute("UPDATE request_energy SET job_id = 'J1'")
+    out = MD.model_net(db, DAY, "2026-10-16", settings=S)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(95.0) and r["m4", "alpha"]["earned_micro"] == 900
+    assert out["totals"]["wh"] == pytest.approx(200.0) and out["totals"]["power_micro"] == 20000
+    # the second day alone: the payment's minute is not the model's, the request was charged on the first day
+    out2 = MD.model_net(db, "2026-10-16", "2026-10-16", settings=S)
+    r2 = by(out2)
+    assert r2["m4", "alpha"]["wh"] == pytest.approx(0.0) and r2["m4", "alpha"]["earned_micro"] == 900
+    assert out2["totals"]["wh"] == pytest.approx(100.0)
+    assert r2["m4", "unattributed"]["wh"] == pytest.approx(100.0)
+
+
+def test_a_payment_in_the_next_month_for_a_measured_request_is_not_charged_again():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    t = utc(2026, 10, 31, 23, 59)
+    minute(db, t, wh=100.0, tok=4)
+    minute(db, t + 60, wh=100.0, tok=4)                    # 00:00 on 1 November
+    earn(db, t + 61, 900, "alpha", 4)
+    db.execute("UPDATE earnings SET job_id = 'J1'")
+    request(db, "r1", t + 2, 3600.0 * 95)
+    db.execute("UPDATE request_energy SET job_id = 'J1'")
+    oct_ = MD.model_net(db, "2026-10-01", "2026-10-31", settings=S)
+    nov = MD.model_net(db, "2026-11-01", "2026-11-30", settings=S)
+    assert by(oct_)["m4", "alpha"]["wh"] == pytest.approx(95.0)
+    assert by(nov)["m4", "alpha"]["wh"] == pytest.approx(0.0) and by(nov)["m4", "alpha"]["earned_micro"] == 900
+    assert oct_["totals"]["wh"] + nov["totals"]["wh"] == pytest.approx(200.0)
+    assert oct_["totals"]["power_micro"] + nov["totals"]["power_micro"] == 20000
+    # a request that was not measured (a gap in its minute) is still estimated against its payment
+    db.execute("UPDATE power_minutes SET power_ok = 0 WHERE ts = ?", (t,))
+    nov = MD.model_net(db, "2026-11-01", "2026-11-30", settings=S)
+    assert by(nov)["m4", "alpha"]["wh"] == pytest.approx(100.0)
