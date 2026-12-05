@@ -109,7 +109,8 @@ def _requests(rows, good, d_lo, d_hi):
     """(ok, measured) for request rows (Mac, model, start, end, joules, flagged), looking at UTC days d_lo..d_hi.
 
     good is {Mac: {minute with a good reading}} covering those days. A request is left out when it is contended,
-    partial or sandbox (the Sandbox VM's load is in its energy), has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
+    partial or sandbox (the Sandbox VM's load is in its energy), is tied by job id only to job payments of another model
+    on the same Mac (the flag _REQUESTS_MAC_SQL sets), has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
     its model unmeasured on every day it touches. ok lists the others: (Mac, model, day, start, end, first minute, last
     minute, Wh); measured is the set of (Mac, model, day) with at least one ok request and none left out (judged by the
     requests alone: _settle also asks for the payments)."""

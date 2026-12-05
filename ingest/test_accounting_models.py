@@ -1114,6 +1114,44 @@ def check_sum(parts, whole, ctx):
             assert acc.get((lab, f), 0) == pytest.approx(w[lab][f] if lab in w else 0, abs=1e-4), (ctx, lab, f)
 
 
+def _other_model_tie(pay, req_machine="m4"):
+    """Mac m4, two good minutes; alpha's request of 50 Wh (job J1) and one payment of beta's on J1 described by `pay` (kwargs
+    of earn). Returns the report rows by (Mac, label)."""
+    db = make()
+    for mac in ("m4", "m5"):
+        minute(db, T0, wh=100.0, tok=0, machine=mac)
+        minute(db, T0 + 60, wh=100.0, tok=0, machine=mac)
+    request(db, "r1", T0 + 2, 3600.0 * 50, model="alpha", machine=req_machine, job="J1")
+    earn(db, T0 + 65, 900, "beta", 0, job="J1", **pay)
+    return by(run(db))
+
+
+@pytest.mark.parametrize("kind", ["sandbox", "base"])
+def test_a_sandbox_or_base_payment_of_another_model_does_not_leave_the_request_out(kind):
+    r = _other_model_tie({"kind": kind})
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0)
+
+
+@pytest.mark.parametrize("kind", ["job", None])
+def test_a_job_payment_of_another_model_on_the_same_mac_leaves_the_request_out(kind):
+    r = _other_model_tie({"kind": kind})
+    assert ("m4", "alpha") not in r and r["m4", "beta"]["basis"] == "estimated"
+    assert sum(v["wh"] for k, v in r.items() if k[0] == "m4") == pytest.approx(200.0)      # nothing measured, all estimated
+
+
+def test_a_payment_of_another_model_on_another_mac_does_not_leave_the_request_out():
+    for pay in ({"machine": "m5"}, {"machine": "m5", "owner": "m5"}):
+        r = _other_model_tie(pay)
+        assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0), pay
+
+
+def test_the_other_model_rule_reads_the_owner_before_the_uploader():
+    r = _other_model_tie({"machine": "m5", "owner": "m4"})        # uploaded by m5, owned by m4: this Mac's payment
+    assert ("m4", "alpha") not in r
+    r = _other_model_tie({"machine": "m4", "owner": "m5"})        # uploaded by m4, owned by m5: the other Mac's payment
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(50.0)
+
+
 def fleet(rnd):
     """Two Macs over 30 hours from 20:00 on 30 October: gaps, Sandbox minutes, requests of 3 s to 5 min (with another
     model or none, flagged, with a duplicate row for the job or on the other Mac) tied to payments that land from a second to
@@ -1232,11 +1270,18 @@ def prop_oracle(db):
     measured, and the payment keys (Mac, model, day) with a payment whose own request was measured (so never estimated)."""
     good = set(db.execute("SELECT machine_id, ts / 60 FROM power_minutes WHERE power_ok"))
     status, req_wh, tied = {}, {}, {}
+    job_models = {}                                    # (Mac, job id) -> the models of its job payments on that Mac
+    for m, model, job in db.execute("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), job_id"
+                                    " FROM earnings WHERE COALESCE(kind, 'job') NOT IN ('sandbox', 'base') AND job_id IS NOT NULL"):
+        job_models.setdefault((m, job), set()).add(model)
     for m, model, st, en, joules, flags, job in db.execute(
             "SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j, flags, job_id FROM request_energy"):
         first = int(st // 60)
         last = max(first, math.ceil(en / 60) - 1)
+        # tied by job id only to job payments of this Mac that are all of other models
+        theirs = job_models.get((m, job), set()) if job is not None else set()
         left_out = (bool({"contended", "partial", "sandbox"} & set((flags or "").split(","))) or joules is None or joules < 0
+                    or (bool(theirs) and model not in theirs)
                     or first // 1440 != last // 1440 or any((m, k) not in good for k in range(first, last + 1)))
         for d in range(first // 1440, last // 1440 + 1):
             status[(m, model, d)] = not left_out and status.get((m, model, d), True)
