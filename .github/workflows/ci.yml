@@ -12,9 +12,6 @@ jobs:
     container: python:3.12
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - run: pip install pytest playwright && playwright install --with-deps chromium
       - run: PYTHONPATH=lib python -m pytest ingest -q
       - run: PYTHONPATH=lib python -m pytest lib -q
@@ -46,9 +43,6 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - name: start the compose stack
         run: |
           docker compose up -d --build
