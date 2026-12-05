@@ -167,7 +167,7 @@ def test_residency_change_ignored_when_autopilot_is_not_in_control_or_after_a_re
     J.record(c, MID, snap("shadow", active=False, resident=("m1",)), T0)
     J.record(c, MID, snap("shadow", active=False, resident=("m9",)), T0 + 60)   # the owner loaded it
     J.record(c, MID, snap("active", resident=("m5",), boot="2026-12-01T00:00:00Z"), T0 + 120)   # the daemon restarted
-    assert [r for r in rows(c) if r["kind"] == "residency"] == []
+    assert [(r["reason"], r["loaded"], r["unloaded"]) for r in rows(c) if r["kind"] == "residency"] == [("restart", [], ["m9"])]   # only the restart
 
 
 def test_partial_autopilot_fields_do_not_raise_or_erase_state():
@@ -340,7 +340,7 @@ def test_post_then_read_back_through_the_server(web):  # noqa: F811
 # ---- fix round 1 ---------------------------------------------------------------------------------------------------
 
 def residency(c):
-    return [r for r in rows(c) if r["kind"] == "residency"]
+    return [r for r in rows(c) if r["kind"] == "residency" and r["reason"] != "restart"]
 
 
 def earn_as(c, ts, micro, model="m2", owner=None, source=MID, n=[0]):
@@ -969,3 +969,115 @@ def test_an_operation_after_a_restart_has_no_known_list_before_it():
     o = op(id="op8", to=["m2"], result="succeeded", started_at=iso(T0 + 100), finished_at=iso(T0 + 160))
     J.record(c, MID, snap("transitioning", resident=("m1",), op=o, boot=BOOT2), T0 + 200)
     assert [x for x in rows(c) if x["kind"] == "operation"][0]["was"] is None
+
+
+# restart rows, the reason a row has no verdict, slow clocks and an empty list before an operation
+
+D = 86400
+
+
+def _new_models(c, now, rid_kind="residency"):
+    v = J.view(c, now, [MID], {}, None, 400)
+    return [(r["at"], r["reason"], r["check"]) for r in sorted(v["journal"], key=lambda r: r["at"]) if r["kind"] == rid_kind]
+
+
+def test_a_restart_ends_what_an_earlier_load_earned_so_the_old_load_is_not_credited_with_a_later_one():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2")), T0 + 60)            # m2 loaded on day 0
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT2), T0 + 10 * D)   # restarted on day 10: m2 is gone
+    J.record(c, MID, snap("active", resident=("m1", "m2"), boot=BOOT2), T0 + 10 * D + 60)   # reloaded
+    earn(c, T0 + 12 * D, 700, model="m2")
+    earn(c, T0 + 13 * D, 1, model="m9")
+    res = [r for r in rows(c) if r["kind"] == "residency"]
+    assert [(r["reason"], r["loaded"], r["unloaded"]) for r in res] == [(None, ["m2"], []), ("restart", [], ["m1", "m2"]), (None, ["m2"], [])]
+    assert [r["uncertain"] for r in res] == [False, True, False]   # the restart came after a ten day silence
+    first, restart, second = [x[2] for x in _new_models(c, T0 + 14 * D)]
+    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D
+    assert second["new_models"][0]["earned_micro"] == 700
+    assert restart["reason"] == "restart" and restart["verdict"] == "unknown" and restart["new_models"] == []
+    assert J._summary([J._row(r) for r in c.execute("SELECT " + ", ".join(J.COLS) + " FROM autopilot_journal")], {}, T0 + 14 * D)["changes_30d"] == 2
+
+
+def test_a_restart_with_no_known_list_before_it_still_ends_every_earlier_load():
+    c = db()
+    J.record(c, MID, snap("active", resident=None), T0)                            # the list was never known
+    c.execute("INSERT INTO autopilot_journal (machine_id, at, kind, loaded) VALUES (?,?,?,?)", (MID, T0 + 60, "residency", '["m2"]'))
+    c.commit()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT2), T0 + 10 * D)
+    restart = [r for r in rows(c) if r["reason"] == "restart"]
+    assert len(restart) == 1 and restart[0]["unloaded"] == []
+    earn(c, T0 + 12 * D, 700, model="m2")
+    earn(c, T0 + 13 * D, 1, model="m9")
+    first = _new_models(c, T0 + 14 * D)[0][2]
+    assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D
+
+
+def test_no_restart_row_for_a_first_post_the_same_boot_or_a_known_empty_list():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=()), T0 + 60)
+    J.record(c, MID, snap("active", resident=(), boot=BOOT2), T0 + 120)             # restarted, but nothing was loaded
+    assert not [r for r in rows(c) if r["reason"] == "restart"]
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), boot=BOOT2), T0)
+    assert [r for r in rows(c) if r["kind"] == "residency"] == []
+
+
+def test_the_reason_a_row_has_no_verdict_is_named():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m2")), T0 + 20 * 60)           # a gap of 20 minutes
+    earn(c, T0 + 2 * H, 5)
+    gap = [x[2] for x in _new_models(c, T0 + 30 * H)][0]
+    assert gap["reason"] == "gap" and gap["uncertain"] is True and gap["verdict"] == "unknown"
+    c = db()
+    _unseen_op(c, None, ["m2"])
+    earn(c, T0 + 2 * H, 5)
+    c.commit()
+    v = J.view(c, T0 + 30 * H, [MID], {})
+    assert [r["check"]["reason"] for r in v["journal"] if r["kind"] == "operation"] == ["prior_unknown"]
+    c = db()
+    _unseen_op(c, ("m1",), ["m2"])
+    earn(c, T0 + 2 * H, 5)
+    v = J.view(c, T0 + 30 * H, [MID], {})
+    assert [r["check"]["reason"] for r in v["journal"] if r["kind"] == "operation"] == [None]
+
+
+def test_page_names_each_reason_and_has_a_neutral_text_for_rows_without_one():
+    import bloom_autopilot_page as PG
+    html = PG.page()
+    for text in ("a gap between two posts", "What was loaded before this operation is not known", "The provider restarted", "No verdict for this change"):
+        assert text in html
+
+
+def test_a_slow_mac_clock_does_not_shorten_the_gap():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 - 200), T0)                # the Mac's clock runs 200 s behind
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 200), T0 + 400)          # 400 s later on both clocks
+    assert residency(c)[0]["uncertain"] is True
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 - 200), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 - 200 + 60), T0 + 60)
+    assert residency(c)[0]["uncertain"] is False
+
+
+def test_an_empty_list_before_an_operation_is_known_not_unknown():
+    c = db()
+    _unseen_op(c, (), ["m2"])
+    assert [x for x in rows(c) if x["kind"] == "operation"][0]["was"] == []
+    earn(c, T0 + 300, 9_000, model="m2")
+    earn(c, T0 + 9 * H, 1, model="m9")
+    v = J.view(c, T0 + 10 * H, [MID], {})
+    o = [x for x in v["journal"] if x["kind"] == "operation"][0]["check"]
+    assert o["reason"] is None and o["verdict"] == "earned"
+
+
+def test_overlapping_intervals_of_a_model_get_the_same_sums_as_one_scan_each():
+    c = db()
+    for i in range(200):
+        earn(c, T0 + i * 977, 3 + i % 7, model="m%d" % (i % 2), mac=MID if i % 5 else None)
+    c.commit()
+    specs = [("m0", T0 + a * 1000, T0 + b * 1000) for a, b in ((0, 100), (50, 150), (50, 100), (120, 170), (0, 170), (170, 171), (9, 9))] + \
+            [("m1", T0 + 20_000, T0 + 90_000), ("m1", T0 + 20_000, T0 + 190_000), ("m3", T0, T0 + 10)]
+    assert J._model_sums(c, MID, specs) == {i: v for i, v in J._piece_sums(c, MID, specs).items() if specs[i][2] > specs[i][1]}

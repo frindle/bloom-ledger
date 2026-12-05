@@ -39,6 +39,7 @@ function opText(r){
 }
 function what(r){
   if (r.kind === "phase") return "Phase " + (r.phase_from ? r.phase_from + " to " : "now ") + r.phase_to;
+  if (r.kind === "residency" && r.reason === "restart") return "Provider restarted" + (r.unloaded.length ? " (was loaded: " + names(r.unloaded) + ")" : "");
   if (r.kind === "residency") return "Models changed between two posts (loaded: " + names(r.loaded) + "; unloaded: " + names(r.unloaded) + ")" + (r.uncertain ? ". The time is not known: more than a few minutes passed between the two posts" : "");
   return opText(r);
 }
@@ -51,7 +52,7 @@ function detail(c){
     if (w.before_micro == null) return;
     bits.push(w.hours + " h after " + usd(w.after_micro) + " vs " + usd(w.before_micro) + " before" + (w.over ? "" : " (pending)"));
   });
-  if (c.uncertain) bits.push("The change time is not known (a gap between two posts), so no verdict");
+  if (c.uncertain || c.reason) bits.push({gap: "The change time is not known (a gap between two posts), so no verdict", prior_unknown: "What was loaded before this operation is not known, so which of its models are new is not known and there is no verdict", restart: "The provider restarted, so everything it had loaded was unloaded. No verdict"}[c.reason] || "No verdict for this change");
   var e = c.expect;
   if (e.old_micro_per_day != null || e.new_micro_per_day != null) bits.push("network median a day: old " + usd(e.old_micro_per_day) + ", new " + usd(e.new_micro_per_day));
   return bits.join(". ") + (bits.length ? "." : "");

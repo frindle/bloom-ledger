@@ -7,6 +7,8 @@ writes one row per change:
 - phase:      the Autopilot phase changed (off, waiting, shadow, active, transitioning, recovering, paused).
 - operation:  one Autopilot operation, from its start to its end. A repeated post of the same operation updates its row: it is
               told apart by the operation's own id, else by (kind, started time).
+- restart:    the provider restarted (its start time changed): a residency row with reason "restart" that unloads what was loaded
+              before, so no earlier load is counted as resident past the restart. It has no verdict.
 - residency:  the Mac's resident models changed while Autopilot was in control and no open operation was seen, so it happened
               between two posts. A change seen with an operation that is not finished yet is added to that operation's row.
 
@@ -19,6 +21,7 @@ Times: a change is stamped with the Mac's own clock (the post's `sent_at`, kept 
 the arrival time. A post whose `sent_at` is not after the last accepted one is ignored (a late or repeated post). When more than
 UNCERTAIN_GAP_S passed since the previous post, or the Mac's clock is not believable, the change happened somewhere inside the
 gap: the row is marked `uncertain` and its verdict is "unknown"."""
+import bisect
 import datetime as dt
 import json
 import sqlite3
@@ -195,6 +198,12 @@ def record(db, machine_id, snap, now):
             db.execute("UPDATE autopilot_journal SET uncertain = CASE WHEN finished_at IS NULL AND ? THEN 1 ELSE uncertain END,"
                        " finished_at = COALESCE(finished_at, ?) WHERE machine_id = ? AND op_key = ?",
                        (1 if uncertain else 0, closing, machine_id, closed))
+        if last and boot is not None and last_boot is not None and boot != last_boot and last_res != []:
+            # the provider restarted: whatever it had loaded is gone. Without this row a model loaded before the restart would look
+            # resident until now, and a later reload of it would credit the old load. The old list may not be known: the row then
+            # ends every earlier residency all the same.
+            db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, reason, unloaded, uncertain) VALUES (?,?,?,?,?,?)",
+                       (machine_id, t, "residency", "restart", _j(sorted(last_res or [])), 1 if uncertain else 0))
         if resident is not None and last_res is not None and boot == last_boot and set(resident) != set(last_res) and (
                 ap.get("active") is True or phase in ACTIVE_PHASES or last_phase in ACTIVE_PHASES):
             loaded, unloaded = sorted(set(resident) - set(last_res)), sorted(set(last_res) - set(resident))
@@ -271,6 +280,11 @@ def change_of(row):
     return when, new, old
 
 
+def is_restart(row):
+    """A residency row written because the provider restarted (a new boot): everything it had loaded is gone."""
+    return row["kind"] == "residency" and row.get("reason") == "restart"
+
+
 def _window_sums(db, mid, specs):
     """{position: inference micro-USD this Mac earned in [lo, hi)} for specs [(lo, hi)], in one query per CHUNK intervals. Base and
     Sandbox pay do not depend on the model, so they are left out. A Mac's earnings are the rows the ledger matched to it (the
@@ -288,7 +302,7 @@ def _window_sums(db, mid, specs):
     return out
 
 
-def _model_sums(db, mid, specs):
+def _piece_sums(db, mid, specs):
     """{position: (credited, unattributed)} micro-USD of one model in [lo, hi) for specs [(model, lo, hi)]. Credited counts only the
     rows the ledger says this Mac owns; a row with no owner that this Mac uploaded is only "unattributed" (it may be this Mac's, so
     a zero credit then is not a finding), and a row of another Mac counts for nothing."""
@@ -304,6 +318,39 @@ def _model_sums(db, mid, specs):
                 " FROM w LEFT JOIN earnings e ON e.model = w.model AND e.ts >= w.lo AND e.ts < w.hi"
                 " AND (e.owner_machine = ? OR (e.owner_machine IS NULL AND e.source_machine = ?)) GROUP BY w.k", args + [mid, mid, mid]):
             out[k] = (cred, una)
+    return out
+
+
+def _model_sums(db, mid, specs):
+    """The same as _piece_sums, but intervals of one model that overlap (a model loaded again and again and never unloaded gives
+    intervals that all run to now) are cut at each other's ends into pieces that do not overlap, each piece is summed once, and an
+    interval is the sum of its pieces."""
+    live = [(i,) + s for i, s in enumerate(specs) if s[2] > s[1]]
+    cuts = {}
+    for _i, m, lo, hi in live:
+        cuts.setdefault(m, set()).update((lo, hi))
+    cuts = {m: sorted(b) for m, b in cuts.items()}
+    pieces, pos = [], {}
+    for _i, m, lo, hi in live:
+        b = cuts[m]
+        j = bisect.bisect_left(b, lo)
+        while b[j] < hi:
+            if (m, b[j]) not in pos:
+                pos[m, b[j]] = len(pieces)
+                pieces.append((m, b[j], b[j + 1]))
+            j += 1
+    sums = _piece_sums(db, mid, pieces)
+    out = {}
+    for i, m, lo, hi in live:
+        b = cuts[m]
+        j = bisect.bisect_left(b, lo)
+        cred = una = 0
+        while b[j] < hi:
+            c, u = sums.get(pos[m, b[j]], (0, 0))
+            cred += c
+            una += u
+            j += 1
+        out[i] = (cred, una)
     return out
 
 
@@ -346,24 +393,29 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
       window, or part of what the model earned is not matched to a Mac, or the change time is not known) or "nothing yet"
       (the window is over and they earned nothing). A change that only unloaded models has no new model to credit: its verdict
       reads the Mac's own earnings in the short window after it against the same time before it (`basis` "mac"): more is
-      "earned", the same or less "nothing yet". That is a comparison of two stretches of time, not proof that the unload paid."""
+      "earned", the same or less "nothing yet". That is a comparison of two stretches of time, not proof that the unload paid.
+    - reason: why a row has no verdict when it is `uncertain`: "gap" (the change time is not known), "prior_unknown" (what was
+      loaded before the operation is not known) or "restart" (the provider restarted); None for a row that is judged."""
     through, latest = data if data is not None else _data(db, [mid])
     have = mid in latest and through is not None
-    changes = []
+    changes, restarts = [], []
     for r in sorted(rows, key=lambda x: (x["at"], x["id"])):
+        if is_restart(r):   # every model was unloaded: it ends the time each earlier load stayed resident, and has no verdict
+            restarts.append((r["id"], r["at"]))
+            continue
         when, new, old = change_of(r)
         if when is not None and (new or old):
             # an operation whose change was not seen and that cannot say what was loaded before it: which of its target models are
             # new is not known, so it is never judged "earned"
             guess = r["kind"] == "operation" and not (r["loaded"] or r["unloaded"]) and bool(new) and r.get("was") is None
-            changes.append((r["id"], when, new, old, bool(r.get("uncertain")) or guess))
-    if not changes:
+            changes.append((r["id"], when, new, old, bool(r.get("uncertain")) or guess, "gap" if r.get("uncertain") else "prior_unknown" if guess else None))
+    if not changes and not restarts:
         return {}
     ends, wpos, mpos = {}, {}, {}
     wspecs, mspecs = [], []
-    for rid, when, new, _old, _unc in changes:
-        for m in new:   # resident until a later change unloaded it
-            ends[rid, m] = min(min((w for _i, w, _n, o, _u in changes if w > when and m in o), default=now), now)
+    for rid, when, new, _old, _unc, _why in changes:
+        for m in new:   # resident until a later change unloaded it, or the provider restarted
+            ends[rid, m] = min(min([w for _i, w, _n, o, _u, _y in changes if w > when and m in o] + [w for _i, w in restarts if w > when], default=now), now)
             mpos[rid, m] = len(mspecs)
             mspecs.append((m, when, ends[rid, m]))
         for h in (SHORT_H, LONG_H):
@@ -375,7 +427,7 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
     wsum = _window_sums(db, mid, wspecs) if have and wspecs else {}
     msum = _model_sums(db, mid, mspecs) if have and mspecs else {}
     out = {}
-    for rid, when, new, old, unc in changes:
+    for rid, when, new, old, unc, why in changes:
         wins = {}
         for h in (SHORT_H, LONG_H):
             end_w = when + h * 3600
@@ -415,11 +467,18 @@ def check(db, mid, rows, now, data=None, net=None, chip=None):
             verdict = "unknown"
         else:
             verdict = "earned" if wins["%dh" % SHORT_H]["delta_micro"] > 0 else "nothing yet"
-        out[rid] = {"at": when, "new_models": per, "old_models": old, "basis": basis, "uncertain": unc, "model_earned_micro":
+        out[rid] = {"at": when, "new_models": per, "old_models": old, "basis": basis, "uncertain": unc, "reason": why, "model_earned_micro":
                     earned if per and have else None, "windows": wins,
                     "expect": {"old_micro_per_day": _rate(net, chip, old), "new_micro_per_day": _rate(net, chip, new),
                                "basis": "network median now, this Mac's chip"},
                     "verdict": verdict, "estimated": True}
+    for rid, when in restarts:
+        windows = {"%dh" % h: {"hours": h, "over": False, "pending": True, "before_micro": None, "after_micro": None, "delta_micro": None}
+                   for h in (SHORT_H, LONG_H)}
+        out[rid] = {"at": when, "new_models": [], "old_models": [], "basis": "mac", "uncertain": True, "reason": "restart",
+                    "model_earned_micro": None, "windows": windows,
+                    "expect": {"old_micro_per_day": None, "new_micro_per_day": None, "basis": "network median now, this Mac's chip"},
+                    "verdict": "unknown", "estimated": True}
     return out
 
 
@@ -453,7 +512,7 @@ def _summary(rows, checks, now):
     out = {}
     for label, days in (("7d", 7), ("30d", 30)):
         cut = now - days * DAY_S
-        mine = [r for r in rows if r["kind"] in ("operation", "residency") and r["at"] >= cut]
+        mine = [r for r in rows if r["kind"] in ("operation", "residency") and not is_restart(r) and r["at"] >= cut]
         judged = [r for r in mine if (checks.get(r["id"]) or {}).get("windows", {}).get("%dh" % SHORT_H, {}).get("over")]
         out["changes_" + label] = len(mine)
         out["judged_" + label] = len(judged)
