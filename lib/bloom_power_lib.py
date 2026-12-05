@@ -1369,3 +1369,211 @@ def matching_qa(rows, cls, paid_entries, windows, tol_s=EARN_TOL_S):
     qa["network_unpaid_minutes"] = sum(1 for x in cls if x["cls"] == "network_unpaid")
     qa["both_minutes"] = sum(1 for x in cls if x["cls"] == "both")
     return qa
+
+
+# ---------------------------------------------------------------- per-request energy
+# Measured energy of every Darkbloom request (2026-12-04), so each model's running power can be set against what it
+# earns. The sampler follows daemon-state.json's running_requests ({ref, model, elapsed_seconds, output_tokens, ...}) and
+# credits each macmon interval (watts x dt) to the requests running in it, split equally. Rows go to the sidecar
+# power/requests-YYYY-MM.csv, one row when a request is no longer running.
+#   energy_j  whole-system joules of the intervals the request was running, split equally among the requests running
+#   incr_j    the part above the idle baseline (median system watts of the last 10 minutes of samples with no running
+#             request, no load transition and no operator work); blank until a baseline is known
+#   gpu_j     the same split for macmon's gpu_power
+#   flags     comma list of: partial (energy misses part of the request: seen first when already running, a gap longer
+#             than MAX_DT, or the sampler or daemon state stopped), short (seen in one daemon-state read only),
+#             contended (the operator's own work, other_work, ran during it)
+REQUEST_COLUMNS = ["ref", "model", "start_ts", "end_ts", "output_tokens", "energy_j", "incr_j", "gpu_j", "samples",
+                   "max_concurrency", "flags"]
+REQUEST_BRIDGE = "requests-{month}.csv"          # power dir
+REQUEST_MAX_DT_S = 5.0                           # a longer gap between two macmon samples is sleep/stall: not credited
+REQUEST_BASELINE_S = 600.0                       # idle baseline window
+REQUEST_FORGET_S = 600.0                         # finished refs are remembered this long (a ref that returns is ignored)
+REQUEST_PARTIAL_ELAPSED_S = 3.0                  # first seen already running longer than this: its start was missed
+REQUEST_STATE_MAX_AGE_S = 15.0                   # daemon-state.json older than this says nothing about what is running
+REQUEST_FLAGS = ("partial", "short", "contended")
+
+
+def read_running_requests(path, now, max_age_s=REQUEST_STATE_MAX_AGE_S):
+    """daemon-state.json -> {"ok", "written_at", "running": [{ref, model, elapsed, tokens}], "load_transition"}.
+    ok=False when missing, corrupt or older than max_age_s (running is then []). Entries without a string ref or a
+    number elapsed_seconds are skipped. Never raises."""
+    out = {"ok": False, "written_at": None, "running": [], "load_transition": False}
+    try:
+        d = json.loads(Path(path).read_text())
+        wa = d["written_at"]
+        if isinstance(wa, bool) or not isinstance(wa, (int, float)) or now - wa > max_age_s:
+            return out
+    except (OSError, ValueError, KeyError, TypeError):
+        return out
+    out["ok"], out["written_at"] = True, float(wa)
+    out["load_transition"] = bool(d.get("load_transition_active"))
+    rr = d.get("running_requests")
+    for e in rr if isinstance(rr, list) else []:
+        try:
+            ref, el, tok = e["ref"], e["elapsed_seconds"], e.get("output_tokens")
+            if not isinstance(ref, str) or not ref or isinstance(el, bool) or not isinstance(el, (int, float)) or el < 0:
+                continue
+            m = e.get("model")
+            out["running"].append({"ref": ref[:64], "model": m[:200] if isinstance(m, str) else "",
+                                   "elapsed": float(el),
+                                   "tokens": tok if isinstance(tok, int) and not isinstance(tok, bool) and tok >= 0 else None})
+        except (KeyError, TypeError, AttributeError):
+            continue
+    return out
+
+
+def request_row_path(base, end_ts):
+    return Path(base) / POWER_DIRNAME / REQUEST_BRIDGE.format(month=utc_iso(end_ts)[:7])
+
+
+def append_request_row(base, row):
+    """Append one finished request to power/requests-YYYY-MM.csv (the month of its end). Raises OSError."""
+    append_csv_row(request_row_path(base, row["end_ts"]), REQUEST_COLUMNS, row)
+
+
+class RequestEnergy:
+    """Follows running requests and their energy. Pure apart from the write callback (called with each finished row).
+
+    step(now, state, samples): state is read_running_requests' answer, samples [(ts, system_w, gpu_w or None)] the
+    macmon samples since the last step. A request is credited the samples between its start and the step that no longer
+    lists it; the request's own sight times come from written_at. Memory is bounded: running requests plus finished
+    refs of the last REQUEST_FORGET_S."""
+
+    def __init__(self, write=None, max_dt=REQUEST_MAX_DT_S, baseline_s=REQUEST_BASELINE_S, forget_s=REQUEST_FORGET_S,
+                 partial_elapsed_s=REQUEST_PARTIAL_ELAPSED_S):
+        self.write = write
+        self.max_dt, self.baseline_s, self.forget_s = max_dt, baseline_s, forget_s
+        self.partial_elapsed_s = partial_elapsed_s
+        self.active = {}             # ref -> request being followed
+        self.current = set()         # refs listed by the latest state
+        self.done = {}               # ref -> end time of a request already written
+        self.base = []               # (ts, watts) idle samples of the last baseline_s seconds
+        self._median = (None, None)  # (len/last ts key, value)
+        self.other_work = False      # the operator's own work is running (set by the sampler's poll)
+        self.load_transition = False
+        self.prev_ts = None          # time of the previous macmon sample
+        self.last_written_at = None
+        self.last_active = None      # time of the latest step that had a running request
+
+    # -------------------------------------------------------------- baseline
+    def baseline(self):
+        """Median system watts of the idle samples kept, or None when there are none."""
+        key = (len(self.base), self.base[-1][0] if self.base else None)
+        if self._median[0] != key:
+            ws = sorted(w for _t, w in self.base)
+            self._median = (key, (ws[len(ws) // 2] if len(ws) % 2 else (ws[len(ws) // 2 - 1] + ws[len(ws) // 2]) / 2) if ws else None)
+        return self._median[1]
+
+    def _idle_sample(self, ts, w):
+        self.base.append((ts, w))
+        cut = ts - self.baseline_s
+        i = 0
+        while i < len(self.base) and self.base[i][0] < cut:
+            i += 1
+        if i:
+            del self.base[:i]
+
+    # -------------------------------------------------------------- following
+    def _observe(self, state):
+        wa = state["written_at"]
+        for e in state["running"]:
+            ref = e["ref"]
+            if ref in self.done:
+                continue
+            r = self.active.get(ref)
+            start = wa - e["elapsed"]
+            if r is None:
+                r = self.active[ref] = {"ref": ref, "model": e["model"], "start": start, "last": wa, "tokens": e["tokens"],
+                                        "seen": 0, "energy": None, "incr": None, "gpu": None, "samples": 0, "maxc": len(state["running"]),
+                                        "flags": set()}
+                if e["elapsed"] > self.partial_elapsed_s:
+                    r["flags"].add("partial")
+            r["seen"] += 1
+            r["last"] = max(r["last"], wa)
+            if e["tokens"] is not None:
+                r["tokens"] = e["tokens"]
+            if e["model"]:
+                r["model"] = e["model"]
+            r["maxc"] = max(r["maxc"], len(state["running"]))
+
+    def _credit(self, ts, w, gpu_w, refs):
+        dt = None if self.prev_ts is None else ts - self.prev_ts
+        self.prev_ts = ts
+        idle = not refs and not self.load_transition and not self.other_work
+        if idle:
+            self._idle_sample(ts, w)
+        if not refs or dt is None or dt <= 0:
+            return
+        reqs = [self.active[r] for r in refs if self.active[r]["start"] <= ts]
+        if not reqs:
+            return
+        if dt > self.max_dt:
+            for r in reqs:
+                r["flags"].add("partial")
+            return
+        n = len(reqs)
+        base = self.baseline()
+        for r in reqs:
+            r["energy"] = (r["energy"] or 0.0) + w * dt / n
+            if gpu_w is not None:
+                r["gpu"] = (r["gpu"] or 0.0) + gpu_w * dt / n
+            if base is not None:
+                r["incr"] = (r["incr"] or 0.0) + max(0.0, w - base) * dt / n
+            r["samples"] += 1
+            r["maxc"] = max(r["maxc"], n)
+            if self.other_work:
+                r["flags"].add("contended")
+
+    def step(self, now, state, samples):
+        """One look: the macmon samples since the last look, then the daemon state. -> finished rows written."""
+        ok = bool(state and state.get("ok"))
+        prev = self.current
+        if ok:
+            self.load_transition = bool(state.get("load_transition"))
+            if state["written_at"] != self.last_written_at:
+                self.last_written_at = state["written_at"]
+                self._observe(state)
+                self.current = {e["ref"] for e in state["running"] if e["ref"] in self.active}
+        else:
+            self.current = set()
+        ending = (prev - self.current)
+        # An interval is shared by the requests that were running at either end of it.
+        for ts, w, gpu_w in samples:
+            self._credit(ts, w, gpu_w, sorted(self.current | ending))
+        if self.current:
+            self.last_active = now
+        for ref in sorted(ending):
+            self._finish(ref, None if ok else "partial")
+        # Refs never listed again and never ended by the loop above (cannot happen, but memory stays bounded).
+        for ref in [r for r, v in self.active.items() if r not in self.current and now - v["last"] > self.forget_s]:
+            self._finish(ref, "partial")
+        for ref in [r for r, t in self.done.items() if now - t > self.forget_s]:
+            del self.done[ref]
+
+    def flush(self, now=None):
+        """Write every request still being followed as partial (the sampler is stopping)."""
+        for ref in sorted(self.active):
+            self._finish(ref, "partial")
+        self.current = set()
+
+    def _finish(self, ref, extra_flag):
+        r = self.active.pop(ref, None)
+        if r is None:
+            return
+        flags = set(r["flags"])
+        if extra_flag:
+            flags.add(extra_flag)
+        if r["seen"] <= 1:
+            flags.add("short")
+        self.done[ref] = r["last"]
+
+        def j(v):
+            return "" if v is None else round(v, 3)
+        row = {"ref": ref, "model": r["model"], "start_ts": round(r["start"], 3), "end_ts": round(max(r["last"], r["start"]), 3),
+               "output_tokens": "" if r["tokens"] is None else r["tokens"], "energy_j": j(r["energy"]), "incr_j": j(r["incr"]),
+               "gpu_j": j(r["gpu"]), "samples": r["samples"], "max_concurrency": r["maxc"],
+               "flags": ",".join(f for f in REQUEST_FLAGS if f in flags)}
+        if self.write:
+            self.write(row)
+        return row
