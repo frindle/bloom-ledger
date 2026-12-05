@@ -516,9 +516,9 @@ def test_alerts_scan_only_per_mac_indexed(db):
     for m in range(5):
         put(db, T0, fan(0, 4800.0, 4800.0), mid="mac%d" % m)
     assert list(FS._machines(db)) == ["mac%d" % m for m in range(5)]
-    plans = [r[3] for q in ("SELECT machine_id FROM fan_samples WHERE machine_id > 'a' ORDER BY machine_id LIMIT 1",)
-             for r in db.execute("EXPLAIN QUERY PLAN " + q)]
-    assert plans and all("SCAN" not in p or "USING" in p for p in plans)
+    plans = [r[3] for r in db.execute("EXPLAIN QUERY PLAN SELECT machine_id FROM fan_samples WHERE machine_id > 'a'"
+                                      " ORDER BY machine_id LIMIT 1")]
+    assert plans and all("USING" in p and "TEMP B-TREE" not in p for p in plans)
 
 
 def _old_alerts(db, now, floors):
