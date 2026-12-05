@@ -1545,11 +1545,12 @@ class RequestEnergy:
                 r["model"] = e["model"]
             r["maxc"] = max(r["maxc"], len(state["running"]))
 
-    def _credit(self, ts, w, gpu_w, refs, buffered=False):
+    def _credit(self, ts, w, gpu_w, refs, buffered=False, unsure=False):
         dt = None if self.prev_ts is None else ts - self.prev_ts
         self.prev_ts = ts
-        # A sample taken during a bad read was buffered: whether the Mac was idle then is unknown, so it never feeds the baseline.
-        idle = not refs and not buffered and not self.load_transition and not self.other_work and not self.sandbox
+        # unsure: the sample was taken during a bad read or is buffered from one. Whether the Mac was idle then is unknown, so it never feeds the baseline.
+        # buffered: it was held back during the bad reads, so a request it is credited to is flagged estimated.
+        idle = not refs and not unsure and not self.load_transition and not self.other_work and not self.sandbox
         if idle:
             self._idle_sample(ts, w)
         if not refs and dt is not None and dt > 0:
@@ -1618,7 +1619,7 @@ class RequestEnergy:
                 samples, nbuf, self.pending = self.pending + list(samples), len(self.pending), []
         # An interval is shared by the requests that were running at either end of it.
         for k, (ts, w, gpu_w) in enumerate(samples):
-            self._credit(ts, w, gpu_w, sorted(self.current if (ok and was_bad) else self.current | ending), k < nbuf)
+            self._credit(ts, w, gpu_w, sorted(self.current if (ok and was_bad) else self.current | ending), k < nbuf, k < nbuf or not ok)
         if self.current:
             self.last_active = now
         if ok:

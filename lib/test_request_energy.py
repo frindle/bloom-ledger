@@ -678,6 +678,28 @@ def test_samples_taken_during_bad_reads_never_feed_the_idle_baseline_when_the_gr
     assert rows[0]["incr_j"] and rows[0]["incr_j"] >= 0.5 * 80.0 - 1e-6     # incremental power is measured against 20 W
 
 
+def test_a_long_outage_past_the_grace_never_feeds_the_idle_baseline_and_idle_resumes_after():
+    tr, rows = tracker()
+    t = _flat_idle(tr, 6, 20.0, T0)
+    end = t + L.REQUEST_BAD_READ_GRACE_S + 15
+    while t < end:
+        tr.step(t, BAD, [(t, 100.0, 50.0)])
+        t += 0.5
+    assert tr.baseline() == 20.0
+    tr.step(t, st(t), [(t, 20.0, 1.0)])                # the outage ends with a good empty read
+    for _ in range(8):                                 # new idle samples feed the baseline again
+        t += 0.5
+        tr.step(t, st(t), [(t, 30.0, 1.0)])
+    assert tr.baseline() == 30.0
+    t += 0.5
+    tr.step(t, st(t, ("aaaa0001", 4.0, 1)), [(t, 100.0, 50.0)])
+    t += 0.5
+    tr.step(t, st(t, ("aaaa0001", 4.5, 1)), [(t, 100.0, 50.0)])
+    t += 0.5
+    tr.step(t, st(t), [(t, 30.0, 1.0)])
+    assert rows and rows[0]["incr_j"] and rows[0]["incr_j"] >= 0.5 * 70.0 - 1e-6 and rows[0]["incr_j"] < 0.5 * 80.0 + 100  # measured against 30 W, not 100 W
+
+
 def test_samples_of_a_bad_run_that_ends_with_an_empty_good_read_are_not_idle_either():
     tr, rows = tracker()
     t = _flat_idle(tr, 4, 20.0, T0)
