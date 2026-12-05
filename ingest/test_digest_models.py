@@ -185,3 +185,10 @@ def test_exactly_max_models_has_no_more_line():
 def test_a_model_name_that_trips_the_receiver_rule_is_dropped(tmp_path):
     part, body = model_part(ledger(tmp_path, {"qwen-20250514": (3, 70000, 20.0)}))
     assert all(not DG.PRIVATE_RE.search(ln) for ln in body)
+
+
+def test_the_model_lines_stop_at_the_eight_line_cap_with_a_more_line_after_them():
+    rows = [dict(ROW, model="m%d" % k, earned_micro=9000 - k) for k in range(DG.MAX_MODEL_LINES + 3)]
+    got = DG.model_lines({"power_known": True, "rows": rows}, None, 50)
+    assert DG.MAX_MODEL_LINES == 8 and len(got) == 9 and got[-1] == "+3 more models"
+    assert [ln.split(",")[1].split(":")[0].strip() for ln in got[:8]] == ["m%d" % k for k in range(8)]

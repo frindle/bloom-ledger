@@ -41,12 +41,14 @@ def _acc(accs, machine, label, bucket):
     return a
 
 
-def _measured(db, lo, hi, machine, cost):
+def _measured(db, lo, hi, machine, cost, metered_minutes):
     """{machine: {day: {model: [wh, power_micro, unpriced_minutes, seconds]}}} (day = ts // 86400) from the request_energy
     table (measured whole-system energy per request, owned by the energy branch) for requests that started in [lo, hi);
     {} when the table is missing or has no row there. Contended requests are left out. Energy is added up per
     (Mac, model, minute) and priced at that minute's rate with the same price the summary uses; a minute that is unpriced
-    (or any minute when `cost` is None) is counted in unpriced_minutes and adds nothing to power_micro."""
+    (or any minute when `cost` is None) is counted in unpriced_minutes and adds nothing to power_micro. Only requests whose
+    start minute has a good power reading for that Mac (`metered_minutes`, a set of (Mac, ts // 60)) count; the others have
+    no metered energy to be taken from and stay out."""
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_energy'").fetchone() is None:
         return {}
     sql = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), CAST(start_ts AS INTEGER) / 60, SUM(energy_j),"
@@ -59,6 +61,8 @@ def _measured(db, lo, hi, machine, cost):
     out = {}
     sql += " GROUP BY 1, 2, 3"
     for m, model, mn, joules, secs in db.execute(sql, args):
+        if (m, mn) not in metered_minutes:
+            continue
         wh = (joules or 0.0) / 3600.0
         c = cost(mn * 60, wh) if cost is not None else None
         cur = out.setdefault(m, {}).setdefault(mn * 60 // 86400, {}).setdefault(model, [0.0, 0, 0, 0.0])
@@ -153,6 +157,7 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
         a["tokens"] += tokens or 0
         a["earned_micro"] += micro or 0
     metered = {}   # minutes per Mac with a good reading
+    metered_minutes = set()   # (Mac, minute) with a good reading
     day_est = {}   # (Mac, day) -> {id(row): [row, wh, priced power, unpriced minutes, minutes]}: the estimate behind model rows
     psql = ("SELECT machine_id, ts, wh, tokens_delta, other_work, sandbox_jobs FROM power_minutes"
             " WHERE ts >= ? AND ts < ? AND power_ok")
@@ -163,6 +168,7 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
     for m, ts, wh, tok, other, sbx in db.execute(psql, pargs):
         wh = wh or 0.0
         metered[m] = metered.get(m, 0) + 1
+        metered_minutes.add((m, ts // 60))
         c = cost(ts, wh) if cost is not None else None
         stream = RP.minute_stream(1, tok, other, sbx)
         here = None if stream == "sandbox" else jobs.pop((m, ts // 60), None)
@@ -186,7 +192,7 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
                 a["_unp"] += 1
             else:
                 a["power_micro"] += pc
-            if a["bucket"] is None:
+            if a["bucket"] in (None, "unattributed"):   # the estimate a measured day replaces
                 rec = day_est.setdefault((m, ts // 86400), {})
                 e = rec.get(id(a))
                 if e is None:
@@ -198,10 +204,12 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
                     e[3] += 1
                 else:
                     e[2] += pc
-    _apply_measured(accs, day_est, _measured(db, lo, hi, machine, cost if rates_set else None))
+    _apply_measured(accs, day_est, _measured(db, lo, hi, machine, cost if rates_set else None, metered_minutes))
     power_known = rates_set and not any(a["_unp"] for a in accs.values())
     rows = []
     for a in accs.values():
+        if a["bucket"] == "unattributed" and not (a["jobs"] or a["earned_micro"] or a["minutes"] > 1e-9 or a["wh"] > 1e-9):
+            continue   # a measured day took all of it
         if not rates_set or a["_unp"]:
             a["power_micro"] = None
         a["basis"] = "mixed" if a["_nm"] and a["_ne"] else "measured" if a["_nm"] else "estimated"

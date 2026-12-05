@@ -348,6 +348,7 @@ def test_an_unpriced_measured_minute_makes_power_unknown():
     db = make()
     db.execute(REQUEST_ENERGY)
     minute(db, utc(2026, 10, 31, 12, 0), wh=1000.0, tok=4)
+    minute(db, utc(2026, 11, 1, 1, 0), wh=1000.0, tok=4)
     request(db, "r1", utc(2026, 11, 1, 1, 0), 3600.0)
     assert MD.model_net(db, "2026-10-31", "2026-11-01", settings=dict(S, rate_schedule=sched))["power_known"] is False
 
@@ -358,6 +359,106 @@ def test_an_unpriced_estimated_minute_stays_unknown_when_a_measured_request_repl
     db.execute(REQUEST_ENERGY)
     minute(db, utc(2026, 10, 15, 13, 0), wh=1000.0, tok=4)          # 13:00 is outside the entered schedule
     earn(db, utc(2026, 10, 15, 13, 0) + 1, 1000, "alpha", 4)
+    minute(db, utc(2026, 10, 15, 10, 0), wh=10.0, tok=4)
     request(db, "r1", utc(2026, 10, 15, 10, 0), 3600.0)             # priced
     out = run(db, settings=dict(S, rate_schedule=sched))
     assert by(out)["m4", "alpha"]["basis"] == "measured" and out["power_known"] is False and out["totals"]["power_micro"] is None
+
+
+def no_negative(out):
+    bad = [(r["machine_id"], r["model"], r["wh"], r["power_micro"]) for r in out["rows"]
+           if r["wh"] < -1e-9 or (r["power_micro"] is not None and r["power_micro"] < 0)]
+    assert not bad, bad
+
+
+def test_a_measured_day_replaces_the_unattributed_bucket_and_idle_stays_non_negative():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=1000.0, tok=4)                    # served, but the payment landed a minute later
+    minute(db, T0 + 60, wh=0.0)
+    earn(db, T0 + 61, 5000, "alpha", 4)
+    request(db, "r1", T0 + 2, 3600.0 * 900)             # 900 Wh measured in the first minute
+    out = run(db)
+    r = by(out)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(900.0) and r["m4", "alpha"]["basis"] == "measured"
+    assert r["m4", "idle"]["wh"] == pytest.approx(100.0) and r["m4", "idle"]["power_micro"] == 10000
+    assert ("m4", "unattributed") not in r             # the measurement took the whole bucket
+    no_negative(out)
+    assert out["totals"]["wh"] == pytest.approx(1000.0) and out["totals"]["power_micro"] == 100000
+
+
+def test_a_request_in_a_minute_without_a_good_reading_is_not_charged():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0)                            # idle, metered
+    minute(db, T0 + 60, wh=500.0, ok=0)                 # a gap
+    request(db, "gap", T0 + 62, 3600.0 * 30)            # 30 Wh started in the gap
+    out = run(db)
+    assert ("m4", "alpha") not in by(out)
+    assert by(out)["m4", "idle"]["wh"] == pytest.approx(100.0)
+    no_negative(out)
+    request(db, "nopower", T0 + 5, 3600.0 * 5, machine="m5")   # a Mac with no power data at all
+    out = run(db)
+    assert not [r for r in out["rows"] if r["machine_id"] == "m5"]
+    no_negative(out)
+
+
+def test_requests_outside_metered_minutes_leave_the_row_estimated_or_mixed():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=1000.0, tok=4)
+    earn(db, T0 + 1, 1000, "alpha", 4)
+    request(db, "gap", T0 + 600, 3600.0 * 5)            # no reading in that minute
+    out = run(db)
+    assert by(out)["m4", "alpha"]["basis"] == "estimated" and by(out)["m4", "alpha"]["power_micro"] == 100000
+    minute(db, T0 + 86400, wh=1000.0, tok=4)
+    earn(db, T0 + 86400 + 1, 1000, "alpha", 4)
+    request(db, "ok", T0 + 86400 + 2, 3600.0)           # day two measured, day one stays an estimate
+    assert by(MD.model_net(db, DAY, "2026-10-16", settings=S))["m4", "alpha"]["basis"] == "mixed"
+
+
+def test_no_row_goes_negative_across_estimated_measured_and_mixed_days():
+    import random
+    rnd = random.Random(7)
+    for trial in range(40):
+        db = make()
+        db.execute(REQUEST_ENERGY)
+        for d in range(3):
+            base = T0 + 86400 * d
+            for k in range(8):
+                wh = rnd.choice([0.0, 50.0, 200.0])
+                kind = rnd.choice(["idle", "gpu", "gpu", "other", "sbx", "gap"])
+                minute(db, base + 60 * k, wh=wh, tok=4 if kind in ("gpu", "sbx") else 0, other=int(kind == "other"),
+                       sbx=int(kind == "sbx"), ok=int(kind != "gap"))
+                if rnd.random() < 0.5:
+                    earn(db, base + 60 * k + rnd.choice([1, 61]), 1000, rnd.choice(["a", "b"]), 4)
+                if rnd.random() < 0.5 and d != 1:      # day two stays an estimate
+                    request(db, "r%d_%d" % (d, k), base + 60 * k + 2, 3600.0 * rnd.choice([0.0, 20.0, 40.0]),
+                            model=rnd.choice(["a", "b", "c"]))
+        out = MD.model_net(db, DAY, "2026-10-17", settings=S)
+        no_negative(out)
+        assert out["totals"]["wh"] == pytest.approx(sum(r[0] or 0 for r in db.execute("SELECT wh FROM power_minutes WHERE power_ok")))
+
+
+def test_a_payment_in_an_own_work_minute_is_a_job_earning_and_the_minute_is_charged_to_it():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4, other=1)
+    earn(db, T0 + 3, 800, "alpha", 4)
+    out = run(db)
+    r = by(out)
+    assert r["m4", "alpha"]["earned_micro"] == 800 and r["m4", "alpha"]["wh"] == 100.0 and r["m4", "alpha"]["power_micro"] == 10000
+    assert ("m4", "other") not in r and ("m4", "idle") not in r
+
+
+def test_idle_is_unpriced_on_a_measured_day_when_a_replaced_minute_was_unpriced():
+    sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}]}]
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    t13 = utc(2026, 10, 15, 13, 0)
+    minute(db, t13, wh=1000.0, tok=4)                   # outside the schedule
+    earn(db, t13 + 1, 1000, "alpha", 4)
+    request(db, "r1", t13 + 2, 3600.0)
+    out = run(db, settings=dict(S, rate_schedule=sched))
+    r = by(out)
+    assert r["m4", "idle"]["power_micro"] is None and r["m4", "idle"]["net_micro"] is None
+    assert r["m4", "alpha"]["power_micro"] is None and out["power_known"] is False
