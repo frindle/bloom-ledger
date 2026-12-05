@@ -528,3 +528,125 @@ def test_next_window_carries_the_last_sample_time():
     assert nw.start == T0 + 1 and nw.last_sample_ts == w.last_sample_ts
     nw.add_power(T0 + 1.0, 10.0, None)
     assert nw.covered_s == 0.5                                      # a real interval, not a second
+
+
+# ---------------------------------------------------------------- fix round 3 (samples taken during bad reads)
+BAD = {"ok": False, "written_at": None, "running": [], "load_transition": False}
+
+
+def _feed(tr, t0, secs, run_at, power_at, bad=lambda t: False, step=0.5):
+    """Step the tracker every step s from t0 for secs: the state lists run_at(t) = [(ref, start)], the power is power_at(t)."""
+    t = t0
+    while t < t0 + secs:
+        smp = [(t, power_at(t), 50.0)]
+        tr.step(t, BAD if bad(t) else st(t, *[(ref, t - s, 10) for ref, s in run_at(t)]), smp)
+        t += step
+    return t
+
+
+def test_request_that_starts_inside_bad_reads_gets_its_share_of_those_samples():
+    tr, rows = tracker()
+    idle(tr, t=T0 - 20.5)
+    tA = T0
+    tB = tA + 10                                     # B starts at the first of 4 s of bad reads; 100 W alone, 160 W with both
+    t = _feed(tr, tA, 30, lambda t: [("aaaa0001", tA)] + ([("bbbb0002", tB)] if t >= tB else []),
+              lambda t: 160.0 if t >= tB else 100.0, bad=lambda t: tB <= t < tB + 4)
+    tr.step(t, st(t), [(t, 20.0, 1.0)])
+    by = {r["ref"]: r for r in rows}
+    assert abs(by["aaaa0001"]["energy_j"] - 2600) < 60 and abs(by["bbbb0002"]["energy_j"] - 1600) < 60     # the gap power is shared (was 2925 / 1400)
+    assert "partial" not in by["aaaa0001"]["flags"]
+    assert not tr.pending
+
+
+def test_request_that_starts_in_the_bad_reads_after_one_that_ended_there():
+    tr, rows = tracker()
+    idle(tr, t=T0 - 20.5)
+    tA = T0
+    t = _feed(tr, tA, 25, lambda t: [("aaaa0001", tA)] if t < tA + 11 else ([("bbbb0002", tA + 11.5)] if t >= tA + 11.5 else []),
+              lambda t: 100.0, bad=lambda t: tA + 10 <= t < tA + 13)
+    tr.step(t, st(t), [(t, 20.0, 1.0)])
+    by = {r["ref"]: r for r in rows}
+    assert "partial" in by["aaaa0001"]["flags"] and by["aaaa0001"]["energy_j"] <= 1000 + 1e-6      # A ended at its last good read, no bad-read samples
+    assert abs(by["bbbb0002"]["energy_j"] - 1350) < 20                      # B gets the samples from its own start on (not 1080)
+
+
+def test_a_sample_before_a_request_started_is_not_credited_to_it_from_the_buffer():
+    tr, rows = tracker()
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, st(T0 + 1, ("aaaa0001", 1.0, 5)), samples(T0, 2))
+    tr.step(T0 + 1.5, BAD, [(T0 + 1.5, 100.0, 40.0)])
+    tr.step(T0 + 2, BAD, [(T0 + 2, 100.0, 40.0)])
+    assert len(tr.pending) == 2
+    tr.step(T0 + 2.5, st(T0 + 2.5, ("aaaa0001", 2.5, 8), ("bbbb0002", 0.25, 1)), [(T0 + 2.5, 100.0, 40.0)])   # b began at T0 + 2.25
+    tr.step(T0 + 3, st(T0 + 3), [(T0 + 3, 20.0, 1.0)])
+    by = {r["ref"]: r for r in rows}
+    assert by["aaaa0001"]["samples"] == 5 and by["bbbb0002"]["samples"] == 2 \
+        and by["bbbb0002"]["energy_j"] == 30.0       # b: only the samples at T0 + 2.5 and T0 + 3, shared with a (not the two before its start)
+
+
+def test_pending_samples_are_emptied_by_a_good_read_and_by_the_grace_running_out():
+    tr, rows = tracker()
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, BAD, [(T0 + 1, 100.0, 40.0)])
+    tr.step(T0 + 2, BAD, [(T0 + 2, 100.0, 40.0)])
+    assert len(tr.pending) == 2 and tr.active["aaaa0001"]["samples"] == 0       # held back, not credited yet
+    tr.step(T0 + 3, st(T0 + 3, ("aaaa0001", 3.0, 5)), [(T0 + 3, 100.0, 40.0)])
+    assert tr.pending == [] and tr.active["aaaa0001"]["samples"] == 2     # the first sample has no interval before it
+    # the grace runs out: the buffer goes to `recent` (no request listed) and is empty again
+    t = T0 + 4
+    while t < T0 + 4 + L.REQUEST_BAD_READ_GRACE_S + 3:
+        tr.step(t, BAD, [(t, 100.0, 40.0)])
+        assert len(tr.pending) <= L.REQUEST_BAD_READ_GRACE_S / 0.5 + 1             # bounded by the grace
+        t += 0.5
+    assert tr.pending == [] and not tr.current
+    assert any(e[0] > T0 + 4 for e in tr.recent)                                    # released, as before
+    assert tr.active["aaaa0001"]["samples"] == 2                                    # the released samples are not the request's
+
+
+def test_long_outage_with_buffered_samples_still_ends_rows_flagged():
+    tr, rows = tracker()
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, st(T0 + 1, ("aaaa0001", 1.0, 5)), samples(T0, 2))
+    t = T0 + 1.5
+    while t < T0 + 2 + L.REQUEST_BAD_READ_GRACE_S + L.REQUEST_RESUME_S + 2:
+        tr.step(t, BAD, [(t, 100.0, 40.0)])
+        t += 0.5
+    assert len(rows) == 1 and "partial" in rows[0]["flags"] and not tr.active and tr.pending == []
+    assert rows[0]["energy_j"] == 50.0                                              # nothing from the bad stretch
+
+
+def test_bad_read_runs_are_each_judged_from_their_own_start():
+    tr, rows = tracker()
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    t = T0 + 0.5
+    tr.step(t, BAD, [])
+    tr.step(t + 4, BAD, [])                                          # inside the grace of the first run
+    tr.step(t + 4.5, st(t + 4.5, ("aaaa0001", 4.5, 3)), [])
+    assert tr.bad_since is None
+    tr.step(t + 20, BAD, [])                                         # a second run starts here: it is held, not suspended at once
+    assert "susp" not in tr.active["aaaa0001"] and tr.current == {"aaaa0001"} and tr.bad_since == t + 20
+
+
+def test_bad_reads_exactly_at_the_grace_are_still_held_and_the_next_one_suspends():
+    tr, rows = tracker()
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [])
+    tr.step(T0 + 1, BAD, [])
+    tr.step(T0 + 1 + L.REQUEST_BAD_READ_GRACE_S, BAD, [])            # now - bad_since == the grace: still held
+    assert tr.current == {"aaaa0001"} and "susp" not in tr.active["aaaa0001"]
+    tr.step(T0 + 1.5 + L.REQUEST_BAD_READ_GRACE_S, BAD, [])
+    assert not tr.current and "susp" in tr.active["aaaa0001"]
+
+
+def test_samples_released_when_the_grace_runs_out_are_still_there_for_a_request_first_seen_later():
+    tr, rows = tracker()
+    idle(tr, t=T0 - 20.5)
+    tr.step(T0, st(T0, ("aaaa0001", 0.0, 0)), [(T0, 100.0, 40.0)])
+    t = T0 + 0.5
+    while t < T0 + 2 * L.REQUEST_BAD_READ_GRACE_S:
+        tr.step(t, BAD, [(t, 100.0, 40.0)])
+        t += 0.5
+    assert tr.pending == [] and not tr.current
+    tr.step(t, st(t, ("bbbb0002", t - T0 - 3, 3)), [(t, 100.0, 40.0)])        # first seen after the outage; it began at T0 + 3
+    tr.step(t + 1, st(t + 1), [(t + 1, 20.0, 1.0)])
+    b = [r for r in rows if r["ref"] == "bbbb0002"][0]
+    assert "estimated" in b["flags"] and b["energy_j"] >= 100.0 * 0.5 * 12      # its samples since T0 + 3 come back from `recent`, those released at the grace included

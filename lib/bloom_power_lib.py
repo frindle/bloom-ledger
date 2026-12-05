@@ -1453,6 +1453,7 @@ class RequestEnergy:
         self.write = write
         self.bad_grace_s, self.resume_s = bad_grace_s, resume_s
         self.bad_since = None        # time of the first bad read of the current run of bad reads
+        self.pending = []            # samples taken during bad reads, credited at the next good read
         self.max_dt, self.baseline_s, self.forget_s = max_dt, baseline_s, forget_s
         self.partial_elapsed_s = partial_elapsed_s
         self.active = {}             # ref -> request being followed
@@ -1580,6 +1581,7 @@ class RequestEnergy:
         ok = bool(state and state.get("ok"))
         prev = self.current
         ending = set()
+        was_bad = self.bad_since is not None
         if ok:
             self.bad_since = None
             self.load_transition = bool(state.get("load_transition"))
@@ -1592,6 +1594,7 @@ class RequestEnergy:
                         del self.active[ref]["susp"]
                         self.active[ref]["flags"].add("partial")
             ending = prev - self.current
+            samples, self.pending = self.pending + list(samples), []
         else:
             # A bad or missing read does not end requests: they are held for a short grace, then suspended.
             if self.bad_since is None:
@@ -1599,13 +1602,16 @@ class RequestEnergy:
             if now - self.bad_since <= self.bad_grace_s:
                 for ref in self.current:
                     self.active[ref]["held"] = True
+                self.pending.extend(samples)
+                samples = []
             else:
                 for ref in sorted(self.current):
                     self._suspend(ref, now)
                 self.current = set()
+                samples, self.pending = self.pending + list(samples), []
         # An interval is shared by the requests that were running at either end of it.
         for ts, w, gpu_w in samples:
-            self._credit(ts, w, gpu_w, sorted(self.current | ending))
+            self._credit(ts, w, gpu_w, sorted(self.current if (ok and was_bad) else self.current | ending))
         if self.current:
             self.last_active = now
         if ok:

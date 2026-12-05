@@ -36,7 +36,7 @@ _DDL = (
     " cpu_mj INTEGER, gpu_mj INTEGER, dbk_local INTEGER, PRIMARY KEY (machine_id, ts))",
     "CREATE TABLE IF NOT EXISTS request_energy (machine_id TEXT NOT NULL, ref TEXT NOT NULL, model TEXT, start_ts REAL NOT NULL,"
     " end_ts REAL NOT NULL, output_tokens INTEGER, energy_j REAL, incr_j REAL, gpu_j REAL, samples INTEGER, max_concurrency INTEGER,"
-    " flags TEXT, job_id TEXT, match_note TEXT, gen_s REAL, PRIMARY KEY (machine_id, ref, start_ts))",
+    " flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))",
     "CREATE INDEX IF NOT EXISTS request_energy_end ON request_energy (machine_id, end_ts)",
     "CREATE INDEX IF NOT EXISTS request_energy_job ON request_energy (job_id)",
     "CREATE INDEX IF NOT EXISTS request_energy_open ON request_energy (end_ts) WHERE job_id IS NULL AND match_note IS NULL",
@@ -77,8 +77,6 @@ def create_schema(db):
     cols = [r[1] for r in db.execute("PRAGMA table_info(request_energy)")]
     if cols and "match_note" not in cols:       # why a row was given up on (before the index that uses it)
         db.execute("ALTER TABLE request_energy ADD COLUMN match_note TEXT")
-    if cols and "gen_s" not in cols:            # seconds spent generating (after the prompt phase), when the sidecar records it
-        db.execute("ALTER TABLE request_energy ADD COLUMN gen_s REAL")
     for ddl in tuple(_DDL) + LW.DDL:
         db.execute(ddl)
     if "sandbox_jobs" not in [r[1] for r in db.execute("PRAGMA table_info(power_minutes)")]:
@@ -610,7 +608,7 @@ def _num(r, col, kind=float, lo=0.0):
 def store_requests(db, machine_id, payload):
     """Request-energy sidecar rows -> request_energy (by header name; a headerless increment uses the sidecar order).
     Re-reading a row updates it and keeps its job_id. Returns the span [lo, hi] of end_ts stored (ints), or [None, None]."""
-    cols = list(REQUEST_COLUMNS)       # gen_s (optional, by header name only) is not one of the headerless increment's columns
+    cols = list(REQUEST_COLUMNS)
     span = [None, None]
     for vals in csv.reader(payload.splitlines()):
         if vals and vals[0] == "ref":
@@ -623,14 +621,14 @@ def store_requests(db, machine_id, payload):
             continue
         flags = ",".join(f for f in REQUEST_FLAGS if f in (r.get("flags") or "").split(","))
         db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, output_tokens, energy_j, incr_j, gpu_j,"
-                   " samples, max_concurrency, flags, gen_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                   " samples, max_concurrency, flags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                    " ON CONFLICT (machine_id, ref, start_ts) DO UPDATE SET model = excluded.model, end_ts = excluded.end_ts,"
                    " output_tokens = excluded.output_tokens, energy_j = excluded.energy_j, incr_j = excluded.incr_j,"
                    " gpu_j = excluded.gpu_j, samples = excluded.samples, max_concurrency = excluded.max_concurrency,"
-                   " flags = excluded.flags, gen_s = excluded.gen_s",
+                   " flags = excluded.flags",
                    (machine_id, ref, (r.get("model") or "")[:200] or None, start, end, _num(r, "output_tokens", int),
                     _num(r, "energy_j"), _num(r, "incr_j"), _num(r, "gpu_j"), _num(r, "samples", int),
-                    _num(r, "max_concurrency", int), flags, _num(r, "gen_s")))
+                    _num(r, "max_concurrency", int), flags))
         _widen(span, int(end))
     db.commit()
     return span
@@ -646,19 +644,19 @@ def _prefix_ranges(ref):
     return out
 
 
-def _token_ceiling(otok, start, end, gen_s=None):
+def _token_ceiling(otok, start, end):
     """The highest completion_tokens a paid entry may hold for a request whose last seen count was otok. output_tokens trails
-    the final count by about what the request generates in one sample interval (tokens per second x MATCH_SAMPLE_S). The rate
-    is over the generation time when the row has it (a long prompt phase would otherwise dilute it), else over the whole request."""
-    span = gen_s if gen_s is not None and 0 < gen_s <= end - start else end - start
+    the final count by about what the request generates in one sample interval (tokens per second x MATCH_SAMPLE_S), taken
+    over the whole request (daemon-state.json has no first-token time to take the generation time from)."""
+    span = end - start
     return otok + math.ceil(otok / max(span, 1.0) * MATCH_SAMPLE_S) + MATCH_TOKEN_CONST
 
 
-_OPEN_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens, gen_s FROM request_energy INDEXED BY request_energy_open"
+_OPEN_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_open"
                  " WHERE job_id IS NULL AND match_note IS NULL AND end_ts BETWEEN ? AND ? ORDER BY end_ts, machine_id, ref, start_ts")
-_OPEN_GAP = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens, gen_s FROM request_energy INDEXED BY request_energy_open"
+_OPEN_GAP = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_open"
              " WHERE job_id IS NULL AND match_note IS NULL AND end_ts > ? AND end_ts < ? ORDER BY end_ts, machine_id, ref, start_ts")
-_GAVEUP_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens, gen_s FROM request_energy INDEXED BY request_energy_gaveup"
+_GAVEUP_BETWEEN = ("SELECT machine_id, ref, start_ts, model, end_ts, output_tokens FROM request_energy INDEXED BY request_energy_gaveup"
                    " WHERE job_id IS NULL AND match_note IS NOT NULL AND end_ts BETWEEN ? AND ? ORDER BY end_ts, machine_id, ref, start_ts")
 
 
@@ -701,7 +699,7 @@ def match_requests(db, windows=None, pause=None, now=None):
     rows.sort(key=lambda r: (r[4], r[0], r[1], r[2]))
     n_prefix = n_fallback = 0
     left = []
-    for i, (mid, ref, start, model, end, otok, gen_s) in enumerate(rows):
+    for i, (mid, ref, start, model, end, otok) in enumerate(rows):
         if i and i % MATCH_CHUNK == 0:
             db.commit()
             if pause:
@@ -718,16 +716,16 @@ def match_requests(db, windows=None, pause=None, now=None):
                        (hits.pop(), mid, ref, start))
             n_prefix += 1
         elif due is not None and end <= due:        # the fallback runs only when the row would be given up now
-            left.append((mid, ref, start, model, end, otok, gen_s, bool(hits)))
+            left.append((mid, ref, start, model, end, otok, bool(hits)))
     db.commit()
-    for i, (mid, ref, start, model, end, otok, gen_s, had) in enumerate(left):
+    for i, (mid, ref, start, model, end, otok, had) in enumerate(left):
         if i and i % MATCH_CHUNK == 0:
             db.commit()
             if pause:
                 pause()
         cands = []
         if model and otok is not None:
-            cands = _fallback_candidates(db, mid, model, end, otok, _token_ceiling(otok, start, end, gen_s), ref, start)
+            cands = _fallback_candidates(db, mid, model, end, otok, _token_ceiling(otok, start, end), ref, start)
             had = had or bool(cands)
         j = None
         if len(cands) == 1 and not _rival_rows(db, mid, model, cands[0], ref, start):
@@ -757,10 +755,10 @@ def _fallback_candidates(db, mid, model, end, otok, ceiling, ref, start):
 def _rival_rows(db, mid, model, cand, ref, start):
     """True when another unmatched row of the Mac could take the entry cand = (job_id, ts, completion_tokens) by the fallback."""
     _j, t, c = cand
-    for r_ref, r_start, r_end, r_tok, r_gen in db.execute(
-            "SELECT ref, start_ts, end_ts, output_tokens, gen_s FROM request_energy WHERE machine_id = ? AND job_id IS NULL"
+    for r_ref, r_start, r_end, r_tok in db.execute(
+            "SELECT ref, start_ts, end_ts, output_tokens FROM request_energy WHERE machine_id = ? AND job_id IS NULL"
             " AND model = ? AND end_ts BETWEEN ? AND ?", (mid, model, t - MATCH_AFTER_S - 1, t + MATCH_BEFORE_S + 1)):
-        if (r_ref, r_start) != (ref, start) and r_tok is not None and r_tok <= c <= _token_ceiling(r_tok, r_start, r_end, r_gen) \
+        if (r_ref, r_start) != (ref, start) and r_tok is not None and r_tok <= c <= _token_ceiling(r_tok, r_start, r_end) \
                 and r_end - MATCH_BEFORE_S <= t <= r_end + MATCH_AFTER_S:
             return True
     return False

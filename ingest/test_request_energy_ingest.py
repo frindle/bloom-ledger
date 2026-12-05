@@ -86,7 +86,7 @@ def test_route_and_ddl(tmp_path):
     assert cols == [("machine_id", "TEXT", 1, 1), ("ref", "TEXT", 1, 2), ("model", "TEXT", 0, 0), ("start_ts", "REAL", 1, 3),
                     ("end_ts", "REAL", 1, 0), ("output_tokens", "INTEGER", 0, 0), ("energy_j", "REAL", 0, 0),
                     ("incr_j", "REAL", 0, 0), ("gpu_j", "REAL", 0, 0), ("samples", "INTEGER", 0, 0),
-                    ("max_concurrency", "INTEGER", 0, 0), ("flags", "TEXT", 0, 0), ("job_id", "TEXT", 0, 0), ("match_note", "TEXT", 0, 0), ("gen_s", "REAL", 0, 0)]
+                    ("max_concurrency", "INTEGER", 0, 0), ("flags", "TEXT", 0, 0), ("job_id", "TEXT", 0, 0), ("match_note", "TEXT", 0, 0)]
     assert any(r[1] == "request_energy_end" for r in db.execute("PRAGMA index_list(request_energy)"))
     assert "request_energy" in A.TABLES
 
@@ -501,34 +501,14 @@ def test_retry_of_a_given_up_row_that_still_has_no_entry_writes_nothing(tmp_path
     assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_AMBIGUOUS)         # the reason follows the latest look
 
 
-def test_long_prompt_request_uses_generation_time_for_the_token_allowance(tmp_path):
+def test_token_allowance_is_the_whole_request_rate(tmp_path):
     db, root = setup(tmp_path)
-    # 20 s request: 18 s of prompt, 2 s generating 100 tokens (50 tok/s). Final count 152 = 100 + ceiling slack of 52.
-    row = ",".join(str(x) for x in ("11111111", "model-a", T - 20, T, 100, 12.5, 5.0, 3.0, 20, 1)) + ",,2.0\n"
-    put(db, root, "m1", "power/requests-2026-11.csv", ",".join(A.REQUEST_COLUMNS) + ",gen_s\n" + row)
-    A.index_new(db, root)
-    assert db.execute("SELECT gen_s FROM request_energy").fetchone() == (2.0,)
-    ins(db, "E", T + 20, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=152)
-    settle(db)
-    assert jobs(db)[("m1", "11111111")] == "aaaaaaaa-0000-4000-8000-000000000001"
-    assert A._token_ceiling(100, T - 20, T, 2.0) == 152 and A._token_ceiling(100, T - 20, T) == 100 + 5 + 2
-    assert A._token_ceiling(100, T - 20, T, 0) == 107 and A._token_ceiling(100, T - 20, T, 50.0) == 107   # unusable gen_s: whole time
-    # without gen_s (the sidecar does not record it) the allowance is the whole-request rate, as before
+    assert A._token_ceiling(100, T - 20, T) == 100 + 5 + 2           # 5 tok/s over the whole 20 s, one sample interval of slack
+    assert A._token_ceiling(100, T - 0.5, T) == 100 + 100 + 2          # a span under 1 s counts as 1 s
     store_req(db, root, req_row("22222222", T + 5000, tokens=100, start=T + 4980))
     ins(db, "F", T + 5020, "bbbbbbbb-0000-4000-8000-000000000002", "m1", ctok=152)
     settle(db)
-    assert jobs(db)[("m1", "22222222")] is None
-
-
-def test_rival_row_uses_its_generation_time_too(tmp_path):
-    db, root = setup(tmp_path)
-    rows = ",".join(str(x) for x in ("11111111", "model-a", T - 20, T, 100, 1, 1, 1, 1, 1)) + ",,2.0\n" \
-        + ",".join(str(x) for x in ("22222222", "model-a", T - 20, T + 1, 100, 1, 1, 1, 1, 1)) + ",,2.0\n"
-    put(db, root, "m1", "power/requests-2026-11.csv", ",".join(A.REQUEST_COLUMNS) + ",gen_s\n" + rows)
-    A.index_new(db, root)
-    ins(db, "E", T + 20, "aaaaaaaa-0000-4000-8000-000000000001", "m1", ctok=152)           # only fits through gen_s, for both rows
-    settle(db)
-    assert jobs(db) == {("m1", "11111111"): None, ("m1", "22222222"): None}
+    assert jobs(db)[("m1", "22222222")] is None                      # 152 is beyond the allowance
 
 
 def test_doctor_counts_rows_given_up_in_the_last_7_days_by_reason(tmp_path):
@@ -569,7 +549,7 @@ def test_a_matching_error_does_not_stop_the_pass(tmp_path, monkeypatch, capsys):
         A.index_new(d3, r3)
 
 
-def test_old_database_gets_gen_s_and_the_given_up_index(tmp_path):
+def test_old_database_gets_the_given_up_index(tmp_path):
     root = tmp_path / "data"
     root.mkdir()
     db = I.open_db(root / "index.sqlite")
@@ -580,7 +560,6 @@ def test_old_database_gets_gen_s_and_the_given_up_index(tmp_path):
                " max_concurrency INTEGER, flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))")
     db.commit()
     A.create_schema(db)
-    assert "gen_s" in [r[1] for r in db.execute("PRAGMA table_info(request_energy)")]
     assert A.request_energy_gave_up(db, NOW) == {}
 
 
@@ -628,3 +607,26 @@ def test_index_new_hands_its_pause_to_the_matcher(tmp_path, monkeypatch):
     put(db, root, "m1", "earnings-archive/a.jsonl", earning("L1", T + 20, UUID_A, ctok=1))
     A.index_new(db, root)
     assert got and callable(got[0])
+
+
+# ---- round 3: the re-check's surviving mutants
+
+def test_rows_sharing_a_ref_take_a_paid_entry_in_end_order_not_in_the_order_they_were_fetched(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("0a1b2c3d", T, start=T - 10))
+    ins(db, "other", T + 3700, "bbbbbbbb-0000-4000-8000-000000000001", "m1", ctok=1)      # the clock passes row 1's wait: it is given up
+    A.match_requests(db, [(T + 3700, T + 3700)], now=LATE + 10 ** 6)
+    assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_NONE)
+    store_req(db, root, req_row("0a1b2c3d", T + 200, start=T + 150))                     # the same ref again: not yet due, still open
+    ins(db, "E1", T + 3, UUID_A, "m1", ctok=1)
+    A.match_requests(db, [(T, T + 200)], now=LATE + 10 ** 6)                             # open rows are fetched before given-up ones
+    got = {s: j for s, j in db.execute("SELECT start_ts, job_id FROM request_energy")}
+    assert got == {T - 10: UUID_A, T + 150: None}                                        # the earlier-ending row has it
+
+
+def test_row_ending_exactly_at_the_due_time_is_given_up_outside_every_window(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("0a1b2c3d", T))
+    ins(db, "late", T + A.MATCH_PREFIX_S, "99999999-0000-4000-8000-0000000000ff", None, model="model-z", ctok=1)   # due = T exactly
+    A.match_requests(db, [(T - 10 ** 5, T - 10 ** 5)], now=LATE + 10 ** 6)               # a window far from the row
+    assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_NONE)
