@@ -930,15 +930,99 @@ def test_a_request_counts_for_a_payment_only_when_their_models_are_the_same():
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 60, wh=100.0, tok=4)
     request(db, "r1", T0 + 2, 3600.0 * 30, model=None, job="J1")      # the request row has no model
-    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                      # the payment is alpha's: not tied
+    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                      # the payment is alpha's: not tied, the request is left out
     out = run(db)
     no_negative(out)
     r = by(out)
     assert r["m4", "alpha"]["basis"] == "estimated" and r["m4", "alpha"]["wh"] == pytest.approx(100.0)
-    assert r["m4", "unknown"]["wh"] == pytest.approx(30.0) and r["m4", "idle"]["wh"] == pytest.approx(70.0)
+    assert ("m4", "unknown") not in r and r["m4", "unattributed"]["wh"] == pytest.approx(100.0)   # left out, not measured
     assert out["totals"]["wh"] == pytest.approx(200.0)
     db.execute("UPDATE request_energy SET model = 'alpha'")           # the same model: tied, so measured
     r = by(run(db))
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(30.0)
+
+
+def test_a_request_tied_only_to_another_models_payment_is_left_out_and_the_day_is_estimated():
+    db = make()
+    for d in (15, 16):
+        t = utc(2026, 10, d, 12, 0)
+        minute(db, t, wh=100.0, tok=4)
+        minute(db, t + 60, wh=100.0, tok=4)
+        earn(db, t + 65, 900, "alpha", 4, job="J%d" % d)                  # alpha's payment, a minute later ...
+        request(db, "r%d" % d, t + 2, 3600.0 * 50, model="beta", job="J%d" % d)   # ... for a request logged under beta
+    whole = MD.model_net(db, "2026-10-15", "2026-10-16", settings=S)
+    r = by(whole)
+    no_negative(whole)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(200.0) and r["m4", "alpha"]["basis"] == "estimated"
+    assert r["m4", "alpha"]["earned_micro"] == 1800 and r["m4", "unattributed"]["wh"] == pytest.approx(200.0)
+    assert ("m4", "beta") not in r or (r["m4", "beta"]["wh"] == 0 and r["m4", "beta"]["earned_micro"] == 0)
+    assert whole["totals"]["wh"] == pytest.approx(400.0)
+    check_sum([MD.model_net(db, "2026-10-%d" % d, "2026-10-%d" % d, settings=S) for d in (15, 16)], whole, "mismatch")
+    db.execute("UPDATE request_energy SET model = 'alpha'")               # the same model: tied, so measured
+    assert by(run(db))["m4", "alpha"]["basis"] == "measured"
+
+
+def test_a_request_with_a_payment_of_its_own_model_is_kept_whatever_else_the_job_paid():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    earn(db, T0 + 5, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 6, 100, "beta", 4, job="J1")                            # a second payment of the job, another model
+    request(db, "r1", T0 + 2, 3600.0 * 30, model="alpha", job="J1")
+    r = by(MD.model_net(db, DAY, DAY, settings=S))
+    assert r["m4", "alpha"]["wh"] == pytest.approx(30.0) and r["m4", "alpha"]["basis"] == "measured"
+
+
+def test_the_two_tie_plans_never_tie_a_request_to_a_payment_of_another_model():
+    db = make()
+    request(db, "r1", T0, 1.0, model="beta", job="J1")
+    request(db, "r2", T0 + 60, 1.0, model="alpha", job="J2")
+    earn(db, T0 + 5, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 65, 900, "alpha", 4, job="J2")
+    for sql in (MD._PAID_BY_REQUEST_SQL, MD._PAID_BY_PAYMENT_SQL):
+        rows = db.execute(sql, ("m4", T0 - 100, T0 + 1000, "m4")).fetchall()
+        assert [(r[0], r[4]) for r in rows] == [("alpha", "alpha")]
+
+
+def test_the_tie_follows_the_owner_not_the_uploader_in_every_query():
+    db = make()
+    request(db, "r1", T0, 1.0, model="alpha", machine="m5", job="J1")
+    earn(db, T0 + 5, 900, "alpha", 4, machine="m4", owner="m5", job="J1")       # uploaded by m4, earned by m5
+    for sql in (MD._PAID_BY_REQUEST_SQL, MD._PAID_BY_PAYMENT_SQL):
+        assert len(db.execute(sql, ("m5", T0 - 100, T0 + 1000, "m5")).fetchall()) == 1
+        assert db.execute(sql, ("m4", T0 - 100, T0 + 1000, "m4")).fetchall() == []
+    assert MD._pay_counts(db, None, T0 - 100, T0 + 1000, {}) == {("m5", "alpha", T0 // 86400): 1}
+    assert MD._pay_counts(db, "m5", T0 - 100, T0 + 1000, {}) == {("m5", "alpha", T0 // 86400): 1}
+    assert MD._pay_counts(db, "m4", T0 - 100, T0 + 1000, {}) == {}
+    minute(db, T0, wh=100.0, tok=4, machine="m5")
+    for kw in ({}, {"machine": "m5"}):
+        r = by(run(db, **kw))
+        assert r["m5", "alpha"]["basis"] == "measured" and r["m5", "alpha"]["wh"] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_the_model_mismatch_follows_the_owner_not_the_uploader():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4, machine="m5")
+    minute(db, T0 + 60, wh=100.0, tok=4, machine="m5")
+    earn(db, T0 + 65, 900, "alpha", 4, machine="m4", owner="m5", job="J1")      # uploaded by m4, earned by m5, paid a minute later
+    request(db, "r1", T0 + 2, 3600.0 * 50, model="beta", machine="m5", job="J1")
+    r = by(run(db))
+    assert r["m5", "alpha"]["wh"] == pytest.approx(100.0) and r["m5", "alpha"]["basis"] == "estimated"
+    assert ("m5", "beta") not in r
+    db.execute("DELETE FROM request_energy")                                      # the job's own-model request, with a stray beta payment
+    request(db, "r2", T0 + 62, 3600.0 * 30, model="alpha", machine="m5", job="J1")
+    earn(db, T0 + 66, 100, "beta", 4, machine="m5", job="J1")
+    r = by(run(db))
+    assert r["m5", "alpha"]["wh"] == pytest.approx(30.0) and r["m5", "alpha"]["basis"] == "measured"
+
+
+def test_a_mac_with_payments_and_no_requests_does_not_stop_the_ties_of_the_next_mac():
+    db = make()
+    for m in ("m1", "m4"):                                                # m1 sorts first and has no request at all
+        minute(db, T0, wh=100.0, tok=4, machine=m)
+        earn(db, T0 + 5, 900, "alpha", 4, machine=m, job="J" + m)
+    request(db, "r1", T0 + 2, 3600.0 * 30, job="Jm4")
+    r = by(run(db))
+    assert r["m1", "alpha"]["basis"] == "estimated" and r["m1", "alpha"]["wh"] == pytest.approx(100.0)
     assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(30.0)
 
 
