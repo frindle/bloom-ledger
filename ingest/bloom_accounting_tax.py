@@ -202,15 +202,18 @@ def tax_totals(rows):
     return out
 
 
-def fixed_by_month(settings, entries, year, shares, through=None, machine_shares=None):
+def fixed_by_month(settings, entries, year, shares, through=None, machine_shares=None, profiles=None):
     """Per-month fixed costs at business share, {"YYYY-MM": {"depreciation_business_cents", "lease_business_cents"}} for each key of `shares`.
 
     The share for a month is its shares[key]["bp"] (0 when None). When settings["machines"] is a non-empty list the machine records are
-    summed with FX.machine_fixed_cents (None if any machine gives None); otherwise the legacy settings are used (FX.owned_depreciation_cents
+    summed with FX.machine_fixed_cents (a lease is None if any machine gives None); otherwise the legacy settings are used (FX.owned_depreciation_cents
     and FX.lease_cents, then DP.business_cents; None when those inputs are not set). `entries` are the live ledger entries.
     When `through` is not None and a month's computed end satisfies start <= through < end, the end is truncated to through.
     machine_shares ({machine_id: month_shares}) gives each machine record its own share through machine_bp (its business
-    mode); without it every owned machine uses the month's fleet share and every lease 100%, as before."""
+    mode); without it every owned machine uses the month's fleet share and every lease 100%, as before.
+    Macs with no machine record are depreciated as the summary does (FX.depreciation_by_machine: legacy hardware, then the Settings
+    profiles) and added in at the month's share; a Mac with nothing set adds 0, and the total is None only when no Mac has a figure.
+    With machine records and profiles=None (one record at a time) only the records count."""
     out = {}
     for key in sorted(shares):
         y, m = int(key[:4]), int(key[5:])
@@ -229,10 +232,14 @@ def fixed_by_month(settings, entries, year, shares, through=None, machine_shares
                     lbp = mbp if mc.get("business_mode") in MC.DEDICATED_MODES else None
                 parts.append(FX.machine_fixed_cents(mc, entries, settings.get("entry_machine_links"), start, end, mbp, lbp))
             dep, lease = ([p[k] for p in parts] for k in ("depreciation_business_cents", "lease_business_cents"))
-            dep, lease = (None if None in v else sum(v) for v in (dep, lease))
+            lease = None if None in lease else sum(lease)
         else:
-            dep, lease = FX.owned_depreciation_cents(settings, entries, start, end), FX.lease_cents(settings, start, end)
-            dep = None if dep is None else DP.business_cents(dep, bp)  # lease: assumed all business (see FX.machine_fixed_cents)
+            dep, lease = [], FX.lease_cents(settings, start, end)   # lease: assumed all business (see FX.machine_fixed_cents)
+        if profiles is not None or not machines:
+            known = {m["id"] for m in machines or []}
+            rest = [v for k, v in FX.depreciation_by_machine(settings, entries, start, end, profiles).items() if k not in known and v is not None]
+            dep += [DP.business_cents(sum(rest), bp)] if rest else []
+        dep = sum(v for v in dep if v is not None) if any(v is not None for v in dep) else None
         out[key] = {"depreciation_business_cents": dep,
                     "lease_business_cents": WO.lease_business_cents(WO.rules(settings), lease)}
     return out
@@ -264,7 +271,8 @@ def build_tax(db, year, view="business"):
     cost = RP.minute_costs(settings)
     shares = month_shares(year, RP.day_rows(db, CF.ACCOUNTING_TZ, start, end, None, settings, cost), settings)
     entries = AE.current_entries(db)
-    fixed = fixed_by_month(settings, entries, year, shares, CF.utc_today(), machine_month_shares(db, year, start, end, settings, cost))
+    import bloom_machine_profiles as MPR
+    fixed = fixed_by_month(settings, entries, year, shares, CF.utc_today(), machine_month_shares(db, year, start, end, settings, cost), MPR.list_profiles(db))
     extras = {}
     for key, s in shares.items():
         a, b = key + "-01", key + "-31"

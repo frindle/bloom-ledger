@@ -144,7 +144,8 @@ def build_month(db, month, now, today=None):
     own = {mid: TX.own_month_shares(y, RP.day_rows(db, day_tz, start, end, mid, settings, cost), settings)[month]
            for mid in sorted(set(ids) | set(records))}
     mshares = {mid: {month: s} for mid, s in own.items()}
-    fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares)[month]
+    import bloom_machine_profiles as MPR
+    fixed = TX.fixed_by_month(settings, everything, y, {month: agg}, today, mshares, MPR.list_profiles(db))[month]
     rows_e = [_entry_row(e, agg["bp"]) for e in entries]
 
     sandbox_w = {r[0] or SHARED: r[1] for r in db.execute("SELECT " + IX.EARN_MACHINE_SQL + ", COALESCE(SUM(micro_usd), 0) FROM earnings"
@@ -163,6 +164,9 @@ def build_month(db, month, now, today=None):
         else:  # legacy single-machine settings: fixed costs are not split by machine, so they sit on the shared row
             dep_w[mid] = fixed["depreciation_business_cents"] if mid == SHARED else 0
             lease_w[mid] = fixed["lease_business_cents"] if mid == SHARED else 0
+
+    if records and fixed["depreciation_business_cents"] is not None and None not in dep_w.values():
+        dep_w[SHARED] += fixed["depreciation_business_cents"] - sum(dep_w.values())   # Macs with no record: depreciation the records do not hold
 
     def split(total, w):
         if total is None or None in w.values():
