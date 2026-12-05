@@ -17,6 +17,8 @@ Actions (only with sandbox_heal on, each limited to what is named here):
                  agent.json. One at a time (pgrep), 30 min apart, at most 6 per 24 h. The device link and code come from enroll.json.
 Never: --force, `darkbloom start`, anything for io.darkbloom.provider, report, uninstall, pause. Argv lists, no shell.
 State lives in the client's app-support folder (the parent of the client folder), file sandbox-watch.json (0600)."""
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -34,6 +36,8 @@ import bloom_power_lib as P
 CONFIG_NAME = "control.json"
 STATE_NAME = "sandbox-watch.json"
 MARKER_NAME = "sandbox-maintenance.json"
+RESTART_TIMEOUT_S = 900                   # one `darkbloom restart`: up to 600 s to drain and 180 s for the new process, plus slack
+RESTART_MARKER_S = RESTART_TIMEOUT_S + 300
 CLAIM_NAME = "sandbox-healer.json"        # per-Mac claim {"healer": "bin"|"ledger"|"bloomgauge"}: who may fix this Mac's Sandbox
 HEALER = "ledger"
 OWNER_FIX = "bl-autofix"                  # marker owners are ours alone; the other healer's "autofix"/"reenroll" stay foreign
@@ -243,25 +247,89 @@ def read_marker(paths, now):
     return None
 
 
-def set_marker(paths, seconds, reason, owner, now):
-    cur = read_marker(paths, now)
-    until = now + seconds
-    if cur:                                   # never shorten someone else's marker
-        until = max(until, float(cur["until"]))
-    paths.marker.parent.mkdir(parents=True, exist_ok=True)
+class MarkerBusy(OSError):
+    """The marker's lock file cannot be opened or stayed locked past the short bounded wait."""
+
+
+LOCK_TRIES = 25
+LOCK_STEP_S = 0.02
+
+
+@contextlib.contextmanager
+def _locked(paths):
+    """Exclusive flock on <marker>.lock so a check and the write or unlink that follows it are one step. Non-blocking with a
+    bounded retry (about half a second); raises MarkerBusy (an OSError) when the lock file is unwritable or stays locked."""
+    lock = paths.marker.with_name(paths.marker.name + ".lock")
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as e:
+        raise MarkerBusy(str(e))
+    try:
+        for i in range(LOCK_TRIES):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if i == LOCK_TRIES - 1:
+                    raise MarkerBusy("marker lock busy")
+                time.sleep(LOCK_STEP_S)
+        yield
+    finally:
+        os.close(fd)                                   # closing the descriptor drops the lock
+
+
+def _write_marker(paths, until, reason, owner, now):
     tmp = paths.marker.with_suffix(".tmp")
     tmp.write_text(json.dumps({"until": until, "reason": reason, "owner": owner, "set_at": now}))
     os.replace(tmp, paths.marker)
 
 
-def clear_marker(paths, owner):
-    m = _load(paths.marker)
-    if not isinstance(m, dict) or m.get("owner") != owner:     # only our own marker; a foreign or unreadable one stays
-        return
+def claim_marker(paths, seconds, reason, owner, now, shrink=False):
+    """Take (or renew) the maintenance marker for `owner`, atomically: under the lock the marker is read again, and a live
+    marker of ANOTHER owner means False and nothing changes. Our own live marker is renewed and keeps its later `until`
+    (`shrink=True` sets exactly now+seconds, for the short settling marker after a long one). Any failure to lock or write
+    returns False: the caller must not act."""
     try:
-        paths.marker.unlink()
+        with _locked(paths):
+            cur = read_marker(paths, now)
+            until = now + seconds
+            if cur:
+                if cur.get("owner") != owner:
+                    return False
+                if not shrink:
+                    until = max(until, float(cur["until"]))
+            _write_marker(paths, until, reason, owner, now)
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def set_marker(paths, seconds, reason, owner, now):
+    """Unconditional write (never shortens a live marker). No production caller is left: owners use claim_marker. Kept for
+    tests and tools that need to put a marker down without the owner check."""
+    with _locked(paths):
+        cur = read_marker(paths, now)
+        until = now + seconds
+        if cur:
+            until = max(until, float(cur["until"]))
+        _write_marker(paths, until, reason, owner, now)
+
+
+def clear_marker(paths, owner):
+    """Remove the marker only if it is ours; the owner check and the unlink happen under the lock. If the lock cannot be
+    taken the marker stays (it expires on its own)."""
+    try:
+        with _locked(paths):
+            m = _load(paths.marker)
+            if not isinstance(m, dict) or m.get("owner") != owner:     # a foreign or unreadable marker stays
+                return
+            try:
+                paths.marker.unlink()
+            except OSError:
+                pass
     except OSError:
-        pass
+        return
 
 
 # ---------------------------------------------------------------- parsing
@@ -654,13 +722,16 @@ def _tier3(paths, obs, act, state, ops, now, dry, claimed=False):
         elif state["fixes"] and now - state["fixes"][-1] < FIX_COOLDOWN_S:
             why = "cooldown"
         if not why and not dry:
+            if not claim_marker(paths, FIX_MARKER_S, "slot auto-fix", OWNER_FIX, now):
+                state["last_fix"] = {"what": "slot-recovery", "outcome": "held", "at": _stamp(now)}   # another owner holds the marker: no act
+                why = "maintenance marker"
+        if not why and not dry:
             state["fixes"].append(now)
-            set_marker(paths, FIX_MARKER_S, "slot auto-fix", OWNER_FIX, now)
             _save(paths, state)                    # the attempt counts even if we crash mid-way
             ok, msg = run_recovery(paths, obs, ops, now)
             state["last_fix"] = {"what": "slot-recovery", "outcome": "ok" if ok else "failed", "at": _stamp(now)}
             if ok:
-                set_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", OWNER_FIX, now)
+                claim_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", OWNER_FIX, time.time(), shrink=True)
             else:
                 clear_marker(paths, OWNER_FIX)
                 state["autofix_failed"] = msg
@@ -723,13 +794,15 @@ def _reenroll(paths, obs, act, state, ops, now, dry, claimed=False):
         return block("held")
     if dry:
         return block("holding")
+    if not claim_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now):
+        return block("held")                              # another owner took the marker since the check: launch nothing
     res = ops.launch(slots[0], slots[1])
     st["tries"].append(now)
     st["last_try"] = now
     if res == "LAUNCHED":
         st["run"] = {"launched_at": now, "slots": list(slots), "codes": [], "enrolled": False}
-        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now)
         return block("running")
+    clear_marker(paths, OWNER_REENROLL)
     st["last_fail"] = now
     return block("cooldown")
 
@@ -737,7 +810,7 @@ def _reenroll(paths, obs, act, state, ops, now, dry, claimed=False):
 def _active_run(paths, obs, act, state, st, run, ls, cur, ops, now, dry, block):
     expired = now - run.get("launched_at", now) > RUN_MAX_S
     if not dry and not expired:
-        set_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now)
+        claim_marker(paths, RUN_MARKER_S, "sandbox re-enroll", OWNER_REENROLL, now)   # renew; a foreign hold is left alone
     rl = parse_reenroll_log(_tail(paths.setup_log, 65536))
     links = list(rl["links"])
     ev = parse_enroll(obs["enroll"], now, run.get("launched_at"))

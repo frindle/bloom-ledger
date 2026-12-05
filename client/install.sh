@@ -18,6 +18,11 @@
 #                   unless given, and still needs the per-Mac switch in the ledger. Runs only the Darkbloom CLI commands in
 #                   bloom_restorable.py (never start, stop, update or --force), at most one attempt per setting per 6 hours,
 #                   and settings that need a restart only when the Mac is idle. Rerunning without it turns it off again
+#   --auto-recover  let this Mac's client restart a stalled or stopped Darkbloom provider on its own (writes control.json next to the
+#                   client). Off unless given. Only on a Mac enrolled in Darkbloom Autopilot, only a plain `darkbloom restart`
+#                   (never start, --force or --model), only after the trouble has lasted 5 minutes with nothing else running, with
+#                   waits of 15, 30 and 60 minutes between further tries, and never after you run `darkbloom stop`. Rerunning
+#                   without it turns it off again
 #   --remote-actions  let the ledger's control panel run everyday Darkbloom and Sandbox actions on this Mac (writes control.json
 #                   next to the client). Off unless given, and still needs the per-Mac switch in the ledger. Runs only the
 #                   commands in bloom_actions.py (restart, autopilot, idle, cache limit, auto-update, Sandbox pause / resume /
@@ -46,7 +51,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -61,6 +66,7 @@ while [ $# -gt 0 ]; do
     --earnings) EARNINGS=1; shift ;;
     --auto-switch) AUTO_SWITCH=1; shift ;;
     --auto-restore) AUTO_RESTORE=1; shift ;;
+    --auto-recover) AUTO_RECOVER=1; shift ;;
     --remote-actions) REMOTE_ACTIONS=1; shift ;;
     --sandbox-heal) SANDBOX_HEAL=1; shift ;;
     --replace-old) REPLACE_OLD=1; shift ;;
@@ -108,6 +114,10 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
   rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
+  # the marker's lock file and the ledger's own control state (it holds the auto-recover state); the marker itself only when
+  # one of our owners (bl-*) wrote it, never another tool's
+  rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/sandbox-maintenance.tmp" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
+  if grep -q '"owner": "bl-' "$DBK/sandbox-maintenance.json" 2>/dev/null; then rm -f "$DBK/sandbox-maintenance.json"; fi
   if [ "$DELETE_DATA" = 1 ]; then
     rm -rf "$DBK/ledger-spool"
     say "removed the LaunchAgents, the client, the Keychain token and the spool. Darkbloom's own files were not touched."
@@ -250,10 +260,14 @@ printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
   "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
-if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ]; then
-  printf '{"auto_switch": %s, "auto_restore": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
-    "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$AUTO_RECOVER" = 1 ]; then
+  printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+    "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$AUTO_RECOVER" = 1 ] && echo true || echo false)" \
+    "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
     "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+fi
+if [ "$AUTO_RECOVER" = 1 ]; then
+  say "auto-recover is on for this Mac (restarts a stalled or stopped provider once enrolled in Autopilot); rerun the installer without --auto-recover to turn it off"
 fi
 if [ "$SANDBOX_HEAL" = 1 ]; then
   say "Sandbox self-heal is on for this Mac (watches its own Sandbox, recovers slots, re-enrolls); rerun the installer without --sandbox-heal to turn it off"
