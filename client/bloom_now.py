@@ -118,7 +118,7 @@ def _op_names(v):
     return _names([v] if isinstance(v, str) else v)
 
 
-def _resident_ids(v):
+def _model_ids(v):
     out = []
     for x in v if isinstance(v, list) else []:
         x = _s(x.get("model_id") if isinstance(x, dict) else x)
@@ -139,8 +139,8 @@ def autopilot_part(d):
     op = d.get("autopilot_operation")
     out = dict(flags, enrolled=enrolled if isinstance(enrolled, bool) else None,
                phase=_s(d.get("autopilot_phase"), 40),
-               selected=_resident_ids(sel), selected_n=len(sel) if isinstance(sel, list) else None,
-               resident=_resident_ids(ap.get("resident_models")), operation=None)
+               selected=_model_ids(sel), selected_n=len(sel) if isinstance(sel, list) else None,
+               resident=_model_ids(ap.get("resident_models")), operation=None)
     if isinstance(op, dict):
         out["operation"] = {"id": _s(_first(op, OP_ID), 80), "kind": _s(_first(op, OP_KIND), 40), "reason": _s(op.get("reason"), 40),
                             "from": _op_names(_first(op, OP_FROM)), "to": _op_names(_first(op, OP_TO)),
