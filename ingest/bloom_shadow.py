@@ -15,6 +15,13 @@ The ledger never switches a Mac that serves more than one model, or one whose Da
 serves, nothing is simulated, and the record's `blocked` says why ("serving more than one model", "Darkbloom autopilot
 on").
 
+Fleet: the ledger side is the fleet plan (bloom_fleet_plan), not one Mac's choose(): every Mac shadow simulates is
+planned together, each other Mac counting at its simulated models, so shadow shows what herding-aware switching would have
+done. Both sides are priced twice: with the plain medians (the figures above) and fleet-adjusted, with the dilution factors
+of bloom_fleet_plan.factors() from the fleet's served models against its simulated ones, so the comparison is fair. The
+served side is the baseline the medians already describe (factor 1); the ledger side is diluted where the plan piles Macs
+on one model and boosted where it leaves one. The fleet totals in summary() add these over the Macs.
+
 Assumed, because shadow cannot know them: the owner opted in and set the Mac to auto, BloomGauge's Manager is off, a
 switch never fails, the choice survives a Darkbloom restart, and the Mac is as busy as it really was.
 
@@ -37,6 +44,7 @@ import sqlite3
 
 import bloom_accounting_index as IX
 import bloom_advice as ADV
+import bloom_fleet_plan as FP
 import bloom_network as NET
 
 MIN_GAP_S = 30 * 60           # keep in step with client/bloom_control.py (test_fleet_shadow compares the two)
@@ -53,7 +61,8 @@ PRUNE_EVERY_S = 3600          # how often one Mac's old rows are folded into its
 WINDOWS = (("24h", DAY_S), ("7d", 7 * DAY_S), ("all", None))
 SIDES = ("ledger", "served")
 COUNTS = ("assumed_switches",) + tuple(side + "_switches" for side in SIDES)
-TOTAL_COLS = (("seconds", "agree_s", "rated_s", "served_micro", "ledger_micro")
+FLEET_COLS = ("served_fleet_micro", "ledger_fleet_micro", "fleet_rated_s")   # fleet-adjusted pricing, added later: null on old rows
+TOTAL_COLS = (("seconds", "agree_s", "rated_s", "served_micro", "ledger_micro") + FLEET_COLS
               + tuple(side + k for side in SIDES for k in ("_down_s", "_down_micro")) + COUNTS)
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS shadow_state (machine_id TEXT PRIMARY KEY, started_at REAL NOT NULL, state TEXT NOT NULL)",
@@ -77,8 +86,14 @@ SCHEMA = (
 def _ready(db):
     for s in SCHEMA:
         db.execute(s)
-    if "blocked" not in {r[1] for r in db.execute("PRAGMA table_info(shadow_record)")}:   # a table from before the column
-        db.execute("ALTER TABLE shadow_record ADD COLUMN blocked TEXT")
+    added = {"shadow_record": (("blocked", "TEXT"), ("served_fleet_micro_per_day", "REAL"), ("ledger_fleet_micro_per_day", "REAL")),
+             "shadow_slot": tuple((c, "REAL") for c in FLEET_COLS),    # null on rows from before the column
+             "shadow_total": tuple((c, "REAL NOT NULL DEFAULT 0") for c in FLEET_COLS)}
+    for table, cols in added.items():   # a table from before the columns
+        have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+        for col, kind in cols:
+            if col not in have:
+                db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, kind))
 
 
 def enabled():
@@ -175,8 +190,30 @@ def switch_row(side, now, old, new, snap, net, chip, rated):
     return {"side": side, "at": now, "from": list(old), "to": list(new), "down_s": down, "down_basis": basis, "down_micro": micro}
 
 
-def step(st, snap, net, described, now):
-    """One status post for one Mac. `st` is its shadow state, None on its first post. Returns (state, credit, switches):
+def fleet_priced(net, chip, me, served, sim, others):
+    """(served, ledger) micro-USD a day for this Mac priced fleet-adjusted, or (None, None) without `others`. `others` is
+    the list of the other Macs as bloom_advice.fleet_mac() builds them plus their "served" models, their "current" being the
+    simulated ones. Both sides use bloom_fleet_plan.factors(): the served fleet is the baseline the medians describe, the
+    simulated fleet is diluted or boosted against it."""
+    if others is None:
+        return None, None
+    now_at = {me: list(served)}
+    sim_at = {me: list(sim)}
+    for o in others:
+        now_at[o["machine_id"]] = list(o.get("served", o["current"]))
+        sim_at[o["machine_id"]] = list(o["current"])
+    earn = (net.get("earnings") or {}).get("models") or {}
+    median = lambda m: (ADV._paid(earn, chip, m) or {}).get("median")   # noqa: E731
+    if not chip or not isinstance(earn, dict):
+        return None, None
+    return (FP.priced(median, served, FP.factors(net, now_at, now_at)),
+            FP.priced(median, sim, FP.factors(net, now_at, sim_at)))
+
+
+def step(st, snap, net, described, now, others=None, me=""):
+    """One status post for one Mac. `st` is its shadow state, None on its first post. `others`: the other Macs of the
+    fleet at their simulated models (see fleet_priced; None: plan this Mac alone, no fleet figures), `me`: this Mac's
+    machine_id (tie-breaks in the plan). Returns (state, credit, switches):
     credit is what the time since the previous post adds to the totals (None when that time is not counted), switches
     are the ledger's simulated switch and any switch the Mac really made. Pure: nothing is read or written."""
     snap = snap if isinstance(snap, dict) else {}
@@ -191,8 +228,12 @@ def step(st, snap, net, described, now):
     if isinstance(prev, dict) and 0 < dt <= MAX_GAP_S and prev.get("up") is True:
         rs, rl = prev.get("served_micro_per_day"), prev.get("ledger_micro_per_day")
         rated = rs is not None and rl is not None
+        fs, fl = prev.get("served_fleet_micro_per_day"), prev.get("ledger_fleet_micro_per_day")
+        fleet = fs is not None and fl is not None
         credit = {"seconds": dt, "agree_s": 0.0 if prev.get("differ") else dt, "rated_s": dt if rated else 0.0,
-                  "served_micro": dt * rs / DAY_S if rated else 0.0, "ledger_micro": dt * rl / DAY_S if rated else 0.0}
+                  "served_micro": dt * rs / DAY_S if rated else 0.0, "ledger_micro": dt * rl / DAY_S if rated else 0.0,
+                  "served_fleet_micro": dt * fs / DAY_S if fleet else 0.0, "ledger_fleet_micro": dt * fl / DAY_S if fleet else 0.0,
+                  "fleet_rated_s": dt if fleet else 0.0}
     # the Mac's minute: its snapshot is built first (it shows `seen`), then it acts on the target the last reply carried
     seen, moved = list(sim), None
     pending = clean_target(st.get("pending"))
@@ -208,7 +249,10 @@ def step(st, snap, net, described, now):
         moved = (sim, pending["models"])
         sim, switched_at = list(pending["models"]), now
     # the ledger's reply to that snapshot: the real advice for a Mac set to auto, which is where the hysteresis lives
-    advice, tgt = ADV.advise(as_if(snap, seen), described, net, "auto", False)
+    entry = None
+    if others is not None and not alone and len(set(seen)) <= 1 and net.get("ok"):   # the plan for the whole simulated fleet
+        entry = FP.plan([ADV.fleet_mac(me, as_if(snap, seen), described, net, True, seen)] + list(others), net).get(me)
+    advice, tgt = ADV.advise(as_if(snap, seen), described, net, "auto", False, entry)
     pending = None if alone else clean_target(tgt)
     alone = alone or ADV.switch_block(as_if(snap, sim))
     pick = _strs(advice.get("recommended"))
@@ -216,6 +260,7 @@ def step(st, snap, net, described, now):
     row = next((c for c in cands if c["model"] in pick), None) or {}
     rs, rl = rate(net, chip, served), rate(net, chip, sim)
     rated = rs is not None and rl is not None
+    fs, fl = fleet_priced(net, chip, me, served, sim, others)
     wait = None
     if pending is not None and set(pending["models"]) != set(sim):
         wait = blocked(now, snap, pending, sim, switched_at) or "waiting for this Mac's next check"
@@ -223,6 +268,7 @@ def step(st, snap, net, described, now):
            "why": advice.get("why"), "pick_micro_per_day": row.get("micro_per_day"), "pick_machines": row.get("machines"),
            "fits": row.get("fits"), "on_disk": row.get("on_disk"), "need_gb": row.get("need_gb"), "chip": chip,
            "served_micro_per_day": rs, "ledger_micro_per_day": rl, "waiting_for": wait,
+           "served_fleet_micro_per_day": fs, "ledger_fleet_micro_per_day": fl,
            "blocked": alone[0] if alone else None}
     switches = []
     if moved and any(m not in moved[0] for m in moved[1]):   # a switch is a model being loaded, on either side
@@ -242,11 +288,12 @@ def _flag(v):
 
 def _sums(db, mid, op, bound):
     """Raw sums of one Mac's slots and switches at or after `bound` (op ">=") or before it (op "<")."""
-    sec, agree, rated, served, ledger = db.execute(
+    sec, agree, rated, served, ledger, sf, lf, fr = db.execute(
         "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(agree_s), 0), COALESCE(SUM(rated_s), 0), COALESCE(SUM(served_micro), 0),"
-        " COALESCE(SUM(ledger_micro), 0) FROM shadow_slot WHERE machine_id = ? AND ts " + op + " ?", (mid, bound)).fetchone()
+        " COALESCE(SUM(ledger_micro), 0), COALESCE(SUM(served_fleet_micro), 0), COALESCE(SUM(ledger_fleet_micro), 0),"
+        " COALESCE(SUM(fleet_rated_s), 0) FROM shadow_slot WHERE machine_id = ? AND ts " + op + " ?", (mid, bound)).fetchone()
     raw = {"seconds": sec, "agree_s": agree, "rated_s": rated, "served_micro": served, "ledger_micro": ledger,
-           "assumed_switches": 0}
+           "served_fleet_micro": sf, "ledger_fleet_micro": lf, "fleet_rated_s": fr, "assumed_switches": 0}
     for side in SIDES:
         raw[side + "_switches"], raw[side + "_down_s"], raw[side + "_down_micro"] = 0, 0.0, 0.0
     for side, n, down, micro, assumed in db.execute(
@@ -273,6 +320,27 @@ def prune(db, mid, now):
     db.execute("DELETE FROM shadow_record WHERE machine_id = ? AND last_at < ?", (mid, cut))
 
 
+def others_of(db, machine_id, net, now):
+    """The other Macs with a fresh status, as bloom_advice.fleet_mac() builds them, at their simulated models (shadow_state;
+    what they serve when they have none yet). Movable: every Mac shadow would simulate (bloom_advice.switch_block, with
+    BloomGauge assumed off)."""
+    sims = {}
+    for mid, raw in db.execute("SELECT machine_id, state FROM shadow_state").fetchall():
+        try:
+            sims[mid] = _strs(json.loads(raw).get("sim"))
+        except (ValueError, AttributeError):
+            pass
+    out = []
+    for mid, st, described, stale in ADV._stamp(db, {machine_id}, now):
+        if stale or not isinstance(st, dict):
+            continue
+        served = served_of(st)
+        mac = ADV.fleet_mac(mid, st, described, net, ADV.switch_block(st, bloomgauge=False) is None, sims.get(mid, served))
+        mac["served"] = served
+        out.append(mac)
+    return out
+
+
 def record(db, machine_id, snap, now, described=None):
     """One status post from one Mac: advance its shadow one step and store it. Returns the record. Never part of the
     reply to the Mac: the caller sends nothing of this back."""
@@ -288,30 +356,38 @@ def record(db, machine_id, snap, now, described=None):
     if described is None:
         described = ADV.described_for(db, machine_id)
     joined = st is not None and st.get("last_at") is not None and now - st["last_at"] <= MAX_GAP_S
-    new, credit, switches = step(st, snap, NET.snapshot(db, now), described, now)
+    net = NET.snapshot(db, now)
+    new, credit, switches = step(st, snap, net, described, now, others_of(db, machine_id, net, now), machine_id)
     rec = new["latest"]
     key = json.dumps([rec["up"], rec["served"], rec["pick"], rec["ledger"], rec["fits"], rec["on_disk"], rec["blocked"]])
     rates = (rec["pick_micro_per_day"], rec["pick_machines"], rec["served_micro_per_day"], rec["ledger_micro_per_day"],
-             (rec["why"] or "")[:300])
+             (rec["why"] or "")[:300], rec["served_fleet_micro_per_day"], rec["ledger_fleet_micro_per_day"])
     try:
         if credit:
-            db.execute("INSERT INTO shadow_slot (machine_id, ts, seconds, agree_s, rated_s, served_micro, ledger_micro)"
-                       " VALUES (?,?,?,?,?,?,?) ON CONFLICT(machine_id, ts) DO UPDATE SET seconds = seconds + excluded.seconds,"
+            db.execute("INSERT INTO shadow_slot (machine_id, ts, seconds, agree_s, rated_s, served_micro, ledger_micro,"
+                       " served_fleet_micro, ledger_fleet_micro, fleet_rated_s) VALUES (?,?,?,?,?,?,?,?,?,?)"
+                       " ON CONFLICT(machine_id, ts) DO UPDATE SET seconds = seconds + excluded.seconds,"
                        " agree_s = agree_s + excluded.agree_s, rated_s = rated_s + excluded.rated_s,"
-                       " served_micro = served_micro + excluded.served_micro, ledger_micro = ledger_micro + excluded.ledger_micro",
+                       " served_micro = served_micro + excluded.served_micro, ledger_micro = ledger_micro + excluded.ledger_micro,"
+                       " served_fleet_micro = COALESCE(served_fleet_micro, 0) + excluded.served_fleet_micro,"
+                       " ledger_fleet_micro = COALESCE(ledger_fleet_micro, 0) + excluded.ledger_fleet_micro,"
+                       " fleet_rated_s = COALESCE(fleet_rated_s, 0) + excluded.fleet_rated_s",
                        (machine_id, int(now) // SLOT_S * SLOT_S, credit["seconds"], credit["agree_s"], credit["rated_s"],
-                        credit["served_micro"], credit["ledger_micro"]))
+                        credit["served_micro"], credit["ledger_micro"], credit["served_fleet_micro"],
+                        credit["ledger_fleet_micro"], credit["fleet_rated_s"]))
         for sw in switches:
             db.execute("INSERT OR REPLACE INTO shadow_switch (machine_id, at, side, from_models, to_models, down_s, down_basis,"
                        " down_micro) VALUES (?,?,?,?,?,?,?,?)", (machine_id, sw["at"], sw["side"], json.dumps(sw["from"]),
                                                                  json.dumps(sw["to"]), sw["down_s"], sw["down_basis"], sw["down_micro"]))
         if joined and new.get("row") and new.get("row_key") == key:   # the same answer as the last check: one longer row
             db.execute("UPDATE shadow_record SET last_at = ?, checks = checks + 1, pick_micro_per_day = ?, pick_machines = ?,"
-                       " served_micro_per_day = ?, ledger_micro_per_day = ?, why = ? WHERE id = ?", (now,) + rates + (new["row"],))
+                       " served_micro_per_day = ?, ledger_micro_per_day = ?, why = ?, served_fleet_micro_per_day = ?,"
+                       " ledger_fleet_micro_per_day = ? WHERE id = ?", (now,) + rates + (new["row"],))
         else:
             cur = db.execute("INSERT INTO shadow_record (machine_id, first_at, last_at, checks, counted, served, pick, ledger,"
                              " differ, fits, on_disk, pick_micro_per_day, pick_machines, served_micro_per_day,"
-                             " ledger_micro_per_day, why, blocked) VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                             " ledger_micro_per_day, why, served_fleet_micro_per_day, ledger_fleet_micro_per_day, blocked)"
+                             " VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              (machine_id, now, now, int(rec["up"]), json.dumps(rec["served"]), json.dumps(rec["pick"]),
                               json.dumps(rec["ledger"]), int(rec["differ"]), _flag(rec["fits"]), _flag(rec["on_disk"])) + rates
                              + (rec["blocked"],))
@@ -373,6 +449,10 @@ def figures(raw, actual_estimated):
            "diff_micro": round(ledger - served) if known else None,
            "diff_pct": round(100 * (ledger - served) / served, 1) if known and served > 0 else None,
            "assumed_switches": raw["assumed_switches"]}
+    fleet = raw["fleet_rated_s"] > 0   # null on rows from before fleet pricing
+    out["fleet_rated_hours"] = round(raw["fleet_rated_s"] / 3600, 2)
+    out["served_fleet_est_micro"] = round(raw["served_fleet_micro"] - raw["served_down_micro"]) if fleet else None
+    out["ledger_fleet_est_micro"] = round(raw["ledger_fleet_micro"] - raw["ledger_down_micro"]) if fleet else None
     for side in SIDES:
         out[side + "_switches"] = raw[side + "_switches"]
         out[side + "_down_s"] = round(raw[side + "_down_s"], 1)
@@ -383,7 +463,8 @@ def figures(raw, actual_estimated):
 def _recent(db, mid):
     """The newest run-length rows of the record for one Mac, newest first."""
     cols = ("first_at", "last_at", "checks", "counted", "served", "pick", "ledger", "differ", "fits", "on_disk",
-            "pick_micro_per_day", "pick_machines", "served_micro_per_day", "ledger_micro_per_day", "why", "blocked")
+            "pick_micro_per_day", "pick_machines", "served_micro_per_day", "ledger_micro_per_day", "why", "blocked",
+            "served_fleet_micro_per_day", "ledger_fleet_micro_per_day")
     out = []
     for r in db.execute("SELECT " + ", ".join(cols) + " FROM shadow_record WHERE machine_id = ? ORDER BY id DESC LIMIT ?",
                         (mid, RECENT)).fetchall():
@@ -394,6 +475,19 @@ def _recent(db, mid):
             d[k] = None if d[k] is None else bool(d[k])
         out.append(d)
     return out
+
+
+def fleet_totals(w):
+    """The fleet's money over one window, from the summed figures `w`: what the Macs served, what the ledger's plan would
+    have earned priced with the same fleet adjustment on both sides, and the same plan priced with the plain medians. The
+    adjusted pair covers only the time fleet pricing was recorded (fleet_rated_hours), None before that. diff_micro is the
+    adjusted ledger minus served."""
+    if not w or w["served_fleet_est_micro"] is None:
+        return {"served_micro": None, "ledger_micro": None, "ledger_unadjusted_micro": w["ledger_est_micro"] if w else None,
+                "diff_micro": None, "diff_pct": None, "hours": w["fleet_rated_hours"] if w else None}
+    s, l = w["served_fleet_est_micro"], w["ledger_fleet_est_micro"]
+    return {"served_micro": s, "ledger_micro": l, "ledger_unadjusted_micro": w["ledger_est_micro"], "diff_micro": l - s,
+            "diff_pct": round(100 * (l - s) / s, 1) if s > 0 else None, "hours": w["fleet_rated_hours"]}
 
 
 def summary(db, now, ids=None, names=None):
@@ -431,9 +525,11 @@ def summary(db, now, ids=None, names=None):
         through = None
     started = [m["started_at"] for m in machines if m["started_at"] is not None]
     return {"at": now, "on": enabled(), "started_at": min(started) if started else None, "machines": machines, "total": total,
+            "fleet": {k: fleet_totals(total[k]) for k, _ in WINDOWS},
             "earnings_through": through, "network": {"ok": net["ok"], "as_of": net["as_of"], "error": net["error"]},
             "assumed_load_s": ASSUMED_LOAD_S, "min_gap_s": MIN_GAP_S, "step_s": SLOT_S, "keep_s": KEEP_S,
-            "basis": "Estimates use Darkbloom's public median earnings a day for each Mac's chip and model; a Mac serving"
+            "basis": "Estimates use Darkbloom's public median earnings a day for each Mac's chip and model (the fleet totals also"
+                     " adjust both sides for how many of our Macs share a model); a Mac serving"
                      " several models counts as its best-paid one. Each switch is charged the model's load time as Darkbloom"
                      " measured it on that Mac, or %d seconds where it has no measurement. The ledger leaves a Mac alone"
                      " while it serves more than one model or Darkbloom's autopilot is on." % ASSUMED_LOAD_S}
