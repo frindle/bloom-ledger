@@ -15,13 +15,16 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import bloom_actions as AC
 import bloom_control as C
 import bloom_power_lib as P
 import bloom_restore as R
+import bloom_sandbox_watch as W
 
 CONFIG_NAME = "control.json"
+OWNER = "bl-action"                      # the maintenance marker's owner while an action restarts Darkbloom
 
 
 def enabled(client_dir):
@@ -88,6 +91,19 @@ def _outcome(home, st, now, p, run, binary, sandbox_bin, plist):
     for tool, _ in steps:
         if not bins.get(tool):
             return "skipped:no-binary" if tool == AC.DB else "skipped:sandbox-not-found"
+    mark = None
+    if AC.ACTIONS[p["name"]]["restart"]:
+        mark = SimpleNamespace(marker=Path(home) / W.MARKER_NAME)
+        if not W.claim_marker(mark, W.RESTART_MARKER_S, "remote action restart", OWNER, now):
+            return "skipped:hold"        # another owner holds the marker (or its lock is unusable): restart nothing
+    try:
+        return _run_steps(home, st, rs, now, steps, bins, run)
+    finally:
+        if mark is not None:
+            W.clear_marker(mark, OWNER)
+
+
+def _run_steps(home, st, rs, now, steps, bins, run):
     for tool, argv in steps:
         if argv == ["restart"]:      # counted before it runs, so a restart that fails still uses up the hour
             rs["restarts"] = [t for t in rs["restarts"] if now - t < 24 * 3600] + [now]

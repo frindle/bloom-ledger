@@ -39,6 +39,7 @@ CMD_TIMEOUT_S = 60
 SANDBOX_TIMEOUT_S = 30
 RESTART_TIMEOUT_S = W.RESTART_TIMEOUT_S      # shared with auto-recover
 OWNER = "bl-restore"
+SETTLE_MARKER_S = 180          # after a successful restart the hold shrinks to this (recover uses the same)
 PROBE_TIMEOUT_S = 5
 MAX_ITEMS = 16
 SANDBOX_REL = "app/DarkbloomSandbox.app/Contents/MacOS/darkbloom-sandbox"
@@ -299,7 +300,10 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
             rc = 1
         ok = rc == 0
     if need_restart:
-        W.clear_marker(mark, OWNER)
+        if ok:       # a restarted provider is still settling: keep a short hold (our own marker, one locked step), as recover does
+            W.claim_marker(mark, SETTLE_MARKER_S, "settings restore settling", OWNER, time.time(), shrink=True)
+        else:
+            W.clear_marker(mark, OWNER)
     rs["failed_at"] = None if ok else now
     done = {"at": _stamp(now), "key": tried["keys"][0], "outcome": "ok" if ok else "failed", "seconds": int(time.time() - t0)}
     rs["last"] = done

@@ -25,10 +25,17 @@ way; any hold marker (the Sandbox healer's, ours, anyone's); a restart within RE
 `restore.restarts` history).
 Ladder, no hard cap: the first restart once the condition has held, then at least 15, 30 and 60 min (then 60 again) between tries
 while it stays broken. A try whose condition holds again afterwards counts as failed; two failed tries raise an alert on the ledger
-(`provider-recover-failed`). The ladder starts over once the provider has been healthy for HEALTHY_RESET_S (30 min).
+(`provider-recover-failed`). From the second failed try the state stays "failing" (whatever the guards or the ladder wait say)
+until the provider is healthy again, so one outage is one alert, never a flapping one. A marker lock that can never be taken
+counts as a failed try like a failed restart. The ladder starts over once the provider has been healthy for HEALTHY_RESET_S.
 A restart in flight writes the maintenance marker (owner bl-recover) that the Sandbox healer and auto-restore wait on, and leaves a
 short tail marker when it ends. Every restart is added to `restore.restarts`, shared with auto-restore and the remote actions.
-State is `recover` in <home>/ledger-control.json. The status post carries counts, enums and timestamps only."""
+State is `recover` in <home>/ledger-control.json. The status post carries counts, enums and timestamps only. Its fixed enums:
+  state        idle, healthy, watching, waiting, blocked, stopped, restarted, failing
+  phase        active, paused, waiting, shadow, transitioning, recovering, off, unknown (any other value in the state file)
+  condition    not-running, stalled, disconnected
+  waiting_for  no-state, no-autopilot, owner-stop, not-loaded, bloomgauge, phase, autopilot-transitioning, autopilot-recovering,
+               hold, own-hold, draining, recent-restart, update-lock, operation, ladder, no-binary, dry-run, marker-lock"""
 import fcntl
 import json
 import os
@@ -61,7 +68,8 @@ ACT_ALWAYS = ("active", "paused")
 ACT_WITHOUT_GAUGE = ("waiting", "shadow")
 NEVER_PHASES = ("transitioning", "recovering")
 CONDITIONS = ("not-running", "stalled", "disconnected")
-OPS_PATTERN = r"[d]arkbloom (autopilot|update|restart|switch)( |$)"
+PHASES = ACT_ALWAYS + ACT_WITHOUT_GAUGE + NEVER_PHASES + ("off", "unknown")
+OPS_PATTERN = r"[d]arkbloom (autopilot|update|restart|switch|stop|start)( |$)"
 GAUGE_APP_GLOBS = ("/Applications", "~/Applications")
 
 
@@ -238,6 +246,10 @@ def _block(rc, now, state, phase=None, cond=None, why=None, held=None, enabled_=
     nxt = None
     if rc["tries"] and rc["last_try"] is not None:
         nxt = _stamp(rc["last_try"] + _wait_s(rc["tries"]))
+    if rc["failed"] >= ALERT_AFTER and state in ("watching", "waiting", "blocked", "restarted", "idle") and cond is not None:
+        state = "failing"                # one outage, one stable alert: it clears only when the provider is healthy again
+    if phase is not None and phase not in PHASES:
+        phase = "unknown"
     out = {"enabled": enabled_, "state": state, "tries": rc["tries"], "failed_tries": rc["failed"]}
     for k, v in (("phase", phase), ("condition", cond), ("waiting_for", why), ("held_s", held), ("next_at", nxt)):
         if v is not None:
@@ -282,14 +294,15 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
         else:
             rc["healthy_since"] = None
         save()
+        if not ok_now and rc["failed"] >= ALERT_AFTER:      # a provider just restarted and not yet connected: still the same outage
+            return _block(rc, now, "failing", phase)
         return _block(rc, now, "healthy" if ok_now else "idle", phase)
     rc["healthy_since"] = None
-    if cond == "not-running":
-        loaded, on = (agent or (lambda: launch_agent(run)))()
-        if not (loaded and on):          # stopped on purpose, or not installed: not a failure
-            rc["since"] = {}
-            save()
-            return _block(rc, now, "stopped", phase, cond, "owner-stop" if not on else "not-loaded")
+    loaded, on = (agent or (lambda: launch_agent(run)))()      # the owner's intent, whatever is wrong with the provider
+    if not on or (cond == "not-running" and not loaded):       # `darkbloom stop` disabled the agent, or it is not installed
+        rc["since"] = {}
+        save()
+        return _block(rc, now, "stopped", phase, cond, "owner-stop" if not on else "not-loaded")
     why = None
     ok, why = phase_allows(phase, (gauge or (lambda: gauge_installed(snap)))())
     if ok:
@@ -330,8 +343,17 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
     # the marker is claimed first, in one locked step: another owner's hold means no restart from us
     if not W.claim_marker(_marker(home), MARKER_S, "provider recovery", OWNER, now):
         rc["since"] = {}
+        if W.read_marker(_marker(home), now):
+            save()
+            return _block(rc, now, "blocked", phase, cond, "hold", held)
+        # no live hold, yet the claim failed: the lock file cannot be opened or written. That is a failed try, so a Mac whose
+        # lock never works reaches "failing" (and the ledger's alert) instead of waiting for a hold that is not there
+        rc["tries"] += 1
+        rc["last_try"] = now
+        rc["failed"] += 1
+        rc["judged"] = rc["tries"]
         save()
-        return _block(rc, now, "blocked", phase, cond, "hold", held)
+        return _block(rc, now, "blocked", phase, cond, "marker-lock", held)
     # a restart: counted (and the Sandbox healer told to wait) before it runs, so a restart that fails still counts
     rs = R._rs(st)
     rs["restarts"] = [t for t in rs["restarts"] if now - t < 24 * 3600] + [now]

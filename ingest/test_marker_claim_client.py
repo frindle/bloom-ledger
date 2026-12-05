@@ -106,7 +106,10 @@ def test_recover_gives_up_when_the_claim_fails(tmp_path, monkeypatch):
     r = TR.Rig(tmp_path)
     r.state(connected=False, t=NOW)
     r.go(NOW)
-    monkeypatch.setattr(W, "claim_marker", deny)
+    def lose(paths, seconds, reason, owner, now, shrink=False):      # another owner takes the marker between our look and our claim
+        paths.marker.write_text(json.dumps({"until": 10 ** 11, "reason": "x", "owner": "bl-autofix", "set_at": now}))
+        return False
+    monkeypatch.setattr(W, "claim_marker", lose)
     r.state(connected=False, t=NOW + RC.HOLD_S)
     out = r.go(NOW + RC.HOLD_S)
     assert r.restarts() == [] and out["state"] == "blocked" and out["waiting_for"] == "hold" and r.history() == []
@@ -119,6 +122,11 @@ def test_recover_settling_marker_is_one_step_and_foreign_hold_survives(tmp_path)
     r.state(connected=False, t=NOW + RC.HOLD_S)
     r.go(NOW + RC.HOLD_S)
     assert len(r.restarts()) == 1 and read_home(r.home)["owner"] == RC.OWNER
+    # a foreign hold written later is neither shortened nor cleared by our own settling step or clear
+    W.claim_marker(RC._marker(r.home), 10 ** 6, "x", "bl-share", 2 * NOW)
+    W.claim_marker(RC._marker(r.home), RC.TAIL_MARKER_S, "s", RC.OWNER, 2 * NOW, shrink=True)
+    W.clear_marker(RC._marker(r.home), RC.OWNER)
+    assert read_home(r.home)["owner"] == "bl-share" and read_home(r.home)["until"] == 2 * NOW + 10 ** 6
 
 
 def read_home(home):
@@ -159,7 +167,7 @@ def test_auto_restore_claims_for_the_restart_then_clears(tmp_path):
         pytest.skip("setting does not need a restart in this table")
     assert out["outcome"] in ("ok", "failed")
     assert any(m and m["owner"] == R.OWNER for m in r.markers_seen)
-    assert not (r.home / W.MARKER_NAME).exists()
+    assert read_home(r.home)["owner"] == R.OWNER and read_home(r.home)["until"] <= __import__("time").time() + 181      # a short settling hold stays after a good restart
 
 
 def test_auto_restore_gives_up_when_the_claim_fails(tmp_path, monkeypatch):

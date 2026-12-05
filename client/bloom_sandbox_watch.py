@@ -731,7 +731,7 @@ def _tier3(paths, obs, act, state, ops, now, dry, claimed=False):
             ok, msg = run_recovery(paths, obs, ops, now)
             state["last_fix"] = {"what": "slot-recovery", "outcome": "ok" if ok else "failed", "at": _stamp(now)}
             if ok:
-                claim_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", OWNER_FIX, now, shrink=True)
+                claim_marker(paths, FIX_TAIL_MARKER_S, "slot auto-fix settling", OWNER_FIX, time.time(), shrink=True)
             else:
                 clear_marker(paths, OWNER_FIX)
                 state["autofix_failed"] = msg

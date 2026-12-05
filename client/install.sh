@@ -114,6 +114,10 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
   rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
+  # the marker's lock file and the ledger's own control state (it holds the auto-recover state); the marker itself only when
+  # one of our owners (bl-*) wrote it, never another tool's
+  rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
+  if grep -q '"owner": "bl-' "$DBK/sandbox-maintenance.json" 2>/dev/null; then rm -f "$DBK/sandbox-maintenance.json"; fi
   if [ "$DELETE_DATA" = 1 ]; then
     rm -rf "$DBK/ledger-spool"
     say "removed the LaunchAgents, the client, the Keychain token and the spool. Darkbloom's own files were not touched."
