@@ -2,12 +2,22 @@
 no macmon, no Darkbloom, no real daemon-state.json."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sp = importlib.util.spec_from_file_location("bloom_power_lib_re", HERE / "bloom_power_lib.py")
-L = importlib.util.module_from_spec(sp)
-sp.loader.exec_module(L)
+sys.path.insert(0, str(HERE))        # client/bloom-power-log.py imports bloom_power_lib (installed beside it)
+
+
+def _load(name, path):
+    sp = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m)
+    return m
+
+
+L = _load("bloom_power_lib_re", HERE / "bloom_power_lib.py")
+S = _load("bloom_power_log_re", HERE.parent / "client" / "bloom-power-log.py")
 
 T0 = 1_800_000_000.0
 
@@ -191,3 +201,174 @@ def test_python39_compile_of_client_files():
     import ast
     for f in (HERE / "bloom_power_lib.py", HERE.parent / "client" / "bloom-power-log.py", HERE.parent / "client" / "bloom_archive.py"):
         ast.parse(f.read_text(), feature_version=(3, 9))
+
+
+# ---------------------------------------------------------------- fix round 1
+def test_state_age_limit_is_the_daemon_state_readers():
+    assert L.DAEMON_STATE_MAX_AGE_S == 45.0
+    assert not hasattr(L, "REQUEST_STATE_MAX_AGE_S")
+
+
+def test_state_age_limit_shared_by_both_readers(tmp_path):
+    p = tmp_path / "daemon-state.json"
+    p.write_text(json.dumps({"written_at": T0, "running_requests": []}))
+    assert L.read_running_requests(p, T0 + 44)["ok"] and L.read_daemon_state(p, T0 + 44)["ok"]
+    assert not L.read_running_requests(p, T0 + 46)["ok"] and not L.read_daemon_state(p, T0 + 46)["ok"]
+
+
+def test_sample_before_start_is_not_credited_and_one_after_is():
+    """A request first seen late gets the earlier samples from its start on (not before), out of the idle baseline."""
+    tr, rows = tracker()
+    tr.step(T0, st(T0), [])
+    tr.step(T0 + 1, st(T0 + 1), samples(T0, 2, w=20.0, g=2.0))                    # T0+0.5 (no dt yet), T0+1.0
+    tr.step(T0 + 2, st(T0 + 2), samples(T0 + 1, 2, w=20.0, g=2.0))                # T0+1.5, T0+2.0
+    tr.step(T0 + 3, st(T0 + 3), samples(T0 + 2, 2, w=60.0, g=9.0))                # T0+2.5, T0+3.0: a request runs, unseen
+    tr.step(T0 + 4, st(T0 + 4, ("aaaaaaaa", 1.8, 9)), samples(T0 + 3, 2, w=100.0, g=40.0))   # first seen; it began at T0+2.2
+    tr.step(T0 + 5, st(T0 + 5), samples(T0 + 4, 2, w=100.0, g=40.0))
+    r = rows[0]
+    assert r["start_ts"] == round(T0 + 2.2, 3)
+    # T0+2.0 is before the start (stays idle); T0+2.5 and T0+3.0 are credited late, then 4 live samples
+    assert r["samples"] == 6 and r["energy_j"] == 60.0 * 0.5 * 2 + 100.0 * 0.5 * 4 and "estimated" in r["flags"]
+    assert r["gpu_j"] == 9.0 * 0.5 * 2 + 40.0 * 0.5 * 4
+    assert (T0 + 2.0, 20.0) in tr.base and (T0 + 2.5, 60.0) not in tr.base and (T0 + 3.0, 60.0) not in tr.base
+
+
+def test_retro_sample_leaves_the_baseline_and_flags_estimated():
+    tr, rows = tracker()
+    t = idle(tr, secs=10, w=20.0)
+    n0 = len(tr.base)
+    tr.step(t + 1, st(t + 1), samples(t, 2, w=80.0, g=10.0))          # two samples that belong to a request not yet seen
+    assert len(tr.base) == n0 + 2
+    tr.step(t + 2, st(t + 2, ("bbbbbbbb", 1.6, 3)), samples(t + 1, 2, w=80.0, g=10.0))     # start = t + 0.4
+    assert (t + 0.5, 80.0) not in tr.base and (t + 1.0, 80.0) not in tr.base
+    tr.step(t + 3, st(t + 3), samples(t + 2, 2, w=80.0, g=10.0))
+    r = rows[0]
+    assert "estimated" in r["flags"] and r["energy_j"] == 40.0 * r["samples"]
+    assert r["samples"] == 6 and r["incr_j"] == round(6 * 60.0 * 0.5, 3)
+
+
+def test_sandbox_vm_is_not_idle_and_flags_overlapping_requests():
+    tr, rows = tracker()
+    tr.step(T0, st(T0), [])
+    tr.sandbox = True
+    tr.step(T0 + 1, st(T0 + 1), samples(T0, 2, w=70.0))
+    assert tr.base == []                                   # a Sandbox VM's load is no idle baseline
+    tr.step(T0 + 2, st(T0 + 2, ("aaaaaaaa", 0.1, 1)), samples(T0 + 1, 2, w=70.0))
+    tr.step(T0 + 3, st(T0 + 3, ("aaaaaaaa", 1.1, 2)), samples(T0 + 2, 2, w=70.0))
+    tr.step(T0 + 4, st(T0 + 4), samples(T0 + 3, 2, w=70.0))
+    assert "sandbox" in rows[0]["flags"] and "contended" not in rows[0]["flags"]
+    tr2, rows2 = tracker()
+    t = idle(tr2, secs=4, w=20.0)
+    tr2.step(t + 1, st(t + 1, ("cccccccc", 0.1, 1)), samples(t, 2, w=70.0))
+    tr2.step(t + 2, st(t + 2, ("cccccccc", 1.1, 2)), samples(t + 1, 2, w=70.0))
+    tr2.step(t + 3, st(t + 3), samples(t + 2, 2, w=70.0))
+    assert "sandbox" not in rows2[0]["flags"]
+
+
+def _feed_reader(items):
+    class R:
+        def drain(self):
+            out, items[:] = list(items), []
+            return out
+    return R()
+
+
+def test_feed_power_gpu_is_gpu_power_not_cpu_power():
+    win = S.Window(T0)
+    out = S.feed_power(win, _feed_reader([(T0 + 1, 50.0, 0.4, (11.0, 33.0)), (T0 + 2, 52.0, 0.5, None)]))
+    assert out == [(T0 + 1, 50.0, 33.0), (T0 + 2, 52.0, None)]
+
+
+def test_gpu_joules_in_a_request_row_come_from_gpu_power(monkeypatch, tmp_path):
+    import time
+    B = time.time() - 10             # the sampler reads the real clock: the state files stay fresh
+    monkeypatch.setattr(S.L, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(S, "dbk_process_up", lambda pid: True)
+    monkeypatch.setattr(S, "probe_other_work", lambda n: [])
+    rows = []
+    req = L.RequestEnergy(write=rows.append)
+    win = S.Window(B)
+    sd = tmp_path / "daemon-state.json"
+
+    def poll(now, running, items):
+        sd.write_text(json.dumps({"written_at": now, "running_requests": running}))
+        S.sample_once(win, _feed_reader(items), sandbox_read=lambda n: (0, ""), req=req)
+    poll(B + 1, [], [(B + 0.5, 100.0, None, (11.0, 33.0))])
+    poll(B + 2, [{"ref": "aaaaaaaa", "model": "m", "elapsed_seconds": 0.5, "output_tokens": 1}],
+         [(B + 1.0, 100.0, None, (11.0, 33.0)), (B + 1.5, 100.0, None, (11.0, 33.0))])
+    poll(B + 3, [{"ref": "aaaaaaaa", "model": "m", "elapsed_seconds": 1.5, "output_tokens": 5}],
+         [(B + 2.0, 100.0, None, (11.0, 33.0)), (B + 2.5, 100.0, None, (11.0, 33.0))])
+    poll(B + 4, [], [(B + 3.0, 100.0, None, (11.0, 33.0))])
+    assert len(rows) == 1
+    assert rows[0]["gpu_j"] != "" and rows[0]["gpu_j"] == round(33.0 * 0.5 * rows[0]["samples"], 3)
+
+
+def test_sample_once_sets_other_work_and_sandbox_on_the_tracker(monkeypatch, tmp_path):
+    monkeypatch.setattr(S.L, "HOME_DIR", tmp_path)
+    monkeypatch.setattr(S, "dbk_process_up", lambda pid: True)
+    others = [["some-editor"]]
+    monkeypatch.setattr(S, "probe_other_work", lambda n: others[0])
+    req = L.RequestEnergy()
+    win = S.Window(T0)
+    S.sample_once(win, _feed_reader([]), sandbox_read=lambda n: (2, ""), req=req)
+    assert req.other_work is True and req.sandbox is True
+    others[0] = []
+    S.sample_once(win, _feed_reader([]), sandbox_read=lambda n: (0, ""), req=req)
+    assert req.other_work is False and req.sandbox is False
+    others[0] = [L.SYSTEM_HEAVY_TAG + "x"]               # system work is not the operator's work
+    S.sample_once(win, _feed_reader([]), sandbox_read=lambda n: (0, ""), req=req)
+    assert req.other_work is False
+
+
+def test_window_first_dt_is_the_real_interval():
+    w = S.Window(T0, T0 - 0.5)                       # the previous window's last sample was 0.5 s before
+    for i in range(120):
+        w.add_power(T0 + 0.5 * i, 10.0, None)
+    assert w.covered_s == 60.0 and w.energy_ws == 600.0
+    w = S.Window(T0 - 60)                            # nothing before: a second, as always
+    w.add_power(T0, 10.0, None)
+    assert w.covered_s == 1.0
+
+
+class FakeProc:
+    def __init__(self, alive=True):
+        self.alive, self.terminated, self.stdout = alive, 0, iter(())
+
+    def poll(self):
+        return None if self.alive else 0
+
+    def terminate(self):
+        self.terminated += 1
+
+    def wait(self):
+        return 0
+
+
+def test_macmon_restarts_only_when_the_interval_differs():
+    r = S.MacmonReader("/nonexistent/macmon")
+    r.proc, r.running_ms = FakeProc(), S.MACMON_SLOW_MS
+    r.set_interval(S.MACMON_SLOW_MS)
+    assert r.proc.terminated == 0 and not r.restart_now
+    r.set_interval(S.MACMON_FAST_MS)
+    assert r.proc.terminated == 1 and r.restart_now
+    r.set_interval(S.MACMON_FAST_MS)                  # the same again: it is already being restarted
+    r.set_interval(S.MACMON_SLOW_MS)
+    assert r.proc.terminated == 1
+    r.restart_now = False                             # restarted; this one runs at the fast interval
+    r.running_ms = S.MACMON_FAST_MS
+    r.set_interval(S.MACMON_FAST_MS)                  # what it already has: nothing
+    assert r.proc.terminated == 1 and not r.restart_now
+
+
+def test_macmon_start_reads_the_current_interval(monkeypatch):
+    r = S.MacmonReader("/nonexistent/macmon")
+    seen = []
+
+    def popen(cmd, **kw):
+        seen.append(cmd)
+        r.stop.set()                                  # one run only
+        return FakeProc(alive=False)
+    monkeypatch.setattr(S.subprocess, "Popen", popen)
+    r.set_interval(S.MACMON_FAST_MS)                  # while macmon is not running yet
+    r._run()
+    assert seen == [["/nonexistent/macmon", "pipe", "-i", str(S.MACMON_FAST_MS)]] and r.running_ms == S.MACMON_FAST_MS

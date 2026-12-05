@@ -272,7 +272,10 @@ def counter_delta(prev, cur):
     return cur - prev if cur >= prev else cur
 
 
-def read_daemon_state(path, now, max_age_s=45.0):
+DAEMON_STATE_MAX_AGE_S = 45.0    # daemon-state.json older than this says nothing (read_daemon_state, read_running_requests)
+
+
+def read_daemon_state(path, now, max_age_s=DAEMON_STATE_MAX_AGE_S):
     """Return dict(ok, pid, inference_active, request_work_pending, requests, tokens, warm_models,
     load_transition_active, age_s). ok=False when missing/corrupt/stale (never raises)."""
     try:
@@ -1382,7 +1385,9 @@ def matching_qa(rows, cls, paid_entries, windows, tol_s=EARN_TOL_S):
 #   gpu_j     the same split for macmon's gpu_power
 #   flags     comma list of: partial (energy misses part of the request: seen first when already running, a gap longer
 #             than MAX_DT, or the sampler or daemon state stopped), short (seen in one daemon-state read only),
-#             contended (the operator's own work, other_work, ran during it)
+#             contended (the operator's own work, other_work, ran during it), sandbox (a Darkbloom Sandbox VM ran during it:
+#             its load is in the request's energy), estimated (part of the energy is from before the request was first
+#             seen, credited from its start time, which is only known to about a state write)
 REQUEST_COLUMNS = ["ref", "model", "start_ts", "end_ts", "output_tokens", "energy_j", "incr_j", "gpu_j", "samples",
                    "max_concurrency", "flags"]
 REQUEST_BRIDGE = "requests-{month}.csv"          # power dir
@@ -1390,11 +1395,11 @@ REQUEST_MAX_DT_S = 5.0                           # a longer gap between two macm
 REQUEST_BASELINE_S = 600.0                       # idle baseline window
 REQUEST_FORGET_S = 600.0                         # finished refs are remembered this long (a ref that returns is ignored)
 REQUEST_PARTIAL_ELAPSED_S = 3.0                  # first seen already running longer than this: its start was missed
-REQUEST_STATE_MAX_AGE_S = 15.0                   # daemon-state.json older than this says nothing about what is running
-REQUEST_FLAGS = ("partial", "short", "contended")
+REQUEST_RECENT_S = 30.0                          # idle samples kept this long, to credit the time before a request was first seen
+REQUEST_FLAGS = ("partial", "short", "contended", "sandbox", "estimated")
 
 
-def read_running_requests(path, now, max_age_s=REQUEST_STATE_MAX_AGE_S):
+def read_running_requests(path, now, max_age_s=DAEMON_STATE_MAX_AGE_S):
     """daemon-state.json -> {"ok", "written_at", "running": [{ref, model, elapsed, tokens}], "load_transition"}.
     ok=False when missing, corrupt or older than max_age_s (running is then []). Entries without a string ref or a
     number elapsed_seconds are skipped. Never raises."""
@@ -1451,6 +1456,8 @@ class RequestEnergy:
         self.base = []               # (ts, watts) idle samples of the last baseline_s seconds
         self._median = (None, None)  # (len/last ts key, value)
         self.other_work = False      # the operator's own work is running (set by the sampler's poll)
+        self.sandbox = False         # a Darkbloom Sandbox VM is running (set by the sampler's poll): no idle baseline
+        self.recent = []             # (ts, watts, gpu_w, dt, in_base, other_work, sandbox) samples taken with no request known
         self.load_transition = False
         self.prev_ts = None          # time of the previous macmon sample
         self.last_written_at = None
@@ -1475,6 +1482,38 @@ class RequestEnergy:
             del self.base[:i]
 
     # -------------------------------------------------------------- following
+    def _unbase(self, ts, w):
+        for i in range(len(self.base) - 1, -1, -1):
+            if self.base[i] == (ts, w):
+                del self.base[i]
+                return
+
+    def _retro(self, r):
+        """Samples taken before r was first seen but at or after its start belong to it (they were idle or unattributed)."""
+        mine = [e for e in self.recent if e[0] >= r["start"]]
+        if not mine:
+            return
+        self.recent = [e for e in self.recent if e[0] < r["start"]]
+        for ts, w, _g, _dt, in_base, _o, _s in mine:
+            if in_base:
+                self._unbase(ts, w)
+        base = self.baseline()
+        for ts, w, g, gap, _b, oth, sbx in mine:
+            if gap > self.max_dt:
+                r["flags"].add("partial")
+                continue
+            r["energy"] = (r["energy"] or 0.0) + w * gap
+            if g is not None:
+                r["gpu"] = (r["gpu"] or 0.0) + g * gap
+            if base is not None:
+                r["incr"] = (r["incr"] or 0.0) + max(0.0, w - base) * gap
+            r["samples"] += 1
+            r["flags"].add("estimated")
+            if oth:
+                r["flags"].add("contended")
+            if sbx:
+                r["flags"].add("sandbox")
+
     def _observe(self, state):
         wa = state["written_at"]
         for e in state["running"]:
@@ -1489,6 +1528,7 @@ class RequestEnergy:
                                         "flags": set()}
                 if e["elapsed"] > self.partial_elapsed_s:
                     r["flags"].add("partial")
+                self._retro(r)
             r["seen"] += 1
             r["last"] = max(r["last"], wa)
             if e["tokens"] is not None:
@@ -1500,9 +1540,12 @@ class RequestEnergy:
     def _credit(self, ts, w, gpu_w, refs):
         dt = None if self.prev_ts is None else ts - self.prev_ts
         self.prev_ts = ts
-        idle = not refs and not self.load_transition and not self.other_work
+        idle = not refs and not self.load_transition and not self.other_work and not self.sandbox
         if idle:
             self._idle_sample(ts, w)
+        if not refs and dt is not None and dt > 0:
+            self.recent = [e for e in self.recent if e[0] >= ts - REQUEST_RECENT_S]
+            self.recent.append((ts, w, gpu_w, dt, idle, self.other_work, self.sandbox))
         if not refs or dt is None or dt <= 0:
             return
         reqs = [self.active[r] for r in refs if self.active[r]["start"] <= ts]
@@ -1524,6 +1567,8 @@ class RequestEnergy:
             r["maxc"] = max(r["maxc"], n)
             if self.other_work:
                 r["flags"].add("contended")
+            if self.sandbox:
+                r["flags"].add("sandbox")
 
     def step(self, now, state, samples):
         """One look: the macmon samples since the last look, then the daemon state. -> finished rows written."""

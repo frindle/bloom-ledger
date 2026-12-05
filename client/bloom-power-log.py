@@ -72,10 +72,10 @@ def find_macmon():
 class Window:
     """Accumulates one row's worth of observations. Pure: no IO."""
 
-    def __init__(self, start_ts):
+    def __init__(self, start_ts, prev_sample_ts=None):
         self.start = start_ts
         self.samples = []            # (ts, watts, gpu)
-        self.last_sample_ts = None
+        self.last_sample_ts = prev_sample_ts     # the previous window's last sample: the first dt is then a real interval (only the process's very first sample counts 1 s)
         self.energy_ws = 0.0         # watt-seconds, trapezoid-free: watts * capped dt
         self.covered_s = 0.0
         self.polls = 0
@@ -269,8 +269,10 @@ class MacmonReader:
 
     def __init__(self, binary):
         self.binary = binary
-        self.interval_ms = MACMON_SLOW_MS
+        self.interval_ms = MACMON_SLOW_MS     # the interval wanted
+        self.running_ms = None                # the interval the running macmon was started with
         self.restart_now = False
+        self.lock = threading.Lock()          # interval_ms, running_ms, proc and restart_now change under it
         self.q = queue.Queue()
         self.stop = threading.Event()
         self.proc = None
@@ -284,8 +286,11 @@ class MacmonReader:
         backoff = 5
         while not self.stop.is_set():
             try:
-                self.proc = subprocess.Popen([self.binary, "pipe", "-i", str(self.interval_ms)], stdout=subprocess.PIPE,
-                                             stderr=subprocess.DEVNULL, text=True)
+                with self.lock:          # the interval is read where the process is made: set_interval cannot slip between
+                    self.running_ms = self.interval_ms
+                    self.restart_now = False
+                    self.proc = subprocess.Popen([self.binary, "pipe", "-i", str(self.running_ms)], stdout=subprocess.PIPE,
+                                                 stderr=subprocess.DEVNULL, text=True)
                 for line in self.proc.stdout:
                     parsed = L.parse_macmon_line(line)
                     if parsed:
@@ -294,24 +299,24 @@ class MacmonReader:
                 self.proc.wait()
             except OSError:
                 pass
-            if self.restart_now:         # set_interval asked for it: no backoff
-                self.restart_now = False
+            with self.lock:
+                again, self.restart_now = self.restart_now, False
+            if again:                    # set_interval asked for it: no backoff
                 continue
             if self.stop.wait(backoff):
                 break
             backoff = min(backoff * 2, 300)
 
     def set_interval(self, ms):
-        """Run macmon at ms from now on (restarts it when the interval changes)."""
-        if ms == self.interval_ms:
-            return
-        self.interval_ms = ms
-        self.restart_now = True
-        try:
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
-        except OSError:
-            pass
+        """Run macmon at ms from now on. The running macmon is restarted only when it runs at another interval."""
+        with self.lock:
+            self.interval_ms = ms
+            try:
+                if self.proc is not None and self.proc.poll() is None and self.running_ms != ms and not self.restart_now:
+                    self.restart_now = True
+                    self.proc.terminate()
+            except OSError:
+                pass
 
     def drain(self):
         out = []
@@ -663,6 +668,7 @@ def sample_once(win, reader, sandbox_read=None, net=None, req=None):
     win.add_poll(up, ds, others, sandbox)
     if req is not None:
         req.other_work = any(not o.startswith(L.SYSTEM_HEAVY_TAG) for o in others)
+        req.sandbox = sandbox[0] > 0
     request_step(req, samples, now)
     if net is not None:              # after probe_other_work: its ps run is what NetProbe classifies with
         try:
@@ -736,7 +742,7 @@ def main(argv=None):
                 except OSError as e:
                     print(f"bloom-power-log: write failed: {e}", file=sys.stderr, flush=True)
                 prev = win.counters_last or prev
-                win = Window(now)
+                win = Window(now, win.last_sample_ts)
                 next_flush = (int(now // ROW_S) + 1) * ROW_S
     finally:
         req.flush()
