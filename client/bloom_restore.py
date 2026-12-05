@@ -22,10 +22,12 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import bloom_control as C
 import bloom_power_lib as P
 import bloom_restorable as RB
+import bloom_sandbox_watch as W
 
 KEY_GAP_S = 6 * 3600           # one attempt per key
 BACKOFF_S = 3600               # after a failed attempt, for every key
@@ -238,9 +240,13 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
     db_bin = binary or C.darkbloom_bin()
     sb_bin = sandbox_bin or sandbox_binary(plist)
     eligible, first = [], None
+    ap_on = C.enrolled(home, snap)
+    hold = W.read_marker(SimpleNamespace(marker=Path(home) / W.MARKER_NAME), now)
     for a in acts:
         why = None
-        if a["tool"] == "darkbloom" and not db_bin:
+        if ap_on and any(k in RB.AUTOPILOT_OWNED for k in a["keys"]):
+            why = "autopilot"
+        elif a["tool"] == "darkbloom" and not db_bin:
             why = "no-binary"
         elif a["gate"] and not sb_bin:
             why = "sandbox-not-found"
@@ -249,7 +255,9 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         elif any(now - rs["keys"].get(k, 0) < KEY_GAP_S for k in a["keys"] if isinstance(rs["keys"].get(k), (int, float))):
             why = "rate-limit"
         elif a["restart"]:
-            if not C.idle(snap)[0]:
+            if hold:
+                why = "hold"
+            elif not C.idle(snap)[0]:
                 why = "not-idle"
             elif not _sandbox_quiet(snap):
                 why = "sandbox-busy"

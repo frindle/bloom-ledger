@@ -77,6 +77,8 @@ def _outcome(home, st, now, p, run, binary, sandbox_bin, plist):
     steps = AC.build(p.get("name"), p.get("arg"))
     if steps is None:
         return "rejected"
+    if p["name"] in AC.AUTOPILOT_OWNED and C.enrolled(home):
+        return "skipped:autopilot"
     rs = R._rs(st)
     if AC.ACTIONS[p["name"]]["restart"] and any(now - t < R.RESTART_GAP_S for t in rs["restarts"]):
         return "skipped:restart-limit"

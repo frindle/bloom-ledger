@@ -63,6 +63,10 @@ ACTIONS = (
             {"egress.schedule_enabled": _false},
             lambda v: ["direct-egress", "schedule", "off"]),
 )
+# Settings Darkbloom Autopilot decides itself once a Mac is enrolled (models, idle policy, preload, slots): auto-restore never
+# puts these back then, so the two never take turns undoing each other.
+AUTOPILOT_OWNED = frozenset({"backend.idle_timeout_mins", "backend.enabled_models", "backend.preload_models",
+                             "backend.startup_preload", "backend.max_model_slots"})
 RESTORABLE = {k: a for a in ACTIONS for k in a["keys"]}
 
 
