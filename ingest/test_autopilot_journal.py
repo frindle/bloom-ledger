@@ -1273,6 +1273,8 @@ def test_restart_rows_never_end_a_later_row_even_when_stamped_earlier():
     out = J.check(c, MID, rows_, T0 + 10 * D)
     assert out[1]["new_models"][0]["resident_until"] == T0 + 100
     assert out[3]["new_models"][0]["resident_until"] == T0 + 10 * D   # written after the restart row: a later boot's load
+    rows_[0]["at"] = T0 + 500   # a row written before the restart whose own time is after the restart's stamp: it ends at once, not before it began
+    assert J.check(c, MID, rows_, T0 + 10 * D)[1]["new_models"][0]["resident_until"] == T0 + 500
 
 
 def _render_page(tmp_path, body):
