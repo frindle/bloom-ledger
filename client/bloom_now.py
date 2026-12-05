@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 import bloom_power_lib as P
+import bloom_fans as FANS
 import bloom_ssd as SSD
 
 VERSION = 1
@@ -859,14 +860,21 @@ def _ssd_part(ssd):
         return None
 
 
-def build(home, now=None, run=_run, ssd=SSD.sample):
+def _fans_part(fans):
+    try:
+        return fans()
+    except Exception:  # noqa: BLE001 - the fan reading must never stop the status post
+        return None
+
+
+def build(home, now=None, run=_run, ssd=SSD.sample, fans=FANS.sample):
     """The whole snapshot (a few KB at most)."""
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
             "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
             "local_models": local_models_part(home, now, run, serving=dbk.get("serving") or dbk.get("advertised") or []),
-            "ssd": _ssd_part(ssd)}
+            "ssd": _ssd_part(ssd), "fans": _fans_part(fans)}
 
 
 def _encode(snap):
