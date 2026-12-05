@@ -1,7 +1,7 @@
 """Optional copy of the ledger's numbers into InfluxDB 2.x, for Grafana. Off unless BLOOM_INFLUX_URL is set.
 
 The ledger's own database stays the record. Influx gets a copy that is written again whenever the ledger's figures
-change, so both settle to the same totals. Four measurements, second precision, tag `machine` = the ledger's Mac id:
+change, so both settle to the same totals. Five measurements, second precision, tag `machine` = the ledger's Mac id:
 
   bloom_power   one point per Mac-minute: `watts` plus every per-minute column the ledger keeps (energy split by
                 Darkbloom, Sandbox and your own work, tokens, Sandbox jobs, network bytes) and `state`.
@@ -10,6 +10,9 @@ change, so both settle to the same totals. Four measurements, second precision, 
                 never counted twice.
   bloom_status  one point per status snapshot (about one a minute per Mac): Darkbloom state, the model it serves, warm
                 models, memory, watts. The ledger itself keeps only the latest snapshot, so this is the only history.
+  bloom_fans    one point per fan per sample (one per Mac per minute or more), tags `machine` and `fan`: `rpm`, `target`,
+                `min`, `max`, `pct` (rpm as a percent of max, only when max is known) as floats and `mode` as an integer. A
+                point is written when the sample arrives, like the status points (no rebuild from the ledger).
   bloom_ssd     one point per SSD sample (one per Mac per 4 minutes or more): the boot-relative write counter
                 `bytes_written`, `boot`, and every SSD health field the Mac reported (a field it did not report is left
                 out). Rebuilt from the ledger's samples like power; a resent sample overwrites its point. The older
@@ -285,6 +288,14 @@ def queue_line(db, ln):
     db.execute("INSERT INTO influx_outbox (line) VALUES (?)", (ln,))
     db.commit()
     return True
+
+
+def queue_lines(db, lines):
+    """Queue several prepared lines (caller holds the lock). No-op when the copy is off."""
+    ok = False
+    for ln in lines:
+        ok = queue_line(db, ln) or ok
+    return ok
 
 
 # ---- sending ----

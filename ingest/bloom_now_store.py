@@ -10,6 +10,7 @@ import bloom_actions as AC
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
+import bloom_fans_store as FANS
 import bloom_ssd_health as SSDH
 
 STALE_S = 180
@@ -337,6 +338,12 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
             ssd[mid] = SSDH.overview(db, mid, now)
         except sqlite3.OperationalError:
             ssd[mid] = None
+    fans = {}
+    for mid in ids:
+        try:
+            fans[mid] = FANS.latest(db, mid)
+        except sqlite3.OperationalError:
+            fans[mid] = None
     out = []
     for mid in ids:
         at, snap = got.get(mid, (None, None))
@@ -363,7 +370,7 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
                     "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
-                    "ssd": ssd.get(mid), "use": use, "sandbox_now": sbx})
+                    "ssd": ssd.get(mid), "fans": fans.get(mid), "use": use, "sandbox_now": sbx})
     res = {"at": now, "stale_after_s": STALE_S, "machines": out}
     try:   # each Mac's current against recommended model, and the fleet block (bloom_advice)
         import bloom_advice as ADV
