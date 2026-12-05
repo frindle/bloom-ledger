@@ -736,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "SELECT 1 FROM ssd_samples WHERE machine_id = ? AND sampled_at = ?", (mid, t)).fetchone():
                             IFX.mark(self.server.db, "ssd", mid, int(t), int(t))
                         if added is not None:
-                            IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid)))
+                            IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid), SSD.clean(ssd, t)))
                     except Exception as e:  # noqa: BLE001
                         log(f"ssd sample skipped {type(e).__name__}")
             self.reply(code, obj)

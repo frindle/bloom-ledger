@@ -12,7 +12,7 @@ change, so both settle to the same totals. Four measurements, second precision, 
                 models, memory, watts. The ledger itself keeps only the latest snapshot, so this is the only history.
   bloom_ssd     one point per SSD sample (one per Mac per 4 minutes or more): the boot-relative write counter
                 `bytes_written`, `boot`, and every SSD health field the Mac reported (a field it did not report is left
-                out). Rebuilt from the ledger's samples like power; a resent sample overwrites its point. The older
+                out), plus the attribution fields dbk_written, user_written, swapout_bytes and top_writers when the Mac sent them. Rebuilt from the ledger's samples like power; a resent sample overwrites its point. The older
                 `written_bytes` / `counter_bytes` fields on the same series are added to the same point.
 
 Nothing is lost while Influx is down: power and earnings are rebuilt from the ledger, and status points wait in the
@@ -197,11 +197,14 @@ def ssd_lines(db, machine_id, a, b):
     """One point per ssd_samples row with a <= sampled_at < b. NULL health columns are left out."""
     import bloom_ssd_store as SS
     SS.ensure(db)
-    cols = ("boot", "bytes_written") + tuple(SS.HEALTH)
+    cols = ("boot", "bytes_written") + tuple(SS.HEALTH) + tuple(SS.ATTR)
     q = "SELECT sampled_at, %s FROM ssd_samples WHERE machine_id = ? AND sampled_at >= ? AND sampled_at < ? ORDER BY sampled_at" % ", ".join(cols)
     name, out = tag_name(db, machine_id), []
     for row in db.execute(q, (machine_id, a, b)):
-        ln = line("bloom_ssd", {"machine": name}, {c: (v, "i") for c, v in zip(cols, row[1:]) if v is not None}, row[0])
+        fields = {c: (v, "i") for c, v in zip(cols, row[1:]) if v is not None and c != "top_writers"}
+        if row[-1]:
+            fields["top_writers"] = row[-1]
+        ln = line("bloom_ssd", {"machine": name}, fields, row[0])
         if ln:
             out.append(ln)
     return out

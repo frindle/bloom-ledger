@@ -304,3 +304,15 @@ def test_digest_gets_a_line_when_a_warning_is_active():
     fig["ssd"] = {"m": ["SSD 80% worn", "SSD projected 100% worn in 900 days"]}
     body, needs = DG.lines(fig)
     assert needs and body[0] == "Studio: SSD 80% worn; SSD projected 100% worn in 900 days (check AppleCare)"
+
+
+def test_literal_sql_matches_the_column_lists():
+    import re as _re
+    import bloom_ssd_store as _S
+    assert _S.INSERT_COLS == ("machine_id", "sampled_at", "boot", "bytes_written") + _S.HEALTH + _S.ATTR
+    named = tuple(c.strip() for c in _re.search(r"\(([^)]*)\) VALUES", _S._INSERT).group(1).split(","))
+    assert named == _S.INSERT_COLS
+    assert _S._INSERT.count("?") == len(_S.INSERT_COLS)
+    assert set(_S._ADD_ATTR) == set(_S.ATTR)
+    for col, sql in _S._ADD_ATTR.items():
+        assert sql.split()[-2] == col and sql.split()[-1] == ("TEXT" if col == "top_writers" else "INTEGER")

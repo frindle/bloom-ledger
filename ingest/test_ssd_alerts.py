@@ -171,7 +171,7 @@ def test_evaluate_alerts_names_the_mac_and_pushes_once(tmp_path):
     MPR.upsert_profile(db, "m1", {"display_name": "Alpha"}, NOW)
     steady(db, "m1", 24)
     steady(db, "m2", 1, hours=2, critical_warning=1)
-    got = [a for a in AL.evaluate_alerts(db, NOW) if a["alert"].startswith("ssd-")]
+    got = [a for a in AL.evaluate_alerts(db, NOW) if a["alert"].startswith("ssd-") and a["alert"] != "ssd-write-surge"]   # the surge alert has its own tests
     assert [(a["alert"], a["name"]) for a in got] == [("ssd-writes-high", "Alpha"), ("ssd-health", "m2")]
     assert got[0]["text"].startswith("Alpha: SSD wrote 576 GB") and got[1]["text"].startswith("m2: SSD critical warning")
     PO.save(tmp_path, "T" * 30, "U" * 30)
