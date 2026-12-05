@@ -153,7 +153,10 @@ def test_sandbox_job_count_comes_from_the_use_block_not_the_sampler(tmp_path):
     view = fleet()
     b = mac(view, "studio-b")
     b["use"]["sandbox_jobs_now"], b["status"]["sampler"]["sandbox_jobs"] = 2, 7
+    b["sandbox_now"] = {"jobs": 2}
     mac(view, "office-max")["use"]["sandbox_jobs_now"] = 1
+    mac(view, "office-max")["sandbox_now"] = {"jobs": 1}
+    mac(view, "studio-a")["sandbox_now"] = {"jobs": 0}
     out = run(tmp_path, view)
     sbx = cell(out, "studio-b", "c-sbx")["text"]
     assert "2 running" in sbx and "41%" in sbx and "$0.42 today" in sbx, sbx
@@ -339,8 +342,8 @@ def sbx_view(**sn):
     v = fleet()
     m = v["machines"][0]
     m["use"]["sandbox_jobs_now"] = sn.get("jobs") or 0
-    m["use"]["sandbox_now"] = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None,
-                               "mode": None, "age_s": None, **sn}
+    m["sandbox_now"] = m["use"]["sandbox_now"] = {"jobs": None, "linux_used": None, "linux_total": None, "macos_used": None, "macos_total": None,
+                                                  "mode": None, "age_s": None, **sn}
     return v, m["machine_id"]
 
 

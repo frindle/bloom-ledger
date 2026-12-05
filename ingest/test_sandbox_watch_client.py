@@ -527,7 +527,7 @@ def test_a_claim_for_another_or_invalid_gives_detect_only(mac, claim):
     assert "app_attest" in mac.keys(out)                           # still detected and reported
     out = mac.step(300)
     assert mac.ops.launched == [] and not (mac.home / W.MARKER_NAME).exists()
-    assert out["reenroll"]["state"] == "holding"
+    assert out["reenroll"]["state"] == "claimed"
 
 
 def test_a_claim_naming_the_ledger_or_no_claim_keeps_the_opt_in_behaviour(mac):
@@ -556,20 +556,134 @@ def test_clear_marker_clears_only_its_own_owner(tmp_path):
         assert not paths.marker.exists()
 
 
-def test_install_refuses_with_a_foreign_claim(tmp_path):
-    import shutil
+@pytest.mark.parametrize("junk", ["not json", "[1]", "{}", "\x00\x01"])
+def test_clear_marker_leaves_an_unreadable_marker_in_place(tmp_path, junk):
+    paths = W.Paths(tmp_path, tmp_path / "agent")
+    paths.marker.write_text(junk)
+    W.clear_marker(paths, "bl-autofix")
+    assert paths.marker.exists() and paths.marker.read_text() == junk
+
+
+def test_detect_only_raises_no_reenroll_cap(mac):
+    _claim(mac, {"healer": "bin"})
+    mac.step()
+    st = json.loads((mac.here.parent / W.STATE_NAME).read_text())
+    st["reenroll"]["tries"] = [mac.t - 10] * W.MAX_TRIES
+    (mac.here.parent / W.STATE_NAME).write_text(json.dumps(st))
+    out = mac.step(600)
+    assert "reenroll_cap" not in mac.keys(out) and out["reenroll"]["state"] == "claimed" and "app_attest" in mac.keys(out)
+
+
+def test_detect_only_raises_no_autofix_limit(mac):
+    _claim(mac, {"healer": "bin"})
+    recov(mac)
+    mac.step()
+    st = json.loads((mac.here.parent / W.STATE_NAME).read_text())
+    st["fixes"] = [mac.t - 10] * W.FIX_MAX_PER_DAY
+    (mac.here.parent / W.STATE_NAME).write_text(json.dumps(st))
+    out = mac.step(60)
+    assert "autofix_limit" not in mac.keys(out) and "slots_recovery" in mac.keys(out)
+
+
+# ---- claim file shapes: it must never hang, raise or let the ledger act
+def _allows(mac):
+    return W.claim_allows(W.Paths(mac.home, mac.agent))
+
+
+def test_claim_fifo_does_not_hang_and_blocks(mac):
+    os.mkfifo(str(mac.home / W.CLAIM_NAME))
+    import signal
+
+    def _boom(*a):
+        raise TimeoutError("claim_allows blocked on a FIFO")
+    old = signal.signal(signal.SIGALRM, _boom)
+    signal.alarm(10)
+    try:
+        assert _allows(mac) is False
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def test_claim_dev_zero_symlink_blocks(mac):
+    (mac.home / W.CLAIM_NAME).symlink_to("/dev/zero")
+    assert _allows(mac) is False
+
+
+def test_claim_deep_nesting_and_oversize_block(mac):
+    c = mac.home / W.CLAIM_NAME
+    c.write_text("[" * 3000)
+    assert _allows(mac) is False
+    c.write_text('{"healer": "ledger", "pad": "' + "x" * 8000 + '"}')
+    assert _allows(mac) is False
+    c.write_text('{"healer": "ledger"')
+    assert _allows(mac) is False
+    c.write_bytes(b'\xef\xbb\xbf{"healer": "ledger"}')
+    assert _allows(mac) is False
+
+
+def test_claim_directory_blocks_and_symlink_to_regular_file_works(mac):
+    c = mac.home / W.CLAIM_NAME
+    c.mkdir()
+    assert _allows(mac) is False
+    c.rmdir()
+    real = mac.home / "real.json"
+    real.write_text('{"healer": "ledger"}')
+    c.symlink_to(real)
+    assert _allows(mac) is True
+    real.write_text('{"healer": "bin"}')
+    assert _allows(mac) is False
+
+
+def test_claim_unreadable_parent_blocks(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores permissions")
+    m = Mac(tmp_path)
+    (m.home / W.CLAIM_NAME).write_text('{"healer": "ledger"}')
+    paths = W.Paths(m.home, m.agent)
+    m.home.chmod(0)
+    try:
+        assert W.claim_allows(paths) is False
+    finally:
+        m.home.chmod(0o700)
+
+
+def test_no_claim_file_allows(mac):
+    assert _allows(mac) is True
+
+
+def _guard_block():
+    text = (HERE.parent / "client" / "install.sh").read_text()
+    start = text.index('if [ "$SANDBOX_HEAL" = 1 ] && { [ -e')
+    return text[start:text.index("\nfi\n", start) + 4]
+
+
+def _run_guard(d, setup):
     import subprocess
-    sh = HERE.parent / "client" / "install.sh"
-    if not shutil.which("sh") or sys.platform != "darwin":
-        # install.sh stops at the macOS check on Linux, so check the guard text and run the extracted block
-        text = sh.read_text()
-        start = text.index('if [ "$SANDBOX_HEAL" = 1 ] && [ -f "$DBK/sandbox-healer.json" ]')
-        block = text[start:text.index("\nfi\n", start) + 4]
-        die = 'die() { echo "$*" >&2; exit 1; }\n'
-        for claim, rc in (('{"healer": "bin"}', 1), ('{"healer": "ledger"}', 0), ("junk", 1)):
-            d = tmp_path / ("h%d" % rc) / ".darkbloom"
-            d.mkdir(parents=True, exist_ok=True)
-            (d / "sandbox-healer.json").write_text(claim)
-            r = subprocess.run(["sh", "-c", die + block], env={"DBK": str(d), "SANDBOX_HEAL": "1", "PATH": os.environ["PATH"]},
-                               capture_output=True, text=True)
-            assert r.returncode == rc and (rc == 0 or ("refused" in r.stderr and len(r.stderr.strip().splitlines()) == 1))
+    die = 'die() { echo "$*" >&2; exit 1; }\n'
+    env = {"DBK": str(d), "SANDBOX_HEAL": "1", "PY": sys.executable, "PATH": os.environ["PATH"]}
+    return subprocess.run(["sh", "-c", die + _guard_block()], env=env, capture_output=True, text=True, timeout=20)
+
+
+@pytest.mark.parametrize("kind,rc", [("bin", 1), ("ledger", 0), ("junk", 1), ("trunc", 1), ("bom", 1), ("dir", 1), ("fifo", 1),
+                                     ("none", 0)])
+def test_install_refuses_with_a_foreign_or_odd_claim(tmp_path, kind, rc):
+    d = tmp_path / ".darkbloom"
+    d.mkdir()
+    c = d / "sandbox-healer.json"
+    if kind in ("bin", "ledger"):
+        c.write_text(json.dumps({"healer": kind}))
+    elif kind == "junk":
+        c.write_text("junk")
+    elif kind == "trunc":
+        c.write_text('{"healer": "ledger"')
+    elif kind == "bom":
+        c.write_bytes(b'\xef\xbb\xbf{"healer": "ledger"}')
+    elif kind == "dir":
+        c.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(str(c))
+    r = _run_guard(d, kind)
+    assert r.returncode == rc, r.stderr
+    if rc:
+        assert "refused" in r.stderr and len(r.stderr.strip().splitlines()) == 1

@@ -22,6 +22,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import statistics
 import subprocess
 import time
@@ -115,13 +116,35 @@ def _load(path, default=None):
         return default
 
 
+CLAIM_MAX = 4096
+
+
 def claim_allows(paths):
-    """True when this Mac may be healed by the ledger: no claim file (opt-in only) or a claim naming "ledger". A claim naming another
-    healer, or one that cannot be read or is not valid, means detect only."""
-    if not os.path.lexists(str(paths.claim)):
+    """True when this Mac may be healed by the ledger: no claim file (opt-in only) or a regular claim file naming "ledger". A claim naming
+    another healer, or one that cannot be read, is not a regular file, is oversized or is not valid JSON, means detect only. Never
+    blocks (non-blocking open, 4 KiB read) and never raises."""
+    path = str(paths.claim)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         return True
-    c = _load(paths.claim)
-    return isinstance(c, dict) and c.get("healer") == HEALER
+    except Exception:
+        return False
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        c = json.loads(os.read(fd, CLAIM_MAX).decode("utf-8"))
+        return isinstance(c, dict) and c.get("healer") == HEALER
+    except Exception:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _dict(v):
@@ -607,7 +630,7 @@ def run_recovery(paths, obs, ops, now, wait_term=30, wait_back=60, step=0.2):
     return True, "agent restarted, %d snapshot(s) moved" % moved
 
 
-def _tier3(paths, obs, act, state, ops, now, dry):
+def _tier3(paths, obs, act, state, ops, now, dry, claimed=False):
     state["fixes"] = [t for t in state.get("fixes", []) if now - t < FIX_WINDOW_S]
     st = obs["status"]
     fresh_fix = st is not None and obs["status_age"] is not None and obs["status_age"] <= FIX_STATUS_MAX_AGE_S
@@ -622,7 +645,8 @@ def _tier3(paths, obs, act, state, ops, now, dry):
             why = "agent not running"
         elif len(state["fixes"]) >= FIX_MAX_PER_DAY:
             why = "daily limit"
-            act["autofix_limit"] = "%d automatic recoveries in 24 h did not clear it" % FIX_MAX_PER_DAY
+            if not claimed:
+                act["autofix_limit"] = "%d automatic recoveries in 24 h did not clear it" % FIX_MAX_PER_DAY
         elif read_marker(paths, now):
             why = "maintenance marker"
         elif state.get("version_changed_at") and now - state["version_changed_at"] < VERSION_GRACE_S:
@@ -650,7 +674,7 @@ def _tier3(paths, obs, act, state, ops, now, dry):
 
 
 # ---------------------------------------------------------------- re-enroll
-def _reenroll(paths, obs, act, state, ops, now, dry):
+def _reenroll(paths, obs, act, state, ops, now, dry, claimed=False):
     """Returns the {"state", "tries_24h", "code"?, "link"?} block."""
     st = state.setdefault("reenroll", {})
     st["tries"] = [x for x in st.get("tries", []) if now - x < WINDOW_S]
@@ -678,6 +702,8 @@ def _reenroll(paths, obs, act, state, ops, now, dry):
         st.pop("bad_since", None)
         return block("idle")
     st.setdefault("bad_since", now)
+    if claimed:                                   # detect only: another healer owns this Mac, so no hold, cap or launch of ours
+        return block("claimed")
     held = now - st["bad_since"]
     if held < HOLD_S:
         return block("holding")
@@ -799,9 +825,10 @@ def step(home, here, snap, now=None, dry=False, ops=None, agent=None, alive=pid_
     obs = observe(paths, now, alive)
     track_versions(obs, state, now)
     act = evaluate(obs, state, now)
-    detect = dry or not claim_allows(paths)       # another healer holds the claim (or it is unreadable): detect and report only
-    _tier3(paths, obs, act, state, ops, now, detect)
-    re_block = _reenroll(paths, obs, act, state, ops, now, detect)
+    claimed = not claim_allows(paths)             # another healer holds the claim (or it is unreadable): detect and report only
+    detect = dry or claimed
+    _tier3(paths, obs, act, state, ops, now, detect, claimed)
+    re_block = _reenroll(paths, obs, act, state, ops, now, detect, claimed)
     if state.get("reenroll", {}).get("nosession"):
         act["reenroll_nosession"] = "The Mac enrolled again but no session came up after %d min" % (ENROLLED_WAIT_S // 60)
     alerts, held = [], []
