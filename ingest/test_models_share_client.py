@@ -383,7 +383,7 @@ def test_needs_password_is_reported_and_not_retried_in_a_tight_loop(mac):
         assert mac.step(t)["state"] == "needs_password"
     assert len([c for c in mac.calls if len(c) > 2 and c[2] == "netfs-mount"]) == n
     mac.items = {ETH, TB}                                                    # the owner saved the password
-    assert mac.step(M.PASSWORD_RETRY_S + 1)["state"] == "up"
+    assert mac.step(M.AUTH_RETRY_S + 1)["state"] == "up"
 
 
 def mounts(mac):
@@ -399,7 +399,7 @@ def test_needs_password_only_when_no_address_has_an_item(mac):
     mac.items = set()
     assert mac.step(0)["state"] == "needs_password" and not mounts(mac)
     mac.items = {"libmac.local"}                                             # the .local name has its own item
-    assert mac.step(M.PASSWORD_RETRY_S + 1)["state"] == "up"
+    assert mac.step(M.AUTH_RETRY_S + 1)["state"] == "up"
 
 
 def test_keychain_prompt_hang_is_a_distinct_state_not_a_hang_or_tight_retry(mac):
@@ -410,7 +410,7 @@ def test_keychain_prompt_hang_is_a_distinct_state_not_a_hang_or_tight_retry(mac)
         assert mac.step(t)["state"] == "keychain_denied"
     assert len(mounts(mac)) == n
     mac.hang_mount = False
-    assert mac.step(M.PASSWORD_RETRY_S + 1)["state"] == "up"
+    assert mac.step(M.AUTH_RETRY_S + 1)["state"] == "up"
     assert M.MOUNT_TIMEOUT_S <= 30
 
 

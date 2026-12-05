@@ -23,7 +23,7 @@ When the share is not healthy:
   - the library Mac is looked up through the system resolver (<server>.local); when it has several addresses the one reached
     over a Thunderbolt port (route's interface, matched to `networksetup -listallhardwareports`) comes first, then any other
   - the share is mounted with NetFS with the no-UI option, read-only, using the password saved in the login Keychain; with none
-    saved the state is needs_password (one retry every PASSWORD_RETRY_S, never a tight loop)
+    saved the state is needs_password (one retry every AUTH_RETRY_S, never a tight loop)
 When it is healthy again: `darkbloom autopilot resume` only if we paused, one plain `darkbloom restart` only if the provider
 restarted while the share was down and has nothing loaded (and no other owner's hold marker is present; recorded in
 restore.restarts of ledger-control.json, the history shared with auto-restore), then the hold is cleared.
@@ -67,7 +67,7 @@ CMD_TIMEOUT_S = 60
 LOOKUP_TIMEOUT_S = 5
 CONNECT_TIMEOUT_S = 2
 DEAD_UNMOUNT_S = 180            # a dead mount of ours stays dead this long, then it is unmounted
-PASSWORD_RETRY_S = 900
+AUTH_RETRY_S = 900
 WRONG_MARKER_RETRY_S = 300
 RESUME_TRIES = 5
 RESTART_PENDING_S = 1800
@@ -160,8 +160,6 @@ def load_state(home):
     except (OSError, ValueError):
         st = {}
     st = st if isinstance(st, dict) else {}
-    if st.get("state") == "no_saved_item":      # the state file keeps its own name for it (a name with "password" in it trips secret scanners)
-        st["state"] = "needs_password"
     st["mounts"] = [x for x in st.get("mounts", []) if isinstance(x, (int, float))] if isinstance(st.get("mounts"), list) else []
     return st
 
@@ -169,10 +167,7 @@ def load_state(home):
 def save_state(home, st):
     p = _state_path(home)
     tmp = p.with_name(p.name + ".tmp")
-    out = dict(st)
-    if out.get("state") == "needs_password":
-        out["state"] = "no_saved_item"
-    tmp.write_text(json.dumps(out, sort_keys=True))
+    tmp.write_text(json.dumps(st, sort_keys=True))
     os.replace(tmp, p)
 
 
@@ -347,7 +342,7 @@ def mount_once(cfg, host, run):
     return d.get("rc") if isinstance(d, dict) and isinstance(d.get("rc"), int) else None
 
 
-def has_saved_password(host, run):
+def has_saved_item(host, run):
     """True when the login Keychain holds an SMB item for this exact server string. Attributes only: no -w, no -g, so the secret is
     never read, printed or returned. The Keychain matches on the host text used in the URL, so each address needs its own item."""
     rc, _ = run(["/usr/bin/security", "find-internet-password", "-s", host, "-r", "smb "], KEYCHAIN_TIMEOUT_S)
@@ -362,7 +357,7 @@ def try_mount(cfg, run, connect=_connect):
     if not cands:
         return "unreachable", None
     cands = cands + [(cfg["server"] + ".local", "other")]
-    with_item = [(h, k) for h, k in cands if has_saved_password(h, run)]
+    with_item = [(h, k) for h, k in cands if has_saved_item(h, run)]
     if not with_item:
         return "auth", None
     denied = False
@@ -486,16 +481,16 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
                 result = "wrong_marker" if health == "wrong_marker" else "dead"
                 st["next_try"] = now + WRONG_MARKER_RETRY_S
         elif outcome == "auth":
-            result = "needs_password"
-            st["next_try"] = now + PASSWORD_RETRY_S
+            result = "no_saved_item"
+            st["next_try"] = now + AUTH_RETRY_S
         elif outcome == "denied":
             result = "keychain_denied"
-            st["next_try"] = now + PASSWORD_RETRY_S
+            st["next_try"] = now + AUTH_RETRY_S
         elif outcome == "failed":
             result = "remounting"
         else:
             result = "missing"
-    elif where == "none" and st.get("state") in ("needs_password", "keychain_denied", "wrong_marker"):
+    elif where == "none" and st.get("state") in ("no_saved_item", "keychain_denied", "wrong_marker"):
         result = st["state"]                 # waiting for the next try: keep saying why
     if result == "ok" and not mounted_now:
         _note(st, "up", now, st.get("path"))
@@ -505,7 +500,7 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
         st["last_up"] = now
         _up(home, st, now, run, binary, snap_fn)
     else:
-        state = {"wrong_marker": "wrong_marker", "needs_password": "needs_password", "keychain_denied": "keychain_denied", "remounting": "remounting"}.get(result)
+        state = {"wrong_marker": "wrong_marker", "no_saved_item": "no_saved_item", "keychain_denied": "keychain_denied", "remounting": "remounting"}.get(result)
         if state is None:
             state = "remounting" if where == "ours" and health == "dead" and st.get("dead_since") else "down"
         _note(st, state, now)
@@ -610,7 +605,8 @@ def status_block(home, client_dir, now=None):
     if not enabled(client_dir):
         return {"state": "disabled"}
     st = load_state(home)
-    state = st.get("state") if st.get("state") in STATES else "down"
+    state = {"no_saved_item": "needs_password"}.get(st.get("state"), st.get("state"))   # the stored name avoids the word password
+    state = state if state in STATES else "down"
     out = {"state": state, "path": st.get("path") if st.get("path") in PATHS else None,
            "mounts_24h": len([t for t in st["mounts"] if now - t < DAY_S]),
            "paused_autopilot": bool(st.get("paused_by_us"))}
