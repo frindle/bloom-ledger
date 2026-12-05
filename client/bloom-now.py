@@ -24,6 +24,7 @@ import bloom_control as C  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
 import bloom_models_share as MS  # noqa: E402
 import bloom_now as N  # noqa: E402
+import bloom_recover as RC  # noqa: E402
 import bloom_restore as R  # noqa: E402
 import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
@@ -69,6 +70,13 @@ def run_once(argv, home):
         if done:
             snap["action"] = done
     except Exception:  # noqa: BLE001 - actions must never stop the status post
+        pass
+    try:   # opt-in (control.json "auto_recover"): restart a stalled or stopped provider on an Autopilot Mac, guarded, with a back-off ladder
+        snap["control"]["auto_recover"] = RC.enabled(here)
+        rec = RC.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
+        if rec:
+            snap["recover"] = rec
+    except Exception:  # noqa: BLE001 - recovery must never stop the status post
         pass
     try:   # opt-in (control.json "sandbox_heal"): watch this Mac's Sandbox, recover slots, re-enroll; the ledger raises the alerts
         snap["sandbox_watch"] = W.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing

@@ -131,6 +131,14 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
                 add("WARN", "Models share", state, fixes.get(state, ""))
     except Exception:  # noqa: BLE001
         add("INFO", "Models share", "could not read")
+    try:
+        import bloom_recover as RC
+        on = RC.enabled(Path(__file__).resolve().parent)
+        add("INFO", "Auto-recover of a stalled or stopped provider", "on" if on else "off",
+            "Off unless this Mac was installed with --auto-recover." if not on else
+            "Runs only a plain `darkbloom restart`, only on a Mac enrolled in Darkbloom Autopilot, never after you run `darkbloom stop`.")
+    except Exception:  # noqa: BLE001
+        add("INFO", "Auto-recover of a stalled or stopped provider", "could not read")
     add("INFO", "BloomGauge (optional)", "switched on" if cfg.get("bloomgauge") else "optional: not set up", "Nothing to do. It is never required.")
     return out
 

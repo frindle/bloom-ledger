@@ -136,6 +136,24 @@ def autopilot_on(snap):
     return any(on is True and paused is not True for on, paused in said)
 
 
+def enrolled(home, snap=None):
+    """True when this Mac is enrolled in Darkbloom Autopilot (any phase but off, paused included), by the daemon state file or
+    the status snapshot. Used by the guards that keep the ledger from fighting Autopilot."""
+    live = ((snap or {}).get("darkbloom") or {}).get("autopilot") or {}
+    prov = ((snap or {}).get("settings") or {}).get("provider") or {}
+    if live.get("enabled") is True or prov.get("backend.model_autopilot.enabled") is True:
+        return True
+    try:
+        d = json.loads((Path(home) / "daemon-state.json").read_text())
+    except (OSError, ValueError):
+        return False
+    if not isinstance(d, dict):
+        return False
+    ap = d.get("autopilot_state") if isinstance(d.get("autopilot_state"), dict) else {}
+    ph = d.get("autopilot_phase")
+    return ap.get("enabled") is True or (isinstance(ph, str) and ph not in ("", "off"))
+
+
 def idle(snap):
     """(ok, why): the daemon state is fresh, no request is running or waiting and no model is loading. bloom_restore uses it too."""
     dbk = snap.get("darkbloom") or {}

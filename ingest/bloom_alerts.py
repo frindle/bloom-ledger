@@ -84,7 +84,39 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
         alerts.extend(SHA.open_alerts(db, now, names))
     except Exception:   # noqa: BLE001 - no snapshot table yet
         pass
+    try:   # a Mac whose own provider recovery (control.json auto_recover) tried twice and the provider is still down
+        alerts.extend(recover_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
     return alerts
+
+
+RECOVER_STALE_S = 180
+RECOVER_ALERT_AFTER = 2
+
+
+def recover_alerts(db, now, names):
+    """One `provider-recover-failed` alert per Mac whose fresh snapshot says auto-recover has failed twice and still sees the
+    provider broken. Counts and enums only: the text names the Mac and the condition, never anything else."""
+    import json
+    out = []
+    for mid, got_at, raw in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now ORDER BY machine_id"):
+        if now - got_at > RECOVER_STALE_S:
+            continue
+        try:
+            rc = json.loads(raw).get("recover") or {}
+        except ValueError:
+            continue
+        failed = rc.get("failed_tries")
+        if rc.get("state") != "failing" or not isinstance(failed, (int, float)) or failed < RECOVER_ALERT_AFTER:
+            continue
+        who = names.get(mid, mid)
+        cond = rc.get("condition") if isinstance(rc.get("condition"), str) else "a problem"
+        out.append({"alert": "provider-recover-failed", "machine_id": mid, "name": who, "tries": rc.get("tries"),
+                    "failed_tries": int(failed), "condition": cond,
+                    "text": "%s: restarting Darkbloom did not fix it (%s), %d tries failed. It keeps trying with longer waits; "
+                            "check the Mac." % (who, cond, int(failed))})
+    return out
 
 
 def alert_key(a):

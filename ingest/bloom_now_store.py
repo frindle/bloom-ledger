@@ -35,9 +35,11 @@ SPEC = {
         "autopilot": {"enabled": BOOL, "paused": BOOL},   # Darkbloom's own autopilot, from its state file (bloom_advice)
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
+    "recover": {"enabled": BOOL, "state": STR, "phase": STR, "condition": STR, "waiting_for": STR, "tries": NUM, "failed_tries": NUM,
+                "held_s": NUM, "next_at": STR, "last": {"at": STR, "outcome": STR, "condition": STR, "seconds": NUM}},   # client/bloom_recover.py
     "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},
     "action": {"id": "action_id", "name": "action_name", "outcome": "action_outcome", "at": STR, "seconds": NUM},
-    "control": {"enabled": BOOL, "auto_restore": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+    "control": {"enabled": BOOL, "auto_restore": BOOL, "auto_recover": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "memory": {"total_gb": NUM, "gpu_active_gb": NUM, "free_for_load_gb": NUM},
     "sampler": {"ts": STR, "watts": NUM, "gpu_pct": NUM, "state": STR, "other_procs": STRS, "sandbox_jobs": NUM},
