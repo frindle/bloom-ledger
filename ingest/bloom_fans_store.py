@@ -8,10 +8,12 @@ a fan number outside 0..15, more than MAX_FANS fans, or a number that is not fin
 Alerts (alerts()): each is open while its condition holds in the Mac's two newest stored samples, so it is one alert per
 episode and it clears by itself.
   fan-low      a fan under the Mac's floor (the profile setting fan_min_pct, percent of the fan's max; unset = off) in two
-               consecutive samples at least MIN_GAP_S apart.
+               consecutive samples at least MIN_GAP_S apart; it stays open until two consecutive samples at or over the floor
+               (a fan hovering at the floor is one episode), looking back HISTORY samples.
   fan-stalled  rpm under STALL_RPM while the target is over STALL_TARGET, in two consecutive samples. Always on.
   fans-missing a Mac that stored fan samples in the last 24 h and is still posting status has stored none for MISSING_S
-               (the sampler broke). Always on."""
+               (the sampler broke). Always on. Not raised when its latest post has no "fans" key (an old or rolled-back client)."""
+import json
 import math
 
 import bloom_influx as IFX
@@ -26,6 +28,7 @@ MAX_RPM = 20000
 STALL_RPM = 100
 STALL_TARGET = 500
 MISSING_S = 15 * 60
+HISTORY = 12             # fan-low looks at this many newest samples
 FRESH_S = 15 * 60          # fan-low and fan-stalled read samples no older than this
 STILL_POSTING_S = 10 * 60  # a Mac whose last status post is newer than this is "still posting"
 
@@ -127,16 +130,56 @@ def latest(db, machine_id):
     return {"sampled_at": at, "fans": fans}
 
 
-def _last_two(db, machine_id):
-    """[(sampled_at, {fan: row dict})] for the Mac's two newest samples, newest first."""
+def _recent(db, machine_id, n):
+    """[(sampled_at, {fan: row dict})] for the Mac's n newest samples, newest first (indexed on the primary key)."""
     times = [r[0] for r in db.execute("SELECT DISTINCT sampled_at FROM fan_samples WHERE machine_id = ?"
-                                      " ORDER BY sampled_at DESC LIMIT 2", (machine_id,))]
-    out = []
-    for t in times:
-        rows = db.execute("SELECT sampled_at, fan, rpm, target, min, max, mode FROM fan_samples WHERE machine_id = ? AND sampled_at = ?",
-                          (machine_id, t)).fetchall()
-        out.append((t, {r[1]: _dict(r) for r in rows}))
-    return out
+                                      " ORDER BY sampled_at DESC LIMIT ?", (machine_id, n))]
+    if not times:
+        return []
+    by = {t: {} for t in times}
+    for r in db.execute("SELECT sampled_at, fan, rpm, target, min, max, mode FROM fan_samples WHERE machine_id = ? AND sampled_at >= ?",
+                        (machine_id, times[-1])):
+        by[r[0]][r[1]] = _dict(r)
+    return [(t, by[t]) for t in times]
+
+
+def _machines(db):
+    """Every machine_id with samples, in order, one indexed probe per Mac (no scan of the whole table)."""
+    cur = ""
+    while True:
+        r = db.execute("SELECT machine_id FROM fan_samples WHERE machine_id > ? ORDER BY machine_id LIMIT 1", (cur,)).fetchone()
+        if r is None:
+            return
+        cur = r[0]
+        yield cur
+
+
+def _low_open(samples, n, floor):
+    """True when fan n's fan-low episode is open: newest first, take consecutive sample pairs; a pair both under the floor
+    opens it, a pair both at or over the floor closes it, a mixed pair decides nothing (look one sample further back), and a
+    sample without the fan ends the look."""
+    for i in range(len(samples) - 1):
+        a, b = samples[i][1].get(n), samples[i + 1][1].get(n)
+        if a is None or b is None:
+            return False
+        pa, pb = pct(a), pct(b)
+        if pa is None or pb is None:
+            return False
+        if pa < floor and pb < floor:
+            return True
+        if pa >= floor and pb >= floor:
+            return False
+    return False
+
+
+def _posts_fans(db, mid):
+    """False when the Mac's latest status post came from a client that does not send fans at all (no "fans" key: an old or
+    rolled-back client), True otherwise (a new client sends "fans": a list, or null when its read failed)."""
+    try:
+        got = db.execute("SELECT snapshot FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
+        return "fans" in json.loads(got[0])
+    except Exception:   # noqa: BLE001 - unreadable status: keep the old behaviour
+        return True
 
 
 def _fmt(v):
@@ -149,37 +192,35 @@ def alerts(db, now, floors, names=None):
     ensure(db)
     names = names or {}
     out = []
-    for (mid,) in db.execute("SELECT DISTINCT machine_id FROM fan_samples ORDER BY machine_id").fetchall():
+    for mid in _machines(db):
         who = names.get(mid, mid)
-        two = _last_two(db, mid)
-        if two and now - two[0][0] <= FRESH_S and len(two) == 2 and two[0][0] - two[1][0] >= MIN_GAP_S:
-            (_t1, new), (_t0, old) = two
+        samples = _recent(db, mid, HISTORY)
+        if len(samples) >= 2 and now - samples[0][0] <= FRESH_S and samples[0][0] - samples[1][0] >= MIN_GAP_S:
+            new, old = samples[0][1], samples[1][1]
             floor = floors.get(mid)
             for n in sorted(new):
                 if n not in old:
                     continue
                 a, b = new[n], old[n]
-                if floor is not None:
-                    pa, pb = pct(a), pct(b)
-                    if pa is not None and pb is not None and pa < floor and pb < floor:
-                        out.append({"alert": "fan-low", "machine_id": mid, "name": who, "key": "fan%d" % n, "fan": n,
-                                    "rpm": a["rpm"], "pct": pa, "floor_pct": floor,
-                                    "text": "%s: fan %d is at %d rpm (%s%% of its maximum), under the %s%% you set. "
-                                            "Check that a fan-control app still holds the fans up." % (who, n, round(a["rpm"]), _fmt(pa), _fmt(floor))})
+                if floor is not None and _low_open(samples, n, floor):
+                    pa = pct(a)
+                    out.append({"alert": "fan-low", "machine_id": mid, "name": who, "key": "fan%d" % n, "fan": n,
+                                "rpm": a["rpm"], "pct": pa, "floor_pct": floor,
+                                "text": "%s: fan %d is at %d rpm (%s%% of its maximum), under the %s%% you set. "
+                                        "Check that a fan-control app still holds the fans up." % (who, n, round(a["rpm"]), _fmt(pa), _fmt(floor))})
                 if all(r["rpm"] is not None and r["target"] is not None and r["rpm"] < STALL_RPM and r["target"] > STALL_TARGET for r in (a, b)):
                     out.append({"alert": "fan-stalled", "machine_id": mid, "name": who, "key": "fan%d" % n, "fan": n,
                                 "rpm": a["rpm"], "target": a["target"],
                                 "text": "%s: fan %d is at %d rpm but its target is %d rpm. The fan may have stalled or failed."
                                         % (who, n, round(a["rpm"]), round(a["target"]))})
-    for (mid,) in db.execute("SELECT machine_id FROM fan_samples GROUP BY machine_id HAVING MAX(sampled_at) > ? AND MAX(sampled_at) <= ?"
-                             " ORDER BY machine_id", (now - DAY, now - MISSING_S)).fetchall():
-        try:
-            got = db.execute("SELECT received_at FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
-        except Exception:   # noqa: BLE001 - no status table yet
-            got = None
-        if got and now - got[0] <= STILL_POSTING_S:
-            who = names.get(mid, mid)
-            out.append({"alert": "fans-missing", "machine_id": mid, "name": who,
-                        "text": "%s: no fan speeds have been stored for %d minutes although the Mac is still posting. "
-                                "The fan sampler on the Mac may have broken." % (who, MISSING_S // 60)})
+        last = samples[0][0] if samples else None
+        if last is not None and now - DAY < last <= now - MISSING_S:
+            try:
+                got = db.execute("SELECT received_at FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
+            except Exception:   # noqa: BLE001 - no status table yet
+                got = None
+            if got and now - got[0] <= STILL_POSTING_S and _posts_fans(db, mid):
+                out.append({"alert": "fans-missing", "machine_id": mid, "name": who,
+                            "text": "%s: no fan speeds have been stored for %d minutes although the Mac is still posting. "
+                                    "The fan sampler on the Mac may have broken." % (who, MISSING_S // 60)})
     return out

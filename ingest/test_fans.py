@@ -1,7 +1,9 @@
 """Fan speeds: the read-only SMC reader on a fake SMC (no IOKit), the status post part, the store and its limits, the Influx
 points, the three alerts, the fan_min_pct setting, the doctor lines and the /v1 value. Fake data only."""
 import json
+import ctypes
 import struct
+import types
 import sys
 import threading
 import time
@@ -63,6 +65,9 @@ class FakeSMC:
         if cmd == CF.CMD_KEY_INFO:
             out.info.size, out.info.type = len(raw), struct.unpack(">I", typ.encode())[0]
         elif cmd == CF.CMD_READ_KEY:
+            if req.info.size != len(raw):   # a read must say how many bytes it wants (read_key passes info.size)
+                out.result = 0x84
+                return bytes(bytearray(out))
             for i, b in enumerate(raw):
                 out.bytes[i] = b
         return bytes(bytearray(out))
@@ -309,9 +314,11 @@ def test_fan_low_clears_when_the_fan_recovers_and_is_per_fan(db):
     put(db, T0 + 60, fan(0, 2000.0, 2000.0), fan(1, 4700.0, 4700.0))
     assert names_of(FS.alerts(db, T0 + 100, {"m1": 60.0})) == [("fan-low", "m1", "fan0")]
     put(db, T0 + 120, fan(0, 4800.0, 4800.0), fan(1, 4700.0, 4700.0))
-    assert FS.alerts(db, T0 + 150, {"m1": 60.0}) == []
-    put(db, T0 + 180, fan(0, 1000.0, 1000.0), fan(1, 4700.0, 4700.0))      # one low sample after a good one: not yet
+    assert len(FS.alerts(db, T0 + 150, {"m1": 60.0})) == 1                  # one good sample does not close it
+    put(db, T0 + 180, fan(0, 4800.0, 4800.0), fan(1, 4700.0, 4700.0))      # two good samples in a row do
     assert FS.alerts(db, T0 + 200, {"m1": 60.0}) == []
+    put(db, T0 + 240, fan(0, 1000.0, 1000.0), fan(1, 4700.0, 4700.0))      # one low sample after good ones: not yet
+    assert FS.alerts(db, T0 + 260, {"m1": 60.0}) == []
 
 
 def test_two_samples_closer_than_sixty_seconds_do_not_count(db):
@@ -351,9 +358,9 @@ def test_fan_stalled_needs_a_real_target(db):
     assert FS.alerts(db, T0 + 70, {}) == []                                 # target must be over 500; None is not a target
 
 
-def post_status(db, mid, t):
+def post_status(db, mid, t, snap='{"fans": []}'):
     db.execute("CREATE TABLE IF NOT EXISTS machine_now (machine_id TEXT PRIMARY KEY, received_at REAL, snapshot TEXT)")
-    db.execute("INSERT OR REPLACE INTO machine_now VALUES (?,?,?)", (mid, t, "{}"))
+    db.execute("INSERT OR REPLACE INTO machine_now VALUES (?,?,?)", (mid, t, snap))
     db.commit()
 
 
@@ -454,3 +461,206 @@ def test_doctor_lines(tmp_path):
     assert got["Mac One"] == "fan 0 2318 rpm (47%), fan 1 2400 rpm (50%), 2 min ago"
     assert "no fan samples" in got["m2"]
     assert dict(DOC.fan_lines(tmp_path / "nowhere", ["m1"], T0)) == {"m1": "no data yet"}
+
+
+# ---- round 1 fixes ----
+
+def test_one_stalled_sample_does_not_open_fan_stalled(db):
+    put(db, T0, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 60, fan(0, 10.0, 3000.0))                                  # only the newest sample is stalled
+    assert FS.alerts(db, T0 + 70, {}) == []
+    put(db, T0 + 120, fan(0, 10.0, 3000.0))
+    assert names_of(FS.alerts(db, T0 + 130, {})) == [("fan-stalled", "m1", "fan0")]
+
+
+def test_a_fan_hovering_at_the_floor_is_one_open_episode_not_a_flap(db):
+    floor = {"m1": 60.0}                                                    # 60% of 4800 = 2880 rpm
+    seq = [2000, 2000, 3000, 2000, 3000, 2000, 3000, 2000]                  # low, low, then alternating around the floor
+    states = []
+    for i, rpm in enumerate(seq):
+        put(db, T0 + 60 * i, fan(0, float(rpm), float(rpm)))
+        states.append(len(FS.alerts(db, T0 + 60 * i + 5, floor)))
+    assert states == [0, 1, 1, 1, 1, 1, 1, 1]                               # opened once, never closed or reopened
+    put(db, T0 + 60 * 8, fan(0, 3000.0, 3000.0))                            # one good sample is not enough to close it
+    assert len(FS.alerts(db, T0 + 60 * 8 + 5, floor)) == 1
+    put(db, T0 + 60 * 9, fan(0, 3000.0, 3000.0))                            # two in a row close it
+    assert FS.alerts(db, T0 + 60 * 9 + 5, floor) == []
+
+
+def test_a_fan_alternating_around_the_floor_never_opens(db):
+    for i, rpm in enumerate([3000, 2000] * 6):
+        put(db, T0 + 60 * i, fan(0, float(rpm), float(rpm)))
+        assert FS.alerts(db, T0 + 60 * i + 5, {"m1": 60.0}) == []
+
+
+def test_fans_missing_only_for_a_client_that_sends_fans(db):
+    put(db, T0, fan(0, 4800.0, 4800.0))
+    now = T0 + 16 * 60
+    post_status(db, "m1", now - 20, '{"v": 1}')                             # rolled back to a client with no "fans" key
+    assert FS.alerts(db, now, {}) == []
+    for snap in ('{"fans": null}', '{"fans": []}'):                         # a new client whose read failed or found no fans
+        post_status(db, "m1", now - 20, snap)
+        assert names_of(FS.alerts(db, now, {})) == [("fans-missing", "m1", None)], snap
+    post_status(db, "m1", now - 20, "not json")                             # unreadable status keeps the old behaviour
+    assert len(FS.alerts(db, now, {})) == 1
+
+
+def test_a_mac_that_stopped_posting_raises_no_fans_missing(db):
+    put(db, T0, fan(0, 4800.0, 4800.0))
+    post_status(db, "m1", T0 + 60)
+    assert FS.alerts(db, T0 + 3600, {}) == []
+
+
+def test_alerts_scan_only_per_mac_indexed(db):
+    FS.ensure(db)
+    for m in range(5):
+        put(db, T0, fan(0, 4800.0, 4800.0), mid="mac%d" % m)
+    assert list(FS._machines(db)) == ["mac%d" % m for m in range(5)]
+    plans = [r[3] for q in ("SELECT machine_id FROM fan_samples WHERE machine_id > 'a' ORDER BY machine_id LIMIT 1",)
+             for r in db.execute("EXPLAIN QUERY PLAN " + q)]
+    assert plans and all("SCAN" not in p or "USING" in p for p in plans)
+
+
+def _old_alerts(db, now, floors):
+    """The previous implementation (two whole-index scans), kept as the reference for the stalled / missing results."""
+    out = []
+    for (mid,) in db.execute("SELECT DISTINCT machine_id FROM fan_samples ORDER BY machine_id").fetchall():
+        two = FS._recent(db, mid, 2)
+        if two and now - two[0][0] <= FS.FRESH_S and len(two) == 2 and two[0][0] - two[1][0] >= FS.MIN_GAP_S:
+            (_t1, new), (_t0, old) = two
+            for n in sorted(new):
+                if n in old and all(r["rpm"] is not None and r["target"] is not None and r["rpm"] < FS.STALL_RPM
+                                    and r["target"] > FS.STALL_TARGET for r in (new[n], old[n])):
+                    out.append(("fan-stalled", mid, n))
+    for (mid,) in db.execute("SELECT machine_id FROM fan_samples GROUP BY machine_id HAVING MAX(sampled_at) > ? AND MAX(sampled_at) <= ?"
+                             " ORDER BY machine_id", (now - FS.DAY, now - FS.MISSING_S)).fetchall():
+        got = db.execute("SELECT received_at FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
+        if got and now - got[0] <= FS.STILL_POSTING_S:
+            out.append(("fans-missing", mid, None))
+    return out
+
+
+def test_new_alerts_equal_the_old_scan_on_random_data(db):
+    import random
+    rng = random.Random(7)
+    for m in range(12):
+        mid = "mac%02d" % m
+        t = T0
+        for _ in range(rng.randint(0, 8)):
+            t += rng.choice([30, 60, 90, 600, 1200])
+            rows = [fan(n, rng.choice([0.0, 50.0, 2000.0, 4000.0]), rng.choice([None, 300.0, 3000.0])) for n in range(rng.randint(1, 2))]
+            put(db, t, *rows, mid=mid)
+        if rng.random() < 0.8:
+            post_status(db, mid, t + rng.choice([5, 400, 2000]), rng.choice(['{"fans": []}', '{"fans": null}']))
+    for now in (T0 + 100, T0 + 1500, T0 + 5000, T0 + 90000):
+        new = sorted((a["alert"], a["machine_id"], a.get("fan")) for a in FS.alerts(db, now, {}))
+        assert new == sorted(_old_alerts(db, now, {})), now
+
+
+# ---- IOKitBackend against a fake CDLL ----
+
+class _Fn:
+    """A callable that also takes restype / argtypes, like a ctypes function pointer."""
+    def __init__(self, fn, owner):
+        self.fn, self.owner = fn, owner
+
+    def __call__(self, *a):
+        return self.fn(self.owner, *a)
+
+
+class FakeIOKit:
+    def __init__(self, service=7, conn=9, open_rc=0):
+        self.service, self.conn, self.open_rc, self.calls = service, conn, open_rc, []
+        for name in ("IOServiceMatching", "IOServiceGetMatchingService", "IOServiceOpen", "IOServiceClose", "IOObjectRelease",
+                     "IOConnectCallStructMethod"):
+            setattr(self, name, _Fn(getattr(type(self), name), self))
+
+    def IOServiceMatching(self, name):
+        self.calls.append(("matching", name))
+        return 1
+
+    def IOServiceGetMatchingService(self, port, match):
+        self.calls.append(("get", port))
+        return self.service
+
+    def IOServiceOpen(self, service, task, typ, byref_conn):
+        self.calls.append(("open", service, typ))
+        if self.open_rc == 0:
+            byref_conn._obj.value = self.conn
+        return self.open_rc
+
+    def IOServiceClose(self, conn):
+        self.calls.append(("close", conn))
+        return 0
+
+    def IOObjectRelease(self, obj):
+        self.calls.append(("release", obj))
+        return 0
+
+    def IOConnectCallStructMethod(self, conn, selector, inbuf, insize, outbuf, byref_size):
+        self.calls.append(("struct", conn, selector, insize))
+        out = CF.KeyData()
+        out.info.size = 4
+        ctypes.memmove(outbuf, ctypes.addressof(out), ctypes.sizeof(out))
+        byref_size._obj.value = ctypes.sizeof(out)
+        return 0
+
+
+@pytest.fixture
+def iokit(monkeypatch):
+    fake = FakeIOKit()
+
+    class U32(ctypes.c_uint32):
+        @classmethod
+        def in_dll(cls, lib, name):
+            return cls(1)
+
+    shim = types.SimpleNamespace(**{k: getattr(ctypes, k) for k in dir(ctypes) if not k.startswith("__")})
+    shim.CDLL = lambda path: fake if "IOKit" in path else types.SimpleNamespace()
+    shim.c_uint32 = U32
+    monkeypatch.setattr(CF, "ctypes", shim)
+    return fake
+
+
+def kinds(fake):
+    return [c[0] for c in fake.calls]
+
+
+def test_iokit_backend_releases_the_service_and_closes_the_connection(iokit):
+    b = CF.IOKitBackend()
+    b.open()
+    assert ("release", 7) in iokit.calls                                    # the matching service is released after open
+    assert kinds(iokit).index("release") > kinds(iokit).index("open")
+    assert len(b.call(CF.SELECTOR, bytes(80))) == 80
+    assert ("struct", 9, 2, 80) in iokit.calls
+    b.close()
+    assert ("close", 9) in iokit.calls
+    b.close()
+    assert kinds(iokit).count("close") == 1                                 # a second close sends nothing
+
+
+def test_iokit_backend_releases_the_service_when_open_fails(iokit):
+    iokit.open_rc = 5
+    b = CF.IOKitBackend()
+    with pytest.raises(CF.SMCError):
+        b.open()
+    assert ("release", 7) in iokit.calls and "close" not in kinds(iokit)
+
+
+def test_iokit_backend_refuses_any_other_selector_and_a_closed_connection(iokit):
+    b = CF.IOKitBackend()
+    with pytest.raises(CF.SMCError):
+        b.call(CF.SELECTOR, bytes(80))                                      # not open yet
+    b.open()
+    for sel in (0, 1, 3, 5, 2 ** 31):
+        with pytest.raises(CF.SMCError):
+            b.call(sel, bytes(80))
+    assert "struct" not in kinds(iokit)
+    b.close()
+    with pytest.raises(CF.SMCError):
+        b.call(CF.SELECTOR, bytes(80))
+
+
+def test_read_key_sends_the_key_size_from_key_info():
+    got, fake = run(two_fans())
+    assert got and got[0]["rpm"] == 2317.5                                  # FakeSMC refuses a read whose size is not info.size
