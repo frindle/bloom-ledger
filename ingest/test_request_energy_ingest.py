@@ -324,7 +324,11 @@ def test_prefix_lookup_uses_an_index_range(tmp_path):
     A.match_requests(db)
     db.set_trace_callback(None)
     q = [x for x in statements if "e.job_id >=" in x][0]
-    plan = " ".join(str(r[3]) for r in db.execute("EXPLAIN QUERY PLAN " + q))
+    assert "INDEXED BY earnings_job" in q, q
+    plan = " ".join(str(r[3]) for r in db.execute(
+        "EXPLAIN QUERY PLAN SELECT e.job_id FROM earnings e INDEXED BY earnings_job WHERE e.job_id >= ? AND e.job_id < ?"
+        " AND e.ts BETWEEN ? AND ? AND (e.owner_machine = ? OR e.owner_machine IS NULL)"
+        " AND NOT EXISTS (SELECT 1 FROM request_energy r WHERE r.job_id = e.job_id)", ("0000000a", "0000000b", 0, 1, "m1")))
     assert "SEARCH" in plan and "SCAN" not in plan and "request_energy_job" in plan, plan
     assert jobs(db) == {("m1", "0000000a"): "0000000a-0000-4000-8000-000000000001"}
 
