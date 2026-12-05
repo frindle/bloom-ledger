@@ -630,3 +630,33 @@ def test_row_ending_exactly_at_the_due_time_is_given_up_outside_every_window(tmp
     ins(db, "late", T + A.MATCH_PREFIX_S, "99999999-0000-4000-8000-0000000000ff", None, model="model-z", ctok=1)   # due = T exactly
     A.match_requests(db, [(T - 10 ** 5, T - 10 ** 5)], now=LATE + 10 ** 6)               # a window far from the row
     assert rowinfo(db)["0a1b2c3d"] == (None, A.GAVE_UP_NONE)
+
+
+def test_reingest_of_a_row_refreshes_its_flags(tmp_path):
+    db, root = setup(tmp_path)
+    store_req(db, root, req_row("77777777", T, flags=""))
+    assert db.execute("SELECT flags FROM request_energy").fetchone() == ("",)
+    store_req(db, root, req_row("77777777", T, flags="partial,estimated"))
+    assert db.execute("SELECT COUNT(*), MIN(flags) FROM request_energy").fetchone() == (1, "partial,estimated")
+
+
+def test_a_rival_row_with_a_long_span_has_a_low_token_ceiling_and_is_no_rival(tmp_path):
+    db, root = setup(tmp_path)
+    # the entry holds 70 tokens. Row 1 (60 tokens in 5 s -> ceiling 74) fits it. Row 2 (60 tokens in 60 s = 1 tok/s ->
+    # ceiling 63) does not, so it is no rival; with a short span it would reach 122 and block the match.
+    store_req(db, root, req_row("88888881", T + 100, tokens=60, start=T + 95) + req_row("88888882", T + 103, tokens=60, start=T + 43))
+    ins(db, "L2", T + 120, "fafafafa-0000-4000-8000-00000000000a", "m1", ctok=70)
+    settle(db)
+    assert jobs(db) == {("m1", "88888881"): "fafafafa-0000-4000-8000-00000000000a", ("m1", "88888882"): None}
+
+
+def test_token_allowance_is_rounded_up_not_down(tmp_path):
+    db, root = setup(tmp_path)
+    # 10 tokens in 3 s = 3.33 tok/s: the ceiling is 10 + ceil(3.33) + 2 = 16 (floor or round would give 15)
+    for n, (ctok, want) in enumerate(((16, True), (17, False))):
+        ref = "%08d" % (n + 21)
+        end = T + 10000 * n
+        store_req(db, root, req_row(ref, end, tokens=10, start=end - 3))
+        ins(db, "R%d" % n, end + 20, "eeee%04d-0000-4000-8000-000000000001" % n, "m1", ctok=ctok)
+        settle(db)
+        assert (jobs(db)[("m1", ref)] is not None) is want, ctok

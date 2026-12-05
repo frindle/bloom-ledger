@@ -14,6 +14,7 @@ import os
 import plistlib
 import re
 import statistics
+import time
 from pathlib import Path
 
 HOME_DIR = Path(os.environ.get("BLOOM_POWER_HOME") or Path.home() / ".darkbloom")
@@ -1398,6 +1399,7 @@ REQUEST_BAD_READ_GRACE_S = 5.0                   # bad/missing daemon-state read
 REQUEST_RESUME_S = 30.0                          # after a longer outage a request is kept this long, to continue if it is listed again
 REQUEST_PARTIAL_ELAPSED_S = 3.0                  # first seen already running longer than this: its start was missed
 REQUEST_RECENT_S = 30.0                          # idle samples kept this long, to credit the time before a request was first seen
+REQUEST_RECENT_MAX = 600                         # most idle samples kept for that (a count bound as well)
 REQUEST_FLAGS = ("partial", "short", "contended", "sandbox", "estimated")
 
 
@@ -1463,7 +1465,7 @@ class RequestEnergy:
         self._median = (None, None)  # (len/last ts key, value)
         self.other_work = False      # the operator's own work is running (set by the sampler's poll)
         self.sandbox = False         # a Darkbloom Sandbox VM is running (set by the sampler's poll): no idle baseline
-        self.recent = []             # (ts, watts, gpu_w, dt, in_base, other_work, sandbox) samples taken with no request known
+        self.recent = []             # (ts, watts, gpu_w, dt, in_base, other_work, sandbox, monotonic) samples taken with no request known
         self.load_transition = False
         self.prev_ts = None          # time of the previous macmon sample
         self.last_written_at = None
@@ -1500,11 +1502,11 @@ class RequestEnergy:
         if not mine:
             return
         self.recent = [e for e in self.recent if e[0] < r["start"]]
-        for ts, w, _g, _dt, in_base, _o, _s in mine:
+        for ts, w, _g, _dt, in_base, _o, _s, _m in mine:
             if in_base:
                 self._unbase(ts, w)
         base = self.baseline()
-        for ts, w, g, gap, _b, oth, sbx in mine:
+        for ts, w, g, gap, _b, oth, sbx, _m in mine:
             if gap > self.max_dt:
                 r["flags"].add("partial")
                 continue
@@ -1543,15 +1545,18 @@ class RequestEnergy:
                 r["model"] = e["model"]
             r["maxc"] = max(r["maxc"], len(state["running"]))
 
-    def _credit(self, ts, w, gpu_w, refs):
+    def _credit(self, ts, w, gpu_w, refs, buffered=False):
         dt = None if self.prev_ts is None else ts - self.prev_ts
         self.prev_ts = ts
-        idle = not refs and not self.load_transition and not self.other_work and not self.sandbox
+        # A sample taken during a bad read was buffered: whether the Mac was idle then is unknown, so it never feeds the baseline.
+        idle = not refs and not buffered and not self.load_transition and not self.other_work and not self.sandbox
         if idle:
             self._idle_sample(ts, w)
         if not refs and dt is not None and dt > 0:
-            self.recent = [e for e in self.recent if e[0] >= ts - REQUEST_RECENT_S]
-            self.recent.append((ts, w, gpu_w, dt, idle, self.other_work, self.sandbox))
+            # Bounded by the monotonic clock (a wall clock that steps back must not keep samples) and by count.
+            mono = time.monotonic()
+            self.recent = [e for e in self.recent if mono - e[7] <= REQUEST_RECENT_S and e[0] >= ts - REQUEST_RECENT_S][-(REQUEST_RECENT_MAX - 1):]
+            self.recent.append((ts, w, gpu_w, dt, idle, self.other_work, self.sandbox, mono))
         if not refs or dt is None or dt <= 0:
             return
         reqs = [self.active[r] for r in refs if self.active[r]["start"] <= ts]
@@ -1571,6 +1576,8 @@ class RequestEnergy:
                 r["incr"] = (r["incr"] or 0.0) + max(0.0, w - base) * dt / n
             r["samples"] += 1
             r["maxc"] = max(r["maxc"], n)
+            if buffered:                 # its share may belong to a request that began and ended inside the bad reads
+                r["flags"].add("estimated")
             if self.other_work:
                 r["flags"].add("contended")
             if self.sandbox:
@@ -1594,7 +1601,7 @@ class RequestEnergy:
                         del self.active[ref]["susp"]
                         self.active[ref]["flags"].add("partial")
             ending = prev - self.current
-            samples, self.pending = self.pending + list(samples), []
+            samples, nbuf, self.pending = self.pending + list(samples), len(self.pending), []
         else:
             # A bad or missing read does not end requests: they are held for a short grace, then suspended.
             if self.bad_since is None:
@@ -1603,15 +1610,15 @@ class RequestEnergy:
                 for ref in self.current:
                     self.active[ref]["held"] = True
                 self.pending.extend(samples)
-                samples = []
+                samples, nbuf = [], 0
             else:
                 for ref in sorted(self.current):
                     self._suspend(ref, now)
                 self.current = set()
-                samples, self.pending = self.pending + list(samples), []
+                samples, nbuf, self.pending = self.pending + list(samples), len(self.pending), []
         # An interval is shared by the requests that were running at either end of it.
-        for ts, w, gpu_w in samples:
-            self._credit(ts, w, gpu_w, sorted(self.current if (ok and was_bad) else self.current | ending))
+        for k, (ts, w, gpu_w) in enumerate(samples):
+            self._credit(ts, w, gpu_w, sorted(self.current if (ok and was_bad) else self.current | ending), k < nbuf)
         if self.current:
             self.last_active = now
         if ok:
