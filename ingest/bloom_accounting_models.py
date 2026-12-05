@@ -50,7 +50,8 @@ def _measured(db, lo, hi, machine, cost):
         sql += " AND machine_id = ?"
         args.append(machine)
     out = {}
-    for m, model, mn, joules, secs in db.execute(sql + " GROUP BY 1, 2, 3", args):
+    sql += " GROUP BY 1, 2, 3"
+    for m, model, mn, joules, secs in db.execute(sql, args):
         wh = (joules or 0.0) / 3600.0
         c = cost(mn * 60, wh) if cost is not None else None
         cur = out.setdefault(m, {}).setdefault(model, [0.0, 0, 0.0])
@@ -112,7 +113,8 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
         sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
         args.append(machine)
     jobs = {}   # (Mac, minute) -> [(row, weight)]; earnings are credited here, the minute's power below
-    for m, mn, model, n, weight, tokens, micro in db.execute(sql + " GROUP BY 1, 2, 3", args):
+    sql += " GROUP BY 1, 2, 3"
+    for m, mn, model, n, weight, tokens, micro in db.execute(sql, args):
         a = accs.get((m, model or "unknown")) or _acc(accs, m, model or "unknown", None)
         a["jobs"] += n
         a["tokens"] += tokens or 0
@@ -123,7 +125,8 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
            " FROM earnings WHERE ts >= ? AND ts < ? AND kind IN ('sandbox', 'base')")
     if machine:
         sql += " AND " + IX.EARN_MACHINE_SQL + " = ?"
-    for m, kind, n, tokens, micro in db.execute(sql + " GROUP BY 1, 2", args):
+    sql += " GROUP BY 1, 2"
+    for m, kind, n, tokens, micro in db.execute(sql, args):
         a = _acc(accs, m, kind, kind)
         a["jobs"] += n
         a["tokens"] += tokens or 0
