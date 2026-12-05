@@ -1,24 +1,70 @@
 """Earnings minus electricity per model: what each model a Mac serves earned, and the metered power it cost.
 
-Each metered minute's Wh and price (the same price the accounting summary uses) is split across that Mac's Darkbloom
-GPU job payments whose time falls in that minute, weighted by completion tokens (at least 1 per job). Minutes on the
-Sandbox stream go to a "sandbox" bucket, minutes that served tokens but had no payment in that minute to a "serving,
-unattributed" bucket (payments land a little after the work; they are not charged to the next payment), other minutes
-with no job payment to an "idle" bucket (or "other" when the owner's own work ran), and base rewards to a "base" bucket with no power. The buckets and models of a period add up to the
-summary's earnings and metered power cost for the same period and Mac. Bookkeeping estimates, not tax advice."""
+One ledger per (Mac, minute). Each minute with a good power reading is priced once (the same price the accounting
+summary uses) and its Wh is shared out once, in this order:
+  1. A Sandbox minute goes whole to the "sandbox" bucket, and an own-work minute with no job payment in it whole to
+     "other". Measured requests get nothing from them.
+  2. Estimates: each Darkbloom job payment that lands in the minute takes its share of the minute, weighted by its
+     completion tokens (at least 1 per job), unless its model is measured on its Mac that UTC day or its own request
+     was measured (on any day). The share such a payment would have taken is free.
+  3. Measured requests take their measured Wh from the free part. A request's energy is split over the minutes it ran
+     by seconds of overlap; when the requests in a minute want more than is free, they are all scaled down together.
+  4. The rest of the free part is "idle", or "serving, unattributed" when the minute served tokens and nothing above
+     took any of it (payments land a little after the work; they are not charged to the next payment).
+Nothing takes more than what is left of its minute, so no row can go negative and no Wh is counted twice; where the
+measurement and the estimate disagree, the cap decides. A minute without a good reading has no power to share, and
+base rewards are a "base" bucket with no power.
+
+Measured energy comes from the request_energy table (measured whole-system energy per request, owned by the energy
+branch). A request is left out when it is contended, has no energy, crosses a UTC midnight, or touches a minute
+without a good reading. A (Mac, model, UTC day) is measured when it has a request that is not left out and none that
+is (a left-out request counts on every day it touches); otherwise every payment of that model that day keeps its
+estimate. Whether a day is measured depends on that day alone, so daily reports add up to the report of their range.
+
+The buckets and models of a period add up to the summary's earnings and metered power cost for the same period and
+Mac. Bookkeeping estimates, not tax advice."""
 import math
-import sqlite3
 
 import bloom_accounting_config as CF
 import bloom_accounting_periods as PR
 import bloom_accounting_report as RP
 
-# The Mac an earning counts for; the same expression as bloom_accounting_index.EARN_MACHINE_SQL (a test keeps them equal),
-# written out here because semgrep blocks SQL built by concatenation.
+# The Mac an earning counts for is the same expression as bloom_accounting_index.EARN_MACHINE_SQL (a test keeps them
+# equal), written out in the SQL below because semgrep blocks SQL built by concatenation.
 RATE_KEYS = ("rate_schedule", "rate_adder_usd_per_kwh", "universal_charge_usd_per_kwh", "county_fee_pct")
 UNATTRIBUTED = "serving, unattributed"   # tokens were served in the minute but no payment landed in it
 BUCKETS = ("sandbox", "idle", "other", "unattributed", "base")
 OUT_OF_SCHEDULE = "UNKNOWN: some metered minutes fall outside the entered rate schedule"
+DAY_S = 86400
+DAY_MIN = 1440
+_NO_DAYS = frozenset()
+
+# Every request that overlaps [first, end) of the window: (Mac, model, start, end, joules, contended).
+_REQUESTS_SQL = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j,"
+                 " COALESCE(',' || flags || ',', '') LIKE '%,contended,%' FROM request_energy"
+                 " WHERE start_ts < ? AND end_ts >= ?")
+_REQUESTS_MAC_SQL = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j,"
+                     " COALESCE(',' || flags || ',', '') LIKE '%,contended,%' FROM request_energy"
+                     " WHERE start_ts < ? AND end_ts >= ? AND machine_id = ?")
+# Job payments of the period tied by job id to a request of the same Mac on another UTC day or under another model
+# name (the only ones a measured request can take from a payment its own (model, day) would not already settle).
+# Two plans with the same parameters: walk the requests or walk the payments, whichever table has fewer rows to walk.
+_PAID_BY_REQUEST_SQL = ("SELECT r.machine_id, COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
+                        " COALESCE(NULLIF(e.model, ''), 'unknown'), MAX(COALESCE(e.completion_tokens, 0), 1)"
+                        " FROM request_energy AS r CROSS JOIN earnings AS e ON e.job_id = r.job_id"
+                        " WHERE r.job_id IS NOT NULL AND (? IS NULL OR r.machine_id = ?) AND e.ts >= ? AND e.ts < ?"
+                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
+                        " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)"
+                        " AND (CAST(r.start_ts AS INTEGER) / 86400 != e.ts / 86400"
+                        " OR COALESCE(NULLIF(r.model, ''), 'unknown') != COALESCE(NULLIF(e.model, ''), 'unknown'))")
+_PAID_BY_PAYMENT_SQL = ("SELECT r.machine_id, COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
+                        " COALESCE(NULLIF(e.model, ''), 'unknown'), MAX(COALESCE(e.completion_tokens, 0), 1)"
+                        " FROM earnings AS e CROSS JOIN request_energy AS r ON r.job_id = e.job_id"
+                        " WHERE e.job_id IS NOT NULL AND (? IS NULL OR r.machine_id = ?) AND e.ts >= ? AND e.ts < ?"
+                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
+                        " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)"
+                        " AND (CAST(r.start_ts AS INTEGER) / 86400 != e.ts / 86400"
+                        " OR COALESCE(NULLIF(r.model, ''), 'unknown') != COALESCE(NULLIF(e.model, ''), 'unknown'))")
 
 
 def split_micro(total, weights):
@@ -36,204 +82,83 @@ def split_micro(total, weights):
 def _acc(accs, machine, label, bucket):
     a = accs.get((machine, label))
     if a is None:
-        # power_micro is the sum of the priced minutes; _unp counts the unpriced ones (any makes the power unknown);
-        # _ne / _nm count the days of this Mac's estimate / measurement behind the row (for its basis).
+        # power_micro is the sum of the priced minute shares; _unp counts the unpriced ones (any makes the power
+        # unknown); _md are the UTC days this (Mac, model) is measured; _ne / _nm the days its row got an estimate /
+        # was measured (for its basis).
         a = accs[(machine, label)] = {"machine_id": machine, "model": label, "bucket": bucket, "jobs": 0, "tokens": 0,
                                       "earned_micro": 0, "wh": 0.0, "power_micro": 0, "minutes": 0.0, "basis": "estimated",
-                                      "_unp": 0, "_ne": 0, "_nm": 0}
+                                      "_unp": 0, "_md": _NO_DAYS, "_ne": set(), "_nm": set()}
     return a
 
 
-def _request_minutes(start, end):
-    """The minutes (ts // 60) a request touches: start's minute up to the minute of its last second."""
-    first = int(start) // 60
+def _span(start, end):
+    """The first and last minute (ts // 60) a request touches; an end exactly on a minute boundary stays in the minute
+    before it."""
+    first = int(start // 60)
     return first, max(first, math.ceil(end / 60.0) - 1)
 
 
-def _outside_ok(db, machine, mn, cache):
-    """Whether minute `mn` of `machine`, outside the period being read, would count as metered for request energy
-    (a good reading; not a Sandbox minute; an own-work minute only when a payment landed in it)."""
-    key = (machine, mn)
+def _requests(rows, good, d_lo, d_hi):
+    """(ok, measured) for request rows (Mac, model, start, end, joules, contended), looking at UTC days d_lo..d_hi.
+
+    good is {Mac: {minute with a good reading}} covering those days. A request is left out when it is contended, has no
+    (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes its model
+    unmeasured on every day it touches. ok lists the others: (Mac, model, day, start, end, first minute, last minute, Wh);
+    measured is the set of (Mac, model, day) with at least one ok request and none left out."""
+    ok, bad, seen = [], set(), set()
+    for m, label, st, en, joules, contended in rows:
+        first, last = _span(st, en)
+        d0, d1 = first // DAY_MIN, last // DAY_MIN
+        g = good.get(m, _NO_DAYS)
+        if contended or joules is None or joules < 0 or d0 != d1 or first not in g or (
+                last > first and not all(k in g for k in range(first + 1, last + 1))):
+            for d in range(max(d0, d_lo), min(d1, d_hi) + 1):
+                bad.add((m, label, d))
+        elif d_lo <= d0 <= d_hi:
+            ok.append((m, label, d0, st, en, first, last, joules / 3600.0))
+            seen.add((m, label, d0))
+    return ok, seen - bad
+
+
+def _outside_day(db, m, day, cache):
+    """The measured (Mac, model, day) keys of Mac `m` on UTC day `day`, a day outside the period's own days."""
+    key = (m, day)
     if key not in cache:
-        row = db.execute("SELECT tokens_delta, other_work, sandbox_jobs FROM power_minutes WHERE machine_id = ?"
-                         " AND ts >= ? AND ts < ? AND power_ok", (machine, mn * 60, mn * 60 + 60)).fetchone()
-        ok = row is not None
-        if ok:
-            stream = RP.minute_stream(1, row[0], row[1], row[2])
-            if stream == "sandbox":
-                ok = False
-            elif stream == "other":
-                ok = db.execute("SELECT 1 FROM earnings WHERE ts >= ? AND ts < ? AND COALESCE(kind, 'job') NOT IN ('sandbox', 'base')"
-                                " AND COALESCE(earnings.owner_machine, earnings.source_machine) = ?",
-                                (mn * 60, mn * 60 + 60, machine)).fetchone() is not None
-        cache[key] = ok
+        lo = day * DAY_S
+        good = {m: {ts // 60 for (ts,) in db.execute(
+            "SELECT ts FROM power_minutes WHERE machine_id = ? AND ts >= ? AND ts < ? AND power_ok", (m, lo, lo + DAY_S))}}
+        rows = db.execute(_REQUESTS_MAC_SQL, (lo + DAY_S, lo, m)).fetchall()
+        cache[key] = _requests(rows, good, day, day)[1]
     return cache[key]
 
 
-def _measured(db, lo, hi, machine, cost, qual, minute_wh):
-    """{machine: {day: {"models": {model: [wh, power_micro, unpriced_minutes, seconds]}, "minutes": {minute}}}}
-    (day = ts // 86400) from the request_energy table (measured whole-system energy per request, owned by the energy
-    branch) for requests that started in [lo, hi); {} when the table is missing or has no row there. Contended requests are
-    left out. Energy is added up per (Mac, minute of the start), capped at that minute's metered Wh, priced once at that
-    minute's rate with the same price the summary uses and split over the models by energy; a minute that is unpriced (or
-    any minute when `cost` is None) is counted in unpriced_minutes and adds nothing to power_micro. A request counts only
-    when every minute it touches is in `qual` (a set of (Mac, minute): a good reading, not Sandbox, an own-work minute only
-    with a payment in it); otherwise it has no metered energy to be taken from and stays out (its model keeps its estimate)."""
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_energy'").fetchone() is None:
+def _paid(db, lo, hi, machine, n_pay, measured, d_lo, d_hi):
+    """{(Mac, minute, model): weight} of job payments in [lo, hi) whose own request (same Mac, same job id) was measured
+    on another UTC day or under another model name. Such a payment is never estimated: its request already took its
+    energy. There is no lookback limit; a request on a day outside the period has that day's status worked out on its
+    own (_outside_day)."""
+    n_req = db.execute("SELECT COUNT(*) FROM request_energy WHERE job_id IS NOT NULL").fetchone()[0]
+    if not n_req:
         return {}
-    args = [lo, hi, machine, machine]   # the Mac filter is a parameter, so the SQL stays literal
-    per_min = {}   # (Mac, minute) -> {model: [joules, seconds]}
-
-    def add(m, model, mn, joules, secs):
-        cur = per_min.get((m, mn))
-        if cur is None:
-            per_min[m, mn] = {model: [joules or 0.0, secs or 0.0]}
-        else:
-            e = cur.get(model)
-            if e is None:
-                cur[model] = [joules or 0.0, secs or 0.0]
-            else:
-                e[0] += joules or 0.0
-                e[1] += secs or 0.0
-
-    # requests that end in the minute they start: grouped in SQL
-    sql = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), CAST(start_ts AS INTEGER) / 60, SUM(energy_j),"
-           " SUM(MAX(end_ts - start_ts, 0)) FROM request_energy WHERE start_ts >= ? AND start_ts < ? AND energy_j IS NOT NULL"
-           " AND COALESCE(',' || flags || ',', '') NOT LIKE '%,contended,%' AND (? IS NULL OR machine_id = ?)"
-           " AND CAST(end_ts AS INTEGER) / 60 <= CAST(start_ts AS INTEGER) / 60 GROUP BY 1, 2, 3")
-    for m, model, mn, joules, secs in db.execute(sql, args):
-        if (m, mn) in qual:
-            add(m, model, mn, joules, secs)
-    # requests that run into later minutes: one by one, counted only when all their minutes are metered
-    sql = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), CAST(start_ts AS INTEGER) / 60,"
-           " (CAST(end_ts AS INTEGER) - (end_ts = CAST(end_ts AS INTEGER))) / 60, MAX(end_ts - start_ts, 0), energy_j"
-           " FROM request_energy WHERE start_ts >= ? AND start_ts < ? AND energy_j IS NOT NULL"
-           " AND COALESCE(',' || flags || ',', '') NOT LIKE '%,contended,%' AND (? IS NULL OR machine_id = ?)"
-           " AND CAST(end_ts AS INTEGER) / 60 > CAST(start_ts AS INTEGER) / 60")
-    for m, model, first, last, secs, joules in db.execute(sql, args):
-        if (m, first) not in qual:
-            continue
-        if last > first and (last - first > 1440 or not all((m, k) in qual for k in range(first + 1, last + 1))):
-            continue
-        add(m, model, first, joules, secs)
-    out = {}
-    cells = {}
-    for (m, mn), models in per_min.items():
-        day = mn * 60 // 86400
-        cell = cells.get((m, day))
-        if cell is None:
-            cell = cells[m, day] = out.setdefault(m, {}).setdefault(day, {"models": {}, "minutes": set()})
-        cell["minutes"].add(mn)
-        cm = cell["models"]
-        cap = minute_wh.get((m, mn), 0.0)
-        if len(models) == 1:
-            for model, (joules, secs) in models.items():
-                f = min(1.0, cap * 3600.0 / joules) if joules > 0 else 1.0   # a minute cannot give away more than it metered
-                pc = cost(mn * 60, joules * f / 3600.0) if cost is not None else None
-                cur = cm.get(model)
-                if cur is None:
-                    cur = cm[model] = [0.0, 0, 0, 0.0]
-                cur[0] += joules * f / 3600.0
-                if pc is None:
-                    cur[2] += 1
-                else:
-                    cur[1] += pc
-                cur[3] += secs
-            continue
-        wh_all = sum(v[0] for v in models.values()) / 3600.0
-        f = min(1.0, cap / wh_all) if wh_all > 0 else 1.0
-        c = cost(mn * 60, wh_all * f) if cost is not None else None
-        names = sorted(models)
-        costs = [None] * len(names) if c is None else split_micro(c, [max(1, int(round(models[k][0] * f))) for k in names])
-        for model, pc in zip(names, costs):
-            cur = cm.get(model)
-            if cur is None:
-                cur = cm[model] = [0.0, 0, 0, 0.0]
-            cur[0] += models[model][0] * f / 3600.0
-            if pc is None:
-                cur[2] += 1
-            else:
-                cur[1] += pc
-            cur[3] += models[model][1]
+    sql = _PAID_BY_REQUEST_SQL if n_req <= n_pay else _PAID_BY_PAYMENT_SQL
+    out, seen, cache = {}, set(), {}
+    for m, label, st, rowid, ts, plabel, weight in db.execute(sql, (machine, machine, lo, hi)):
+        day = int(st // DAY_S)
+        keys = measured if d_lo <= day <= d_hi else _outside_day(db, m, day, cache)
+        if (m, label, day) in keys and rowid not in seen:   # a measured key means none of its requests was left out
+            seen.add(rowid)
+            k = (m, ts // 60, plabel)
+            out[k] = out.get(k, 0) + weight
     return out
 
 
-def _paid_by_measured(db, lo, hi, machine, qual):
-    """{(Mac, minute, model): weight} of job payments in [lo, hi) whose request was measured (it counts as in _measured)
-    on a different UTC day than the one the payment landed on. Such a payment's minute is not charged to it: the request
-    already took its energy on its own day. Requests are matched to payments by job id; only requests that started in the last six hours of a UTC day (and
-    up to two days before the period) are looked for, so a payment more than six hours late over midnight is not caught."""
-    try:
-        sql = ("SELECT r.machine_id, r.start_ts, r.end_ts, e.ts, COALESCE(e.model, ''), MAX(COALESCE(e.completion_tokens, 0), 1)"
-               " FROM request_energy AS r CROSS JOIN earnings AS e ON e.job_id = r.job_id"
-               " WHERE r.start_ts >= ? AND r.start_ts < ? AND r.job_id IS NOT NULL AND r.energy_j IS NOT NULL"
-               " AND COALESCE(',' || r.flags || ',', '') NOT LIKE '%,contended,%' AND e.ts >= ? AND e.ts < ?"
-               " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
-               " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)"
-               " AND CAST(r.start_ts AS INTEGER) / 86400 != e.ts / 86400"
-               " AND CAST(r.start_ts AS INTEGER) % 86400 >= 64800 AND (? IS NULL OR r.machine_id = ?)")   # only the last 6 hours of a day can be paid on the next
-        rows = db.execute(sql, [lo - 2 * 86400, hi, lo, hi, machine, machine]).fetchall()
-    except sqlite3.OperationalError:   # no request_energy table (or no job id in it)
-        return {}
-    out, cache = {}, {}
-    for m, st, en, pts, model, weight in rows:
-        first, last = _request_minutes(st, en)
-        if last - first > 1440:
-            continue
-        if all(((m, k) in qual) if k * 60 >= lo else _outside_ok(db, m, k, cache) for k in range(first, last + 1)):
-            key = (m, int(pts) // 60, model or "unknown")
-            out[key] = out.get(key, 0) + weight
-    return out
-
-
-def _apply_measured(accs, day_est, measured, est_min):
-    """For every (Mac, day) that has measured request energy, replace the estimated power of the models that were measured
-    that day by the measured one; the days without measurement keep their estimate. A model with no measured request that
-    day (its requests were left out) keeps its estimate, except in the minutes whose energy the measurement took.
-    What the estimate gave away and the measurement does not use is moved to the Mac's idle row, so the rows still add up
-    to its metered power."""
-    for m, days in measured.items():
-        for day, cell in days.items():
-            per_model = cell["models"]
-            gone_wh, gone_power, gone_unp = 0.0, 0, 0
-            for a, wh, power, unp, mins in day_est.pop((m, day), {}).values():
-                if a["bucket"] is None and a["model"] not in per_model:
-                    wh, power, unp, mins = 0.0, 0, 0, 0.0
-                    for mn in cell["minutes"]:
-                        for ent in est_min.get((m, mn), ()):
-                            if ent[0] is a:
-                                wh += ent[1]
-                                power += ent[2] or 0
-                                unp += ent[2] is None
-                                mins += ent[3]
-                    a["wh"] -= wh
-                    a["power_micro"] -= power
-                    a["_unp"] -= unp
-                    a["minutes"] -= mins
-                else:
-                    a["wh"] -= wh
-                    a["power_micro"] -= power
-                    a["_unp"] -= unp
-                    a["minutes"] -= mins
-                    a["_ne"] -= 1
-                gone_wh += wh
-                gone_power += power
-                gone_unp += unp
-            new_wh, new_power, new_unp = 0.0, 0, 0
-            for model, (wh, power, unp, secs) in per_model.items():
-                a = _acc(accs, m, model, None)
-                a["wh"] += wh
-                a["power_micro"] += power
-                a["_unp"] += unp
-                a["minutes"] += secs / 60.0
-                a["_nm"] += 1
-                new_wh += wh
-                new_power += power
-                new_unp += unp
-            idle = _acc(accs, m, "idle", "idle")
-            idle["wh"] += gone_wh - new_wh
-            idle["power_micro"] += gone_power - new_power
-            idle["_unp"] += gone_unp + new_unp
+def _book(a, wh, frac, pc):
+    a["wh"] += wh
+    a["minutes"] += frac
+    if pc is None:
+        a["_unp"] += 1
+    else:
+        a["power_micro"] += pc
 
 
 def _rate_reason(settings):
@@ -244,18 +169,58 @@ def _rate_reason(settings):
 
 
 def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
-    """Per (Mac, model) earnings, attributed power and net for the UTC dates start..end (inclusive).
+    """Per (Mac, model) earnings, attributed power and net for the dates start..end (inclusive), cut in `tz` (UTC by
+    default; the digest passes its local zone).
 
-    Returns {"start", "end", "machine", "rows", "totals", "power_known", "power_reason"}. A row has machine_id, model,
-    bucket (None for a model, else "sandbox"/"idle"/"other"/"unattributed"/"base"), basis ("estimated", "measured", or "mixed" when part of the period
-    is measured and the rest estimated), jobs, tokens, earned_micro, wh, power_micro,
-    net_micro, micro_per_kwh (earned micro-USD per kWh drawn, None without Wh) and minute_share (the part of that
-    Mac's metered minutes it took). power_micro and net_micro are None, never 0, while the rate schedule is unset or a
-    minute it covers is unpriced. Earnings count for the Mac that earned them (IX.EARN_MACHINE_SQL), else the one that
-    uploaded them; a payment tied to no Mac has machine_id None and no power."""
+    Returns {"start", "end", "machine", "basis", "rows", "totals", "power_known", "power_reason"}. A row has machine_id,
+    model, bucket (None for a model, else "sandbox"/"idle"/"other"/"unattributed"/"base"), basis ("estimated",
+    "measured", or "mixed" when some of its days are measured and some estimated), jobs, tokens, earned_micro, wh,
+    power_micro, net_micro, micro_per_kwh (earned micro-USD per kWh drawn, None without Wh), minutes and minute_share
+    (the part of that Mac's metered minutes it took). power_micro and net_micro are None, never 0, while the rate
+    schedule is unset or a minute it covers is unpriced. Earnings count for the Mac that earned them
+    (IX.EARN_MACHINE_SQL), else the one that uploaded them; a payment tied to no Mac has machine_id None and no power."""
     lo, hi = RP.ts_bounds(tz or CF.ACCOUNTING_TZ, start, end)
     cost = cost or RP.minute_costs(settings)
     rates_set = bool(settings) and all(settings.get(k) is not None for k in RATE_KEYS)
+    has_req = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_energy'").fetchone() is not None
+    # The whole UTC days around the period: a day's measured status needs all of that day's requests and readings.
+    wlo, whi = (lo - lo % DAY_S, hi + (-hi) % DAY_S) if has_req else (lo, hi)
+    psql = "SELECT machine_id, ts, wh, tokens_delta, other_work, sandbox_jobs FROM power_minutes WHERE ts >= ? AND ts < ? AND power_ok"
+    pargs = [wlo, whi]
+    if machine:
+        psql += " AND machine_id = ?"
+        pargs.append(machine)
+    power = db.execute(psql, pargs).fetchall()
+    measured, need = set(), {}   # need: (Mac, minute) -> {model: Wh its measured requests want from that minute}
+    md = {}   # (Mac, model) -> its measured UTC days
+    if has_req:
+        good = {}
+        for row in power:
+            g = good.get(row[0])
+            if g is None:
+                g = good[row[0]] = set()
+            g.add(row[1] // 60)
+        if machine:
+            reqs = db.execute(_REQUESTS_MAC_SQL, (whi, wlo, machine))
+        else:
+            reqs = db.execute(_REQUESTS_SQL, (whi, wlo))
+        ok, measured = _requests(reqs, good, wlo // DAY_S, whi // DAY_S - 1)
+        for m, label, day, st, en, first, last, wh in ok:
+            if (m, label, day) not in measured:
+                continue
+            if first == last:
+                parts = ((first, wh),)
+            else:   # split by seconds of overlap with each minute
+                dur = en - st
+                parts = [(k, wh * (min(en, k * 60 + 60) - max(st, k * 60)) / dur) for k in range(first, last + 1)]
+            for k, v in parts:
+                cell = need.get((m, k))
+                if cell is None:
+                    need[(m, k)] = {label: v}
+                else:
+                    cell[label] = cell.get(label, 0.0) + v
+        for m, label, day in measured:
+            md.setdefault((m, label), set()).add(day)
     accs = {}
     # Job payments, one SQL group per Mac, minute and model. A job's weight is its completion tokens, at least 1.
     sql = ("SELECT COALESCE(earnings.owner_machine, earnings.source_machine), ts / 60, COALESCE(model, ''), COUNT(*),"
@@ -266,13 +231,19 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
         sql += " AND COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
         args.append(machine)
     jobs = {}   # (Mac, minute) -> [(row, weight)]; earnings are credited here, the minute's power below
-    sql += " GROUP BY 1, 2, 3"
+    n_pay = 0
+    sql += " GROUP BY 2, 1, 3"
     for m, mn, model, n, weight, tokens, micro in db.execute(sql, args):
         a = accs.get((m, model or "unknown")) or _acc(accs, m, model or "unknown", None)
         a["jobs"] += n
         a["tokens"] += tokens or 0
         a["earned_micro"] += micro or 0
-        jobs.setdefault((m, mn), []).append((a, weight))
+        n_pay += n
+        cell = jobs.get((m, mn))
+        if cell is None:
+            jobs[(m, mn)] = [(a, weight)]
+        else:
+            cell.append((a, weight))
     # Sandbox and base payments are bucket earnings whatever the minute.
     sql = ("SELECT COALESCE(earnings.owner_machine, earnings.source_machine), kind, COUNT(*), SUM(COALESCE(completion_tokens, 0)), SUM(micro_usd)"
            " FROM earnings WHERE ts >= ? AND ts < ? AND kind IN ('sandbox', 'base')")
@@ -284,90 +255,120 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
         a["jobs"] += n
         a["tokens"] += tokens or 0
         a["earned_micro"] += micro or 0
-    metered = {}   # minutes per Mac with a good reading
-    minute_wh = {}   # (Mac, minute) -> its metered Wh
-    qual = set()   # (Mac, minute) a measured request may take energy from: a good reading that is not a Sandbox minute,
-    # and, when it is an own-work minute, has a payment in it (that is where its energy sits as a model's estimate)
-    day_est = {}   # (Mac, day) -> {id(row): [row, wh, priced power, unpriced minutes, minutes]}: the estimate behind model rows
-    psql = ("SELECT machine_id, ts, wh, tokens_delta, other_work, sandbox_jobs FROM power_minutes"
-            " WHERE ts >= ? AND ts < ? AND power_ok")
-    pargs = [lo, hi]
-    if machine:
-        psql += " AND machine_id = ?"
-        pargs.append(machine)
-    power = db.execute(psql, pargs).fetchall()
+    paid = _paid(db, lo, hi, machine, n_pay, measured, wlo // DAY_S, whi // DAY_S - 1) if has_req and n_pay else {}
+    for (m, label), days in md.items():
+        a = accs.get((m, label))
+        if a is not None:
+            a["_md"] = days
+    metered = {}   # minutes per Mac with a good reading in the period
+    buckets = {}   # (Mac, bucket label) -> row, a cache of _acc
     for m, ts, wh, tok, other, sbx in power:
+        if ts < lo or ts >= hi:
+            continue
         metered[m] = metered.get(m, 0) + 1
-        minute_wh[(m, ts // 60)] = minute_wh.get((m, ts // 60), 0.0) + (wh or 0.0)
-        stream = RP.minute_stream(1, tok, other, sbx)
-        if stream != "sandbox" and (stream != "other" or (m, ts // 60) in jobs):
-            qual.add((m, ts // 60))
-    measured = _measured(db, lo, hi, machine, cost if rates_set else None, qual, minute_wh)
-    paid = _paid_by_measured(db, lo, hi, machine, qual)
-    meas_min = {(m, mn) for m, days in measured.items() for cell in days.values() for mn in cell["minutes"]}
-    est_min = {}   # (Mac, measured minute) -> [(row, wh, priced power or None, minutes)] behind model rows
-    for m, ts, wh, tok, other, sbx in power:
         wh = wh or 0.0
         c = cost(ts, wh) if cost is not None else None
+        mn = ts // 60
         stream = RP.minute_stream(1, tok, other, sbx)
-        here = None if stream == "sandbox" else jobs.pop((m, ts // 60), None)
-        label = {"sandbox": "sandbox", "other": "other", "gpu": UNATTRIBUTED}.get(stream, "idle")
-        ents = []   # (row, weight) this minute is split over
-        if here is None:
-            # serving tokens with no payment in this minute is "serving, unattributed", never idle
-            ents.append((_acc(accs, m, label, "unattributed" if label == UNATTRIBUTED else label), 1))
-        else:
-            gone = 0   # weight of payments whose request a measured day already charged: their minute is not theirs
-            for a, weight in here:
-                ew = paid.pop((m, ts // 60, a["model"]), 0) if paid else 0
-                ew = min(ew, weight)
-                gone += ew
-                if weight > ew:
-                    ents.append((a, weight - ew))
-            if gone:
-                ents.append((_acc(accs, m, label, "unattributed" if label == UNATTRIBUTED else label), gone))
-        if len(ents) == 1:
-            parts, costs = [(ents[0][0], 1.0)], [c]
-        else:
-            total_w = sum(w for _a, w in ents)
-            parts = [(a, w / total_w) for a, w in ents]
-            costs = [None] * len(parts) if c is None else split_micro(c, [w for _a, w in ents])
-        for (a, frac), pc in zip(parts, costs):
-            a["wh"] += wh * frac
-            a["minutes"] += frac
-            if pc is None:
-                a["_unp"] += 1
+        if stream == "sandbox":   # 1. fixed: the whole minute
+            a = buckets.get((m, "sandbox")) or buckets.setdefault((m, "sandbox"), _acc(accs, m, "sandbox", "sandbox"))
+            _book(a, wh, 1.0, c)
+            continue
+        here = jobs.pop((m, mn), None)
+        want = need.pop((m, mn), None) if need else None
+        if here is None and (want is None or stream == "other"):   # 1. fixed, or nothing measured ran: the whole minute
+            label = {"other": "other", "gpu": UNATTRIBUTED}.get(stream, "idle")
+            a = buckets.get((m, label)) or buckets.setdefault(
+                (m, label), _acc(accs, m, label, "unattributed" if label == UNATTRIBUTED else label))
+            _book(a, wh, 1.0, c)
+            continue
+        day = mn // DAY_MIN
+        ests, free_w = [], 0   # 2. estimates: (row, weight); free_w is the weight of payments that are not estimated
+        if here is not None:
+            if measured or paid:
+                for a, w in here:
+                    if day in a["_md"]:
+                        a["_nm"].add(day)
+                        free_w += w
+                        continue
+                    if paid:   # a budget per (Mac, minute, model): "no name" and "unknown" are two rows of one model
+                        pk = (m, mn, a["model"])
+                        pw = min(paid.get(pk, 0), w)
+                        if pw:
+                            paid[pk] -= pw
+                            a["_nm"].add(day)
+                            free_w += pw
+                            w -= pw
+                    if w:
+                        ests.append((a, w))
+                        a["_ne"].add(day)
             else:
-                a["power_micro"] += pc
-            if a["bucket"] in (None, "unattributed"):   # the estimate a measured day replaces
-                rec = day_est.setdefault((m, ts // 86400), {})
-                e = rec.get(id(a))
-                if e is None:
-                    e = rec[id(a)] = [a, 0.0, 0, 0, 0.0]
-                    a["_ne"] += 1
-                e[1] += wh * frac
-                e[4] += frac
-                if pc is None:
-                    e[3] += 1
-                else:
-                    e[2] += pc
-                if (m, ts // 60) in meas_min:
-                    est_min.setdefault((m, ts // 60), []).append((a, wh * frac, pc, frac))
-    _apply_measured(accs, day_est, measured, est_min)
+                ests = here
+                for a, _w in here:
+                    a["_ne"].add(day)
+            if not free_w:   # every payment is estimated: the token split, as without measurement
+                if len(ests) == 1:
+                    _book(ests[0][0], wh, 1.0, c)
+                    continue
+                total_w = sum(w for _a, w in ests)
+                costs = [None] * len(ests) if c is None else split_micro(c, [w for _a, w in ests])
+                for (a, w), pc in zip(ests, costs):
+                    _book(a, wh * w / total_w, w / total_w, pc)
+                continue
+        if ests:
+            all_w = free_w + sum(w for _a, w in ests)
+            costs = [None] * (len(ests) + 1) if c is None else split_micro(c, [w for _a, w in ests] + [free_w])
+            for (a, w), pc in zip(ests, costs):
+                _book(a, wh * w / all_w, w / all_w, pc)
+            f_free, c_free = free_w / all_w, costs[-1]
+        else:
+            f_free, c_free = 1.0, c
+        free_wh = wh * f_free
+        # 3. measured requests take from the free part, all scaled down together when they want more than it has
+        takes = []
+        rem = free_wh
+        if want:
+            total = sum(want.values())
+            scale = free_wh / total if total > free_wh else 1.0
+            rem = 0.0 if total > free_wh else free_wh - total
+            takes = [(lab, v * scale) for lab, v in want.items() if v * scale > 0]
+        # 4. the rest
+        shares = []
+        for lab, v in takes:
+            a = accs.get((m, lab)) or _acc(accs, m, lab, None)
+            a["_nm"].add(day)
+            shares.append((a, v))
+        if rem > 0 or not shares:
+            label = UNATTRIBUTED if stream == "gpu" and not ests and not takes else "idle"
+            racc = buckets.get((m, label)) or buckets.setdefault(
+                (m, label), _acc(accs, m, label, "unattributed" if label == UNATTRIBUTED else label))
+            shares.append((racc, rem))
+        fracs = [f_free * v / free_wh if free_wh > 0 else 0.0 for _a, v in shares]
+        fracs[-1] = max(0.0, f_free - sum(fracs[:-1]))
+        if c_free is None:
+            costs = [None] * len(shares)
+        else:
+            weights = [int(round(v * 1e6)) for _a, v in shares]
+            if sum(weights) > 0:
+                costs = split_micro(c_free, weights)
+            else:
+                costs = [0] * (len(shares) - 1) + [c_free]
+        for (a, v), f, pc in zip(shares, fracs, costs):
+            _book(a, v, f, pc)
     power_known = rates_set and not any(a["_unp"] for a in accs.values())
     rows = []
     for a in accs.values():
         if a["bucket"] == "unattributed" and not (a["jobs"] or a["earned_micro"] or a["minutes"] > 1e-9 or a["wh"] > 1e-9):
-            continue   # a measured day took all of it
+            continue
         if not rates_set or a["_unp"]:
             a["power_micro"] = None
         a["basis"] = "mixed" if a["_nm"] and a["_ne"] else "measured" if a["_nm"] else "estimated"
-        for k in ("_unp", "_ne", "_nm"):
+        for k in ("_unp", "_md", "_ne", "_nm"):
             del a[k]
         a["net_micro"] = None if a["power_micro"] is None else a["earned_micro"] - a["power_micro"]
         a["micro_per_kwh"] = int(a["earned_micro"] * 1000 / a["wh"]) if a["wh"] > 0 else None
         total = metered.get(a["machine_id"])
-        a["minute_share"] = round(min(max(a["minutes"] / total, 0.0), 1.0), 6) if total else None   # request seconds can overlap
+        a["minute_share"] = round(min(max(a["minutes"] / total, 0.0), 1.0), 6) if total else None
         a["wh"] = round(a["wh"], 6) + 0.0
         a["minutes"] = round(a["minutes"], 6) + 0.0
         rows.append(a)

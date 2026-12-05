@@ -161,7 +161,7 @@ def test_the_basis_label_shows_mixed_for_a_partly_measured_row():
 def test_a_measured_model_with_no_jobs_still_gets_a_line_flagged_as_not_covering(tmp_path):
     db = ledger(tmp_path, {"big": (2, 70000, 20.0)}, measured=True)
     db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, energy_j) VALUES ('m1','g','ghost',?,?,7200.0)",
-               (midnight(DAY) + 5, midnight(DAY) + 15))
+               (midnight(DAY) + 3600 * 5 + 5, midnight(DAY) + 3600 * 5 + 15))   # in an idle minute: 2 of its 3 Wh
     db.commit()
     part, body = model_part(db)
     assert any(ln.startswith("Alpha, ghost: 0 requests") and ln.endswith("earns 0.0x its power (measured)") for ln in part)
