@@ -3,17 +3,21 @@ can raise. The Mac (client/bloom_models_share.py) reports an enum, a path kind, 
 import json
 import sqlite3
 
-STATES = ("up", "down", "remounting", "needs_password", "keychain_denied", "wrong_marker", "disabled")
+STATES = ("up", "down", "remounting", "needs_password", "keychain_denied", "denied", "wrong_marker", "disabled")
+WHYS = ("timeout", "locked", "error")
 PATHS = ("thunderbolt", "ethernet", "other")
 STALE_S = 180
 DOWN_ALERT_S = 900            # "down" or "remounting" this long is worth a page; needs_password and wrong_marker page at once
 TEXT = {
-    "needs_password": "the models share needs its password saved once in the login Keychain (connect to it in Finder and tick Remember this password).",
-    "keychain_denied": "the Keychain refused the saved share password (an access prompt is waiting or the item is not allowed for this job); open Keychain Access, find the item, and allow access.",
+    "needs_password": "the models share has no saved password in the login Keychain (an internet-password item for the share account and address; see the README, Models share).",
+    "keychain_denied": "the models share password cannot be read from the Keychain (locked, or the item's access list lacks /usr/bin/security; see the README, Models share, Keychain item).",
+    "denied": "the library Mac refused the models share account or password; check the saved password and that the account can use the share.",
     "wrong_marker": "the models share is mounted but is not the library volume (its marker does not match).",
-    "down": "the models share has been down for %d min; Autopilot is held until it is back.",
-    "remounting": "the models share has been down for %d min; Autopilot is held until it is back.",
+    "down": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
+    "remounting": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
+    "privacy_prompt": "Darkbloom is waiting on a macOS privacy prompt (network volume access): open Screen Sharing and click Allow once.",
 }
+KEYED = ("needs_password", "keychain_denied", "denied", "wrong_marker")
 
 
 def _num(v, hi=10 ** 9):
@@ -37,8 +41,11 @@ def clean(v):
     for k in ("since", "last_up"):
         if _ts(v.get(k)):
             out[k] = v[k][:25]
-    if isinstance(v.get("paused_autopilot"), bool):
-        out["paused_autopilot"] = v["paused_autopilot"]
+    for k in ("paused_autopilot", "downloads_off", "privacy_prompt"):
+        if isinstance(v.get(k), bool):
+            out[k] = v[k]
+    if v.get("why") in WHYS and v["state"] == "keychain_denied":
+        out["why"] = v["why"]
     return out
 
 
@@ -59,9 +66,14 @@ def open_alerts(db, now, names=None):
             continue
         state = blk.get("state") if isinstance(blk, dict) else None
         down_s = blk.get("down_s", 0) if isinstance(blk, dict) else 0
-        if state in ("needs_password", "keychain_denied", "wrong_marker") or (state in ("down", "remounting") and down_s >= DOWN_ALERT_S):
-            who = names.get(mid, mid)
+        who = names.get(mid, mid)
+        if state in KEYED or (state in ("down", "remounting") and down_s >= DOWN_ALERT_S):
             text = TEXT[state] % (down_s // 60) if "%d" in TEXT[state] else TEXT[state]
-            out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": state if state in ("needs_password", "keychain_denied", "wrong_marker") else "down",
+            if state == "keychain_denied" and blk.get("why") == "timeout":
+                text = "the Keychain read hung (an access prompt nobody can answer): the item's access list lacks /usr/bin/security; see the README, Models share, Keychain item."
+            out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": state if state in KEYED else "down",
                         "text": "%s: %s" % (who, text)})
+        if isinstance(blk, dict) and blk.get("privacy_prompt") is True:
+            out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": "privacy_prompt",
+                        "text": "%s: %s" % (who, TEXT["privacy_prompt"])})
     return out

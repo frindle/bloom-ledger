@@ -36,10 +36,12 @@
 #   --models-share  keep Darkbloom's model weights on another Mac's shared folder mounted (writes control.json next to the client and
 #                   installs the dev.bloom-ledger.share LaunchAgent, every 30 s). Needs --share-server NAME (the library Mac's
 #                   Bonjour name), --share-name NAME (its SMB share), --share-mount PATH (where to mount it), --share-subdir DIR
-#                   (the weights folder under it, e.g. hf-cache) and --share-marker ID (printed by --share-library on the library
-#                   Mac); --share-user NAME is optional. Mounts read-only with the password you saved once in the login Keychain
-#                   (Finder, Connect to Server, Remember this password): it never reads, stores or asks for one. While the share is
-#                   gone it holds Darkbloom Autopilot (pause, then resume only a pause it made). Off unless given; rerunning without it turns it off
+#                   (this Mac's weights folder under it, e.g. hf-cache-mac1), --share-marker ID (printed by --share-library on the
+#                   library Mac) and --share-user NAME (the share account). Optional: --share-address ADDR (repeatable, up to 4:
+#                   an extra IPv4 address or host name, e.g. a Thunderbolt link), --share-read-only. Mounts with mount_smbfs using
+#                   a password saved once as a Keychain item that /usr/bin/security may read (README, Models share). While the
+#                   share is gone it holds Darkbloom Autopilot and its downloads (resumed/re-enabled only if it turned them off).
+#                   Off unless given; rerunning without it turns it off (and undoes anything it still holds)
 #   --share-library DIR  on the library Mac: write the share's marker file DIR/.bloom-ledger-share-id once and print its id
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
@@ -59,7 +61,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update share"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -84,6 +86,8 @@ while [ $# -gt 0 ]; do
     --share-subdir) [ $# -ge 2 ] || die "--share-subdir needs the weights folder under the share"; SHARE_SUBDIR="$2"; shift 2 ;;
     --share-marker) [ $# -ge 2 ] || die "--share-marker needs the id --share-library printed"; SHARE_MARKER="$2"; shift 2 ;;
     --share-user) [ $# -ge 2 ] || die "--share-user needs an account name"; SHARE_USER="$2"; shift 2 ;;
+    --share-read-only) SHARE_RO=1; shift ;;
+    --share-address) [ $# -ge 2 ] || die "--share-address needs an IPv4 address or host name"; SHARE_ADDRS="${SHARE_ADDRS:+$SHARE_ADDRS,}$2"; shift 2 ;;
     --share-library) [ $# -ge 2 ] || die "--share-library needs the shared folder on this Mac"; SHARE_LIBRARY="$2"; shift 2 ;;
     --replace-old) REPLACE_OLD=1; shift ;;
     --uninstall) UNINSTALL=1; shift ;;
@@ -92,8 +96,8 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$MODELS_SHARE" = 1 ] && { [ -z "$SHARE_SERVER" ] || [ -z "$SHARE_NAME" ] || [ -z "$SHARE_MOUNT" ] || [ -z "$SHARE_SUBDIR" ] || [ -z "$SHARE_MARKER" ]; }; then
-  die "--models-share needs --share-server, --share-name, --share-mount, --share-subdir and --share-marker"
+if [ "$MODELS_SHARE" = 1 ] && { [ -z "$SHARE_SERVER" ] || [ -z "$SHARE_NAME" ] || [ -z "$SHARE_MOUNT" ] || [ -z "$SHARE_SUBDIR" ] || [ -z "$SHARE_MARKER" ] || [ -z "$SHARE_USER" ]; }; then
+  die "--models-share needs --share-server, --share-name, --share-mount, --share-subdir, --share-marker and --share-user"
 fi
 [ "$(uname -s)" = "Darwin" ] || die "this installer is for macOS"
 UID_NUM=$(id -u)
@@ -289,9 +293,9 @@ if [ "$AUTO_RECOVER" = 1 ]; then
   say "auto-recover is on for this Mac (restarts a stalled or stopped provider once enrolled in Autopilot); rerun the installer without --auto-recover to turn it off"
 fi
 if [ "$MODELS_SHARE" = 1 ]; then
-  "$PY" "$BIN/bloom_models_share.py" --write-config "$BIN/control.json" "$SHARE_SERVER" "$SHARE_NAME" "$SHARE_MOUNT" "$SHARE_SUBDIR" "$SHARE_MARKER" "$SHARE_USER" \
+  "$PY" "$BIN/bloom_models_share.py" --write-config "$BIN/control.json" "$SHARE_SERVER" "$SHARE_NAME" "$SHARE_MOUNT" "$SHARE_SUBDIR" "$SHARE_MARKER" "$SHARE_USER" "$([ "$SHARE_RO" = 1 ] && echo true || echo false)" "$SHARE_ADDRS" \
     || die "--models-share: a value is not valid (server and share names, an absolute mount folder, a weights folder under it, the marker id)"
-  say "models share is on: this Mac keeps the share mounted and holds Autopilot while it is gone. Save the share's password once in Finder (Connect to Server, Remember this password)"
+  say "models share is on: this Mac keeps the share mounted and holds Autopilot and its downloads while it is gone. Save the share password once as a Keychain item that /usr/bin/security may read (README, Models share, Keychain item), then run the two darkbloom commands there"
 fi
 if [ -n "$SHARE_LIBRARY" ]; then
   [ -d "$SHARE_LIBRARY" ] || die "--share-library: $SHARE_LIBRARY is not a folder"
@@ -428,6 +432,8 @@ plist update 3600 bloom-update.py
 if [ "$MODELS_SHARE" = 1 ]; then
   plist share 30 bloom-share.py
 else
+  # turned off: undo our Autopilot pause / downloads switch-off and hold once, only if the job was installed
+  [ -f "$AGENTS/$PREFIX.share.plist" ] && "$PY" "$BIN/bloom_models_share.py" --wind-down >/dev/null 2>&1 || true
   unload "$PREFIX.share"; rm -f "$AGENTS/$PREFIX.share.plist"
 fi
 if [ "$EARNINGS" = 1 ]; then

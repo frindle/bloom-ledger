@@ -1,40 +1,52 @@
 """Models share, Mac side (stdlib only, Python 3.9). Off unless control.json says {"models_share": {"enabled": true, ...}} (the
 installer writes it with --models-share). Run by its own LaunchAgent (dev.bloom-ledger.share, every 30 s) as one `step`.
 
-The owner keeps Darkbloom's model weights on one Mac (the library Mac) and shares that volume over SMB. This Mac points
-`darkbloom models location` at the mounted share. This module keeps the share mounted, finds the library Mac again by itself
-when it comes back, and stops Darkbloom Autopilot from switching models while the share is gone. It never reads, stores, logs
-or asks for a password.
+The owner keeps Darkbloom's model weights on one Mac (the library Mac) and shares that volume over SMB. Each Mac has its own
+subfolder on the share; this Mac's `darkbloom models location` points at <mount_point>/<weights_subdir>. This module keeps the
+share mounted, finds the library Mac again by itself when it comes back, and stops Darkbloom Autopilot (and its downloads) while
+the share is gone.
 
 Config (control.json "models_share"): enabled, server (the library Mac's Bonjour name), share (SMB share name), mount_point
 (the folder the share is mounted at), weights_subdir (the folder under it that Darkbloom's weights location points at),
-marker_id (the id written by the library Mac's installer step into <share>/.bloom-ledger-share-id), user (optional account name).
+marker_id (the id written by the library Mac's installer step into <share>/.bloom-ledger-share-id), user (the share account),
+read_only (optional, default false: mount read-only), addresses (optional list, at most 4: extra IPv4 addresses or host names to
+try, e.g. a Thunderbolt point-to-point address that Bonjour never returns).
+
+Mounting is /sbin/mount_smbfs (macOS's own NetFS login path does not work against every library Mac). The password is read from
+the login Keychain (an internet-password item) with /usr/bin/security, in this process, only for the host about to be mounted,
+and is put in the mount_smbfs URL (percent-encoded). That is the one known trade-off: for under a second the password is in
+mount_smbfs's argument list, visible to other local processes. It is never in a log line, the state file, the status post, an
+alert, an exception message, or the argv of any other command. Use a share-only account.
 
 Healthy = mount_point is an smbfs mount of the configured share, the marker file there holds marker_id, and the weights folder
 can be listed. Every probe of the share runs in a child process with a hard timeout (a dead SMB mount can hang stat() forever).
 
 When the share is not healthy:
-  - a hold marker (the maintenance marker file, owner bl-share) is written and renewed every run, so other modules (provider
-    recovery, the Sandbox healer) hold off; it expires by itself within minutes if this job dies
-  - `darkbloom autopilot pause`, only when Autopilot is enrolled and not already paused, and we remember that we did it; a pause
-    the owner made is never touched
+  - a hold marker (the maintenance marker file, owner bl-share) is claimed and renewed at the top of every run, so other modules
+    (provider recovery, the Sandbox healer) hold off; it expires by itself within minutes if this job dies
+  - `darkbloom autopilot pause`, only when Autopilot is enrolled and not already paused, and we remember that we did it (a pending
+    flag is saved first); a pause the owner made is never touched
+  - `darkbloom autopilot downloads disable`, only when downloads were on; their limits are recorded first and restored exactly
   - a dead mount of ours that stays dead DEAD_UNMOUNT_S is unmounted (plain umount, then umount -f; only an smbfs mount of the
     configured share at our own mount point), so it can be mounted again
-  - the library Mac is looked up through the system resolver (<server>.local); when it has several addresses the one reached
+  - the library Mac is looked up through the system resolver (<server>.local) plus the configured addresses; the address reached
     over a Thunderbolt port (route's interface, matched to `networksetup -listallhardwareports`) comes first, then any other
-  - the share is mounted with NetFS with the no-UI option, read-only, using the password saved in the login Keychain; with none
-    saved the state is needs_password (one retry every AUTH_RETRY_S, never a tight loop)
-When it is healthy again: `darkbloom autopilot resume` only if we paused, one plain `darkbloom restart` only if the provider
-restarted while the share was down and has nothing loaded (and no other owner's hold marker is present; recorded in
-restore.restarts of ledger-control.json, the history shared with auto-restore), then the hold is cleared.
+  - the mount point folder is kept at mode 0555 while nothing is mounted on it, so nothing can land on this Mac's own disk
+  - a missing Keychain item is needs_password; a locked or unreadable one (or a hung read, i.e. an access prompt nobody can
+    answer) is keychain_denied; a mount the library Mac refuses is denied. All of them retry only every AUTH_RETRY_S.
+When it is healthy again: `darkbloom autopilot resume` and `autopilot downloads enable` (same limits) only for what we turned off,
+one plain `darkbloom restart` only if the provider restarted while the share was down and has nothing loaded (and no other owner's
+hold marker is present; recorded in restore.restarts of ledger-control.json), then the hold is cleared.
 
-Never run: darkbloom start / switch / --model / --force, a write to provider.toml, a download, anything as root.
-State: <home>/ledger-share.json. The status post carries only an enum, a path kind (thunderbolt|ethernet|other), counts, ages."""
+Never run: darkbloom start / switch / --model / --force, `models location <PATH>`, a write to provider.toml, anything as root.
+State: <home>/ledger-share.json. The status post carries only enums, a path kind, counts, ages."""
 import json
 import os
 import re
 import secrets
+import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -51,33 +63,45 @@ CHILD = str(HERE / "bloom_share_child.py")
 CONFIG_NAME = "control.json"
 CONFIG_KEY = "models_share"
 STATE_NAME = "ledger-share.json"
-OWNER = "bl-share"
+OWNER = W.OWNER_SHARE                    # "bl-share"
 HOLD_REASON = "models share is down"
 MARKER_FILE = ".bloom-ledger-share-id"
+MOUNT_SMBFS = "/sbin/mount_smbfs"
+SECURITY = "/usr/bin/security"
+LOG_BIN = "/usr/bin/log"
 
-STATES = ("up", "down", "remounting", "needs_password", "keychain_denied", "wrong_marker", "disabled")
+STATES = ("up", "down", "remounting", "needs_password", "keychain_denied", "denied", "wrong_marker", "disabled")
 PATHS = ("thunderbolt", "ethernet", "other")
+WHYS = ("timeout", "locked", "error")
 
-HOLD_S = 150                    # renewed every run (30 s): gone within minutes when this job dies
+JOB_INTERVAL_S = 30
+TICK_BUDGET_S = 100             # no new command starts after this much of one run
 PROBE_TIMEOUT_S = 15
-MOUNT_TIMEOUT_S = 20            # short: a Keychain access prompt nobody answers must not hold the loop
+MOUNT_TIMEOUT_S = 20
 KEYCHAIN_TIMEOUT_S = 10
 UMOUNT_TIMEOUT_S = 30
 CMD_TIMEOUT_S = 60
+LOG_TIMEOUT_S = 30
 LOOKUP_TIMEOUT_S = 5
 CONNECT_TIMEOUT_S = 2
+# worst-case tick: the budget, plus the one command that may start just inside it, plus two missed runs. The hold is renewed at
+# the top of every run, so it outlives any tick and still goes away by itself within minutes when this job dies.
+HOLD_S = TICK_BUDGET_S + CMD_TIMEOUT_S + 2 * JOB_INTERVAL_S
 DEAD_UNMOUNT_S = 180            # a dead mount of ours stays dead this long, then it is unmounted
 AUTH_RETRY_S = 900
 WRONG_MARKER_RETRY_S = 300
 RESUME_TRIES = 5
 RESTART_PENDING_S = 1800
 RESTART_GAP_S = 3600            # the same one-restart-per-hour rule bloom_restore uses
-RESTART_TIMEOUT_S = 600
-MAX_CANDIDATES = 3
+RESTART_TIMEOUT_S = W.RESTART_TIMEOUT_S
+PROMPT_CHECK_S = 120
+MAX_CANDIDATES = 6
+MAX_ADDRESSES = 4
 STALE_S = 180                   # a state file older than this: the job is not running
 DAY_S = 24 * 3600
-# NetFS / errno results that mean "no usable saved password" (EPERM, EACCES, EAUTH, ECANCELED, EFTYPE-style auth refusals)
-AUTH_RCS = (1, 13, 80, 89)
+KEYCHAIN_MISSING_RC = 44        # security: the item could not be found
+KEYCHAIN_LOCKED_RCS = (36, 51)  # security: the keychain is locked / user interaction not allowed
+TRANSIENT_RCS = (2, 16, 17, 51, 60, 61, 64, 65)   # mount_smbfs errno-style results worth a plain retry; 77, 13, 1, 80, 81 and the rest = refused
 
 SERVER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}\Z")
 SHARE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}\Z")
@@ -85,6 +109,21 @@ USER_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 ID_RE = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
 SUBDIR_RE = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+){0,3}\Z")
 IPV4_RE = re.compile(r"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\Z")
+MSGID_RE = re.compile(r"msgID=([A-Za-z0-9._-]+)")
+
+SETUP_HINT = ("the Keychain item's access list must allow /usr/bin/security (the setup command is in the README, Models share, "
+              "Keychain item)")
+LOCATION_HINT = "run these two by hand: `darkbloom models location %s` then `darkbloom restart`"
+PROMPT_TEXT = ("Darkbloom is waiting on a macOS privacy prompt (network volume access): open Screen Sharing and click Allow once")
+
+
+class TickOver(Exception):
+    """The run used up its time budget: stop starting commands (the state is saved, the next run goes on)."""
+
+
+def _ipv4(v):
+    m = IPV4_RE.match(v) if isinstance(v, str) else None
+    return bool(m) and all(int(g) <= 255 for g in m.groups())
 
 
 # ---------------------------------------------------------------- config
@@ -92,21 +131,36 @@ def clean_config(raw):
     """The normalized models_share config, or None when it is off or invalid (a wrong value never turns the module on)."""
     if not isinstance(raw, dict) or raw.get("enabled") is not True:
         return None
-    server, share, mount = raw.get("server"), raw.get("share"), raw.get("mount_point")
-    sub, mid, user = raw.get("weights_subdir"), raw.get("marker_id"), raw.get("user") or ""
+    server, share, mount, user = raw.get("server"), raw.get("share"), raw.get("mount_point"), raw.get("user")
+    sub, mid = raw.get("weights_subdir"), raw.get("marker_id")
     if not (isinstance(server, str) and SERVER_RE.match(server) and isinstance(share, str) and SHARE_RE.match(share)):
         return None
-    if not (isinstance(mid, str) and ID_RE.match(mid) and isinstance(user, str) and (not user or USER_RE.match(user))):
+    if not (isinstance(mid, str) and ID_RE.match(mid) and isinstance(user, str) and USER_RE.match(user)):
         return None
     if not (isinstance(sub, str) and SUBDIR_RE.match(sub) and ".." not in sub.split("/")):
         return None
     if not isinstance(mount, str) or not mount:
         return None
+    ro = raw.get("read_only", False)
+    if not isinstance(ro, bool):
+        return None
+    addrs = raw.get("addresses", [])
+    if addrs is None:
+        addrs = []
+    if not isinstance(addrs, list) or len(addrs) > MAX_ADDRESSES:
+        return None
+    clean_addrs = []
+    for a in addrs:
+        if not (isinstance(a, str) and (_ipv4(a) or (SERVER_RE.match(a) and not IPV4_RE.match(a)))):
+            return None
+        if a not in clean_addrs:
+            clean_addrs.append(a)
     mount = os.path.normpath(os.path.expanduser(mount))
     if not os.path.isabs(mount) or mount == "/" or ".." in mount.split("/") or "\x00" in mount:
         return None
     host = server[:-6] if server.lower().endswith(".local") else server
-    return {"server": host, "share": share, "mount_point": mount, "weights_subdir": sub, "marker_id": mid, "user": user}
+    return {"server": host, "share": share, "mount_point": mount, "weights_subdir": sub, "marker_id": mid, "user": user,
+            "read_only": ro, "addresses": clean_addrs}
 
 
 def config(client_dir):
@@ -121,22 +175,32 @@ def enabled(client_dir):
     return config(client_dir) is not None
 
 
+def weights_path(cfg):
+    return os.path.join(cfg["mount_point"], cfg["weights_subdir"])
+
+
 # ---------------------------------------------------------------- running things (argv lists, hard timeouts)
 def _run(argv, timeout):
-    """(exit code or None on a timeout, stdout). One argv list, no shell, no stdin. A process that outlives its timeout is killed and
-    abandoned: nothing here ever waits on it (it can sit in the kernel on a dead share)."""
+    """(exit code or None on a timeout, stdout). One argv list, no shell, no stdin, its own process group. A process that outlives
+    its timeout has its whole group killed and is abandoned: nothing here ever waits on it (it can sit in the kernel on a dead
+    share). No exception leaves this function, so no argv (which can hold a password) reaches a traceback."""
     try:
-        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except OSError:
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, ValueError):
         return 127, ""
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)
         except OSError:
-            pass
+            try:
+                p.kill()
+            except OSError:
+                pass
         return None, ""
+    except Exception:  # noqa: BLE001 - never let an argv-bearing exception out
+        return 127, ""
     return p.returncode, (out or b"")[:262144].decode("utf-8", "replace")
 
 
@@ -177,16 +241,13 @@ def _paths(home):
 
 
 def hold(home, now, seconds=HOLD_S):
-    """Write or renew our hold marker. Another owner's active marker is left alone (never taken over)."""
-    cur = W.read_marker(_paths(home), now)
-    if cur and cur.get("owner") != OWNER:
-        return False
-    W.set_marker(_paths(home), seconds, HOLD_REASON, OWNER, now)
-    return True
+    """Claim or renew our hold marker, atomically (bloom_sandbox_watch.claim_marker). False when another owner's live marker is
+    there or the lock/write failed: the caller must not act on the hold."""
+    return W.claim_marker(_paths(home), seconds, HOLD_REASON, OWNER, now)
 
 
 def release(home):
-    W.clear_marker(_paths(home), OWNER)          # only our own marker; a foreign one stays
+    W.clear_marker(_paths(home), OWNER)          # locked, and only our own marker; a foreign one stays
 
 
 def foreign_hold(home, now):
@@ -218,7 +279,8 @@ def _same_path(a, b):
 
 
 def mount_entry(table, cfg):
-    """("none"|"ours"|"foreign", entry): what is mounted at our mount point. ours = an smbfs mount of the configured share."""
+    """("none"|"ours"|"foreign"): what is mounted at our mount point (the full path, never just the folder name). ours = an smbfs
+    mount of the configured share; anything else at that path is foreign and never touched."""
     for fstype, share, path in reversed(table):
         if _same_path(path, cfg["mount_point"]):
             if fstype == "smbfs" and share.lower() == cfg["share"].lower():
@@ -230,6 +292,39 @@ def mount_entry(table, cfg):
 def read_mounts(run):
     rc, out = run(["/sbin/mount"], LOOKUP_TIMEOUT_S)
     return parse_mounts(out) if rc == 0 else None
+
+
+# ---------------------------------------------------------------- the mount point folder (kept 0555 while nothing is mounted)
+def guard_mount_point(path):
+    """Create the mount point folder with mode 0555 when it is missing; chmod an existing one to 0555 only when it is a real folder
+    (not a symlink) that this user owns. The caller calls this only while nothing is mounted there. While unmounted, the folder
+    stays unwritable, so nothing can land on this Mac's own disk under it."""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError:
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        try:
+            os.mkdir(path, 0o555)
+            os.chmod(path, 0o555)
+        except OSError:
+            pass
+        return
+    except OSError:                                  # a symlink (ELOOP), not a folder, or unreadable: leave it alone
+        return
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != 0o555:
+            os.fchmod(fd, 0o555)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- the probe and the unmount
@@ -261,15 +356,14 @@ def unmount(cfg, run, force=False):
 
 
 # ---------------------------------------------------------------- discovery
-def resolve(server, run):
-    """IPv4 addresses the system resolver (mDNS) gives for <server>.local, in the order returned, without loopback or 0.0.0.0."""
-    rc, out = run(["/usr/bin/dscacheutil", "-q", "host", "-a", "name", server + ".local"], LOOKUP_TIMEOUT_S)
+def resolve(server, run, suffix=".local"):
+    """IPv4 addresses the system resolver gives for <server><suffix>, in the order returned, without loopback or 0.0.0.0."""
+    rc, out = run(["/usr/bin/dscacheutil", "-q", "host", "-a", "name", server + suffix], LOOKUP_TIMEOUT_S)
     ips = []
     for line in (out if rc == 0 else "").splitlines():
         k, _, v = line.partition(":")
         v = v.strip()
-        m = IPV4_RE.match(v) if k.strip() == "ip_address" else None
-        if m and all(int(g) <= 255 for g in m.groups()) and not v.startswith(("0.", "127.")) and v not in ips:
+        if k.strip() == "ip_address" and _ipv4(v) and not v.startswith(("0.", "127.")) and v not in ips:
             ips.append(v)
     return ips
 
@@ -312,65 +406,113 @@ RANK = {"thunderbolt": 0, "ethernet": 1, "other": 2}
 
 
 def candidates(cfg, run, connect=_connect):
-    """[(ip, kind)] of the library Mac's reachable addresses, Thunderbolt first, then Ethernet, then any other. Nothing is
-    hard-coded: addresses come from the resolver and every one must answer on the SMB port."""
-    ips = [ip for ip in resolve(cfg["server"], run) if connect(ip)]
-    if not ips:
+    """[(host text, kind)] of the library Mac's reachable addresses, Thunderbolt first, then Ethernet, then any other. The resolver's
+    addresses and the configured extra ones (IPv4 literals, or names that resolve) are joined and deduped; every one must answer on
+    the SMB port. The host text is what the Keychain item and the mount use: the address itself, or the configured name."""
+    pairs = [(ip, ip) for ip in resolve(cfg["server"], run)]
+    for a in cfg.get("addresses", []):
+        if _ipv4(a):
+            pairs.append((a, a))
+        else:
+            ips = resolve(a, run, suffix="")
+            if ips:
+                pairs.append((a, ips[0]))
+    seen, uniq = set(), []
+    for host, ip in pairs:
+        if ip not in seen:
+            seen.add(ip)
+            uniq.append((host, ip))
+    live = [(host, ip) for host, ip in uniq if connect(ip)]
+    if not live:
         return []
     ports = hardware_ports(run)
     rows = []
-    for i, ip in enumerate(ips):
+    for i, (host, ip) in enumerate(live):
         kind = path_kind(ports.get(route_interface(ip, run) or ""))
-        rows.append((RANK[kind], i, ip, kind))
-    return [(ip, kind) for _, _, ip, kind in sorted(rows)][:MAX_CANDIDATES]
+        rows.append((RANK[kind], i, host, kind))
+    return [(host, kind) for _, _, host, kind in sorted(rows)][:MAX_CANDIDATES]
 
 
 # ---------------------------------------------------------------- mounting
-def mount_url(host, cfg):
-    return "smb://" + host + "/" + quote(cfg["share"])
+def _item_argv(cfg, host):
+    return [SECURITY, "find-internet-password", "-a", cfg["user"], "-s", host, "-r", "smb "]
 
 
-def mount_once(cfg, host, run):
-    """NetFS mount of smb://host/share at the mount point, read-only, no UI, password from the login Keychain. Returns the NetFS
-    result code (0 = mounted), or None when the child hung (it is killed)."""
-    argv = [sys.executable, CHILD, "netfs-mount", mount_url(host, cfg), cfg["mount_point"]] + ([cfg["user"]] if cfg["user"] else [])
-    rc, out = run(argv, MOUNT_TIMEOUT_S)
-    try:
-        d = json.loads(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else None
-    except ValueError:
-        d = None
-    return d.get("rc") if isinstance(d, dict) and isinstance(d.get("rc"), int) else None
-
-
-def has_saved_item(host, run):
-    """True when the login Keychain holds an SMB item for this exact server string. Attributes only: no -w, no -g, so the secret is
-    never read, printed or returned. The Keychain matches on the host text used in the URL, so each address needs its own item."""
-    rc, _ = run(["/usr/bin/security", "find-internet-password", "-s", host, "-r", "smb "], KEYCHAIN_TIMEOUT_S)
+def has_saved_item(cfg, host, run):
+    """True when the login Keychain holds an SMB item for this account and server string. Attributes only: no -w, no -g, so the secret
+    is never read here. A hung check is not an item. The Keychain matches on the host text used in the URL, so each address needs
+    its own item."""
+    rc, _ = run(_item_argv(cfg, host), KEYCHAIN_TIMEOUT_S)
     return rc == 0
 
 
+def mount_options(cfg):
+    return "rdonly,nobrowse" if cfg.get("read_only") else "nobrowse"
+
+
+def mount_once(cfg, host, run):
+    """Read the share password from the Keychain (only for this host), mount with mount_smbfs, drop the password. Returns
+    (class, why): class is "mounted", "failed" (transient), "denied" (refused), "auth" (no item) or "keychain"; why is
+    timeout|locked|error for "keychain". No exception, output or argv of this function can carry the password out: the one command
+    that holds it is mount_smbfs itself."""
+    pw = url = argv = None
+    try:
+        rc, out = run(_item_argv(cfg, host) + ["-w"], KEYCHAIN_TIMEOUT_S)
+        if rc is None:
+            return "keychain", "timeout"
+        if rc == KEYCHAIN_MISSING_RC:
+            return "auth", None
+        if rc != 0:
+            return "keychain", ("locked" if rc in KEYCHAIN_LOCKED_RCS else "error")
+        pw = out[:-1] if out.endswith("\n") else out
+        out = ""
+        if not pw:
+            return "auth", None
+        url = "//%s:%s@%s/%s" % (quote(cfg["user"], safe=""), quote(pw, safe=""), host, quote(cfg["share"], safe=""))
+        pw = None
+        argv = [MOUNT_SMBFS, "-o", mount_options(cfg), url, cfg["mount_point"]]
+        rc, _ = run(argv, MOUNT_TIMEOUT_S)
+        if rc == 0:
+            return "mounted", None
+        if rc is None or rc in TRANSIENT_RCS:
+            return "failed", None
+        return "denied", None
+    except Exception:  # noqa: BLE001 - nothing from here may reach a traceback: argv holds the password
+        return "failed", None
+    finally:
+        pw = url = argv = out = None
+
+
 def try_mount(cfg, run, connect=_connect):
-    """(outcome, path kind): outcome is "mounted", "auth" (no address has a saved password), "denied" (an item exists but the mount
-    was refused or hung, as with a Keychain access prompt nobody can answer), "unreachable" (nothing found or answering) or "failed".
-    Only addresses with a saved password are tried, Thunderbolt first; <server>.local last, only when it has its own item."""
+    """(outcome, path kind, why): outcome is "mounted", "auth" (no address has a saved item), "keychain" (an item exists but could not
+    be read: locked, error, or a hung read), "denied" (the library Mac refused the account), "unreachable" (nothing found or
+    answering) or "failed" (transient). Only addresses with a saved item are tried, Thunderbolt first; <server>.local last, only
+    when it has its own item. A hung Keychain read stops the run (no second prompt)."""
     cands = candidates(cfg, run, connect)
     if not cands:
-        return "unreachable", None
+        return "unreachable", None, None
     cands = cands + [(cfg["server"] + ".local", "other")]
-    with_item = [(h, k) for h, k in cands if has_saved_item(h, run)]
+    with_item = [(h, k) for h, k in cands if has_saved_item(cfg, h, run)]
     if not with_item:
-        return "auth", None
-    denied = False
+        return "auth", None, None
+    seen = []
+    why = None
     for host, kind in with_item:
-        rc = mount_once(cfg, host, run)
-        if rc == 0:
-            return "mounted", kind
-        if rc is None or rc in AUTH_RCS:
-            denied = True
-    return ("denied" if denied else "failed"), None
+        cls, w = mount_once(cfg, host, run)
+        if cls == "mounted":
+            return "mounted", kind, None
+        if cls == "keychain" and w == "timeout":
+            return "keychain", None, "timeout"
+        if cls == "keychain":
+            why = why or w
+        seen.append(cls)
+    for cls in ("keychain", "denied", "failed"):
+        if cls in seen:
+            return cls, None, why if cls == "keychain" else None
+    return "auth", None, None
 
 
-# ---------------------------------------------------------------- Darkbloom side (the only commands: autopilot pause/resume, restart)
+# ---------------------------------------------------------------- Darkbloom side
 def _snap(home, now):
     import bloom_now as N
     dbk, _ = N.darkbloom_part(home, now)
@@ -396,6 +538,62 @@ def _bin(binary):
 
 def autopilot_cmd(binary, action):
     return [binary, "autopilot", action]
+
+
+def _find_key(obj, test, depth=0):
+    """First value in a nested JSON object whose key passes `test`, or None."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if test(str(k).lower()):
+                return v
+        for v in obj.values():
+            got = _find_key(v, test, depth + 1)
+            if got is not None:
+                return got
+    return None
+
+
+def _limit(v):
+    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 and v == v and v < 10 ** 9 else None
+
+
+def parse_downloads(text):
+    """{"on": bool, "max_storage_gb": int|None, "max_models": int|None} from `darkbloom autopilot status --json`, or None when the
+    downloads setting cannot be found. Limits are None for unlimited (null, 0, missing)."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return None
+    node = _find_key(d, lambda k: "download" in k)
+    if isinstance(node, bool):
+        on, scope = node, d
+    elif isinstance(node, dict):
+        en = node.get("enabled", node.get("on"))
+        if not isinstance(en, bool):
+            return None
+        on, scope = en, node
+    else:
+        return None
+    store = _find_key(scope, lambda k: k in ("max_storage_gb", "max-storage-gb", "max_storage"))
+    models = _find_key(scope, lambda k: k in ("max_models", "max-models"))
+    return {"on": on, "max_storage_gb": _limit(store), "max_models": _limit(models)}
+
+
+def read_downloads(run, bin_):
+    rc, out = run([bin_, "autopilot", "status", "--json"], CMD_TIMEOUT_S)
+    return parse_downloads(out) if rc == 0 else None
+
+
+def downloads_cmd(bin_, action, limits=None):
+    argv = [bin_, "autopilot", "downloads", action]
+    if action == "enable" and limits:
+        if limits.get("max_storage_gb"):
+            argv += ["--max-storage-gb", str(int(limits["max_storage_gb"]))]
+        if limits.get("max_models"):
+            argv += ["--max-models", str(int(limits["max_models"]))]
+    return argv
 
 
 def record_restart(home, now):
@@ -428,6 +626,53 @@ def _quiet(snap, home, now):
     return C.idle(snap)[0] and (sb is None or (isinstance(sb, dict) and sb.get("jobs_running") in (0, None)))
 
 
+# ---------------------------------------------------------------- the macOS privacy prompt (read-only detection)
+def prompt_argv():
+    return [LOG_BIN, "show", "--last", "15m", "--predicate", 'process == "tccd" AND eventMessage CONTAINS "io.darkbloom.provider"',
+            "--style", "compact"]
+
+
+def prompt_pending(text):
+    """True when the unified log shows a network-volume access prompt for the Darkbloom provider with no result yet (tccd
+    AUTHREQ_PROMPTING without a later AUTHREQ_RESULT for the same msgID)."""
+    prompting, results = [], set()
+    for line in text.splitlines():
+        m = MSGID_RE.search(line)
+        mid = m.group(1) if m else None
+        if "AUTHREQ_PROMPTING" in line and "kTCCServiceSystemPolicyNetworkVolumes" in line and "io.darkbloom.provider" in line:
+            prompting.append(mid or ("?%d" % len(prompting)))
+        elif "AUTHREQ_RESULT" in line and mid:
+            results.add(mid)
+    return any(mid not in results for mid in prompting)
+
+
+def check_prompt(run):
+    rc, out = run(prompt_argv(), LOG_TIMEOUT_S)
+    return rc == 0 and prompt_pending(out)
+
+
+# ---------------------------------------------------------------- the effective models location (doctor, read-only)
+def parse_location(text):
+    for line in text.splitlines():
+        k, _, v = line.partition(":")
+        if k.strip().lower() == "effective location" and v.strip():
+            return v.strip()
+    return None
+
+
+def location_status(cfg, run, binary=None):
+    """("ok"|"different"|"unknown", effective path). Runs `darkbloom models location` with no arguments and no tty, which only prints
+    status; it never sets, resets or reads anything from the environment."""
+    bin_ = _bin(binary)
+    if not bin_:
+        return "unknown", None
+    rc, out = run([bin_, "models", "location"], CMD_TIMEOUT_S)
+    eff = parse_location(out) if rc == 0 else None
+    if not eff:
+        return "unknown", None
+    return ("ok" if _same_path(os.path.normpath(os.path.expanduser(eff)), weights_path(cfg)) else "different"), eff
+
+
 # ---------------------------------------------------------------- one run
 def _note(st, state, now, kind=None):
     if st.get("state") != state:
@@ -436,19 +681,43 @@ def _note(st, state, now, kind=None):
         st["path"] = kind
 
 
-def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, snap_fn=None):
-    """One run of the watch. Returns the status block (also what bloom-now posts), or None when the module is off."""
-    now = time.time() if now is None else now
+def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, snap_fn=None, clock=None):
+    """One run of the watch. Returns the status block (also what bloom-now posts), or None when the module is off. `clock` is the
+    wall clock for renewing the hold and the tick deadline (tests pass one); `now` is the tick's start."""
+    cur = clock or ((lambda: now) if now is not None else time.time)
+    now = cur() if now is None else now
     cfg = config(client_dir)
     if cfg is None:
-        return None
+        return wind_down(home, cur(), run, binary, snap_fn or (lambda: _snap(home, now)))
     st = load_state(home)
+    if st.get("down_since") is not None:        # renew the hold first, with the current time: a slow tick cannot outlive it
+        st["hold"] = "ours" if hold(home, cur()) else "other"
+    deadline = cur() + TICK_BUDGET_S
+
+    def guarded(argv, timeout):
+        if cur() > deadline:
+            raise TickOver()
+        return run(argv, timeout)
+
+    def guarded_connect(ip):
+        if cur() > deadline:
+            raise TickOver()
+        return connect(ip)
+
     snap_fn = snap_fn or (lambda: _snap(home, now))
+    try:
+        _tick(home, cfg, st, now, cur, guarded, guarded_connect, binary, snap_fn)
+    except TickOver:
+        st["updated"] = now
+    save_state(home, st)
+    return status_block(home, client_dir, now)
+
+
+def _tick(home, cfg, st, now, cur, run, connect, binary, snap_fn):
     table = read_mounts(run)
     if table is None:                       # cannot read the mount table: change nothing this run
         st["updated"] = now
-        save_state(home, st)
-        return status_block(home, client_dir, now)
+        return
     where = mount_entry(table, cfg)
     health = "foreign" if where == "foreign" else ("missing" if where == "none" else probe(cfg, run))
     mounted_now = False
@@ -466,8 +735,10 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
             st.pop("dead_since", None)
 
     result = health                          # ok | wrong_marker | dead | foreign | missing
+    if where == "none":
+        guard_mount_point(cfg["mount_point"])    # nothing is mounted here: keep the folder unwritable
     if where == "none" and now >= st.get("next_try", 0):
-        outcome, kind = try_mount(cfg, run, connect)
+        outcome, kind, why = try_mount(cfg, run, connect)
         if outcome == "mounted":
             mounted_now = True
             st["mounts"] = [t for t in st["mounts"] if now - t < DAY_S] + [now]
@@ -476,21 +747,27 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
                 result = "ok"
                 _note(st, "up", now, kind)
                 st.pop("next_try", None)
+                st.pop("why", None)
             else:
                 unmount(cfg, run)            # our own mount just made: leave nothing wrong mounted
+                guard_mount_point(cfg["mount_point"])
                 result = "wrong_marker" if health == "wrong_marker" else "dead"
                 st["next_try"] = now + WRONG_MARKER_RETRY_S
         elif outcome == "auth":
             result = "no_saved_item"
             st["next_try"] = now + AUTH_RETRY_S
-        elif outcome == "denied":
+        elif outcome == "keychain":
             result = "keychain_denied"
+            st["why"] = why
+            st["next_try"] = now + AUTH_RETRY_S
+        elif outcome == "denied":
+            result = "denied"
             st["next_try"] = now + AUTH_RETRY_S
         elif outcome == "failed":
             result = "remounting"
         else:
             result = "missing"
-    elif where == "none" and st.get("state") in ("no_saved_item", "keychain_denied", "wrong_marker"):
+    elif where == "none" and st.get("state") in ("no_saved_item", "keychain_denied", "denied", "wrong_marker"):
         result = st["state"]                 # waiting for the next try: keep saying why
     if result == "ok" and not mounted_now:
         _note(st, "up", now, st.get("path"))
@@ -498,35 +775,103 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
 
     if result == "ok":
         st["last_up"] = now
-        _up(home, st, now, run, binary, snap_fn)
+        _up(home, st, now, cur, run, binary, snap_fn)
+        _prompt_watch(st, now, run, snap_fn)
     else:
-        state = {"wrong_marker": "wrong_marker", "no_saved_item": "no_saved_item", "keychain_denied": "keychain_denied", "remounting": "remounting"}.get(result)
+        state = {"wrong_marker": "wrong_marker", "no_saved_item": "no_saved_item", "keychain_denied": "keychain_denied",
+                 "denied": "denied", "remounting": "remounting"}.get(result)
         if state is None:
             state = "remounting" if where == "ours" and health == "dead" and st.get("dead_since") else "down"
         _note(st, state, now)
-        _down(home, st, now, run, binary, snap_fn)
-    save_state(home, st)
-    return status_block(home, client_dir, now)
+        if state != "keychain_denied":
+            st.pop("why", None)
+        st.pop("privacy_prompt", None)
+        _down(home, st, now, cur, run, binary, snap_fn)
 
 
-def _down(home, st, now, run, binary, snap_fn):
+def _prompt_watch(st, now, run, snap_fn):
+    """The share is mounted but Darkbloom's daemon is not running: look (read-only, at most every PROMPT_CHECK_S) for the unanswered
+    macOS network-volume privacy prompt. Nothing here answers, dismisses or scripts it."""
+    try:
+        running = (snap_fn().get("darkbloom") or {}).get("state_file") == "ok"
+    except Exception:  # noqa: BLE001
+        return
+    if running:
+        st.pop("privacy_prompt", None)
+        st.pop("prompt_checked", None)
+        return
+    if now - st.get("prompt_checked", -10 ** 9) >= PROMPT_CHECK_S:
+        st["prompt_checked"] = now
+        st["privacy_prompt"] = bool(check_prompt(run))
+
+
+def _settle_pending(st, enrolled_paused):
+    """A crash between running a command and saving its result left a pending flag: decide from what Darkbloom says now."""
+    if st.pop("pause_pending", None) and not st.get("paused_by_us") and enrolled_paused is not None:
+        if enrolled_paused:
+            st["paused_by_us"] = True
+
+
+def _down(home, st, now, cur, run, binary, snap_fn):
     if st.get("down_since") is None:
         st["down_since"] = now
         st["resume_fail"] = 0
-        st["restart_done"] = False
-    hold(home, now)
+        st["dl_fail"] = 0
+    st["hold"] = "ours" if hold(home, cur()) else "other"
     bin_ = _bin(binary)
-    if bin_ and not st.get("paused_by_us"):
-        try:
-            enrolled, paused = autopilot_view(snap_fn())
-        except Exception:  # noqa: BLE001 - not knowing Autopilot's state means leaving it alone
-            enrolled, paused = False, True
-        if enrolled and paused:
+    if not bin_:
+        return
+    try:
+        enrolled, paused = autopilot_view(snap_fn())
+    except Exception:  # noqa: BLE001 - not knowing Autopilot's state means leaving it alone
+        return
+    if st.get("pause_pending"):
+        _settle_pending(st, paused)
+    if not enrolled:
+        return
+    if not st.get("paused_by_us"):
+        if paused:
             st["owner_pause"] = True         # the owner's pause: never ours to resume
-        elif enrolled and not st.get("owner_pause"):
+        elif not st.get("owner_pause"):
+            st["pause_pending"] = True       # saved before the command: a crash between the pause and the state save is still ours
+            save_state(home, st)
             rc, _ = run(autopilot_cmd(bin_, "pause"), CMD_TIMEOUT_S)
+            st.pop("pause_pending", None)
             if rc == 0:
                 st["paused_by_us"] = True
+    _down_downloads(home, st, run, bin_)
+
+
+def _down_downloads(home, st, run, bin_):
+    """Autopilot downloads are off while the share is gone: record whether they were on and their limits, then disable. Already off
+    stays off (never ours to re-enable)."""
+    if st.get("dl_by_us") or st.get("dl_off_before"):
+        return
+    dl = read_downloads(run, bin_)
+    if st.get("dl_pending"):                 # a crash between the disable and the state save
+        if dl is None:
+            return
+        if dl["on"]:
+            st.pop("dl_pending", None)       # the disable never happened
+            st.pop("dl_limits", None)
+        else:
+            st["dl_by_us"] = True
+            st.pop("dl_pending", None)
+            return
+    if dl is None:
+        return                               # unknown: touch nothing, try again next run
+    if not dl["on"]:
+        st["dl_off_before"] = True
+        return
+    st["dl_limits"] = {"max_storage_gb": dl["max_storage_gb"], "max_models": dl["max_models"]}
+    st["dl_pending"] = True
+    save_state(home, st)
+    rc, _ = run(downloads_cmd(bin_, "disable"), CMD_TIMEOUT_S)
+    st.pop("dl_pending", None)
+    if rc == 0:
+        st["dl_by_us"] = True
+    else:
+        st.pop("dl_limits", None)
 
 
 def _baseline(st, snap_fn):
@@ -539,8 +884,77 @@ def _baseline(st, snap_fn):
         st["provider_started"] = dbk["started_at"]
 
 
-def _up(home, st, now, run, binary, snap_fn):
-    if st.get("down_since") is None and not st.get("paused_by_us") and not st.get("restart_pending"):
+def _ours_pending(st):
+    return any(st.get(k) for k in ("paused_by_us", "pause_pending", "dl_by_us", "dl_pending", "restart_pending"))
+
+
+def _resume_pause(st, run, bin_, snap_fn, once=False):
+    """Resume Autopilot only if the pause is ours. True when nothing is left to do."""
+    if not (st.get("paused_by_us") or st.get("pause_pending")):
+        return True
+    paused_now = True
+    try:
+        paused_now = autopilot_view(snap_fn())[1]
+    except Exception:  # noqa: BLE001
+        pass
+    if st.get("pause_pending") and not st.get("paused_by_us"):
+        st.pop("pause_pending", None)
+        if not paused_now:
+            return True                      # the pause never happened
+        st["paused_by_us"] = True
+    if not paused_now:
+        st["paused_by_us"] = False           # the owner already resumed it
+        return True
+    if not bin_:
+        return False
+    rc, _ = run(autopilot_cmd(bin_, "resume"), CMD_TIMEOUT_S)
+    if rc == 0:
+        st["paused_by_us"] = False
+        return True
+    st["resume_fail"] = st.get("resume_fail", 0) + 1
+    if once or st["resume_fail"] >= RESUME_TRIES:      # give up after a few runs; the owner can resume it
+        st["paused_by_us"] = False
+        return True
+    return False
+
+
+def _restore_downloads(st, run, bin_, once=False):
+    """Enable downloads again with the limits recorded when we turned them off. True when nothing is left to do."""
+    if not (st.get("dl_by_us") or st.get("dl_pending")):
+        return True
+    if not bin_:
+        return False
+    dl = read_downloads(run, bin_)
+    if st.get("dl_pending") and not st.get("dl_by_us"):
+        st.pop("dl_pending", None)
+        if dl is not None and dl["on"]:
+            st.pop("dl_limits", None)
+            return True                      # the disable never happened
+        st["dl_by_us"] = True
+    if dl is not None and dl["on"]:
+        st["dl_by_us"] = False               # already back on (the owner did it)
+        st.pop("dl_limits", None)
+        return True
+    rc, _ = run(downloads_cmd(bin_, "enable", st.get("dl_limits")), CMD_TIMEOUT_S)
+    if rc == 0:
+        st["dl_by_us"] = False
+        st.pop("dl_limits", None)
+        return True
+    st["dl_fail"] = st.get("dl_fail", 0) + 1
+    if once or st["dl_fail"] >= RESUME_TRIES:
+        st["dl_by_us"] = False
+        st.pop("dl_limits", None)
+        return True
+    return False
+
+
+def _clear_down_state(st):
+    for k in ("down_since", "restart_checked", "resume_fail", "dl_fail", "owner_pause", "dl_off_before", "hold", "dl_limits"):
+        st.pop(k, None)
+
+
+def _up(home, st, now, cur, run, binary, snap_fn):
+    if st.get("down_since") is None and not _ours_pending(st):
         _baseline(st, snap_fn)
         st.pop("owner_pause", None)
         return
@@ -551,56 +965,59 @@ def _up(home, st, now, run, binary, snap_fn):
             dbk = snap_fn()["darkbloom"]
         except Exception:  # noqa: BLE001
             dbk = {}
-        was, cur = st.get("provider_started"), dbk.get("started_at")
-        if dbk.get("state_file") == "ok" and was and cur and cur != was and _nothing_loaded(dbk):
+        was, now_started = st.get("provider_started"), dbk.get("started_at")
+        if dbk.get("state_file") == "ok" and was and now_started and now_started != was and _nothing_loaded(dbk):
             st["restart_pending"] = now
-    done = True
-    if st.get("paused_by_us"):
-        paused_now = True
-        try:
-            paused_now = autopilot_view(snap_fn())[1]
-        except Exception:  # noqa: BLE001
-            pass
-        if not paused_now:
-            st["paused_by_us"] = False       # the owner already resumed it
-        elif bin_:
-            rc, _ = run(autopilot_cmd(bin_, "resume"), CMD_TIMEOUT_S)
-            if rc == 0:
-                st["paused_by_us"] = False
-            else:
-                st["resume_fail"] = st.get("resume_fail", 0) + 1
-                done = st["resume_fail"] >= RESUME_TRIES      # give up after a few runs; the owner can resume it
-                if done:
-                    st["paused_by_us"] = False
+    done = _resume_pause(st, run, bin_, snap_fn)
+    done = _restore_downloads(st, run, bin_) and done
     if done and st.get("restart_pending"):
         if now - st["restart_pending"] > RESTART_PENDING_S:
             st.pop("restart_pending", None)
-        elif bin_ and not foreign_hold(home, now) and not recent_restart(home, now):
+        elif recent_restart(home, now):
+            st.pop("restart_pending", None)
+        elif bin_ and not foreign_hold(home, now):
             try:
-                snap = snap_fn()
-                ok = _quiet(snap, home, now)
+                ok = _quiet(snap_fn(), home, now)
             except Exception:  # noqa: BLE001
                 ok = False
             if ok:
-                hold(home, now, RESTART_TIMEOUT_S + 300)
-                record_restart(home, now)
-                run([bin_] + RB.RESTART_ARGV, RESTART_TIMEOUT_S)
-                st.pop("restart_pending", None)
-        elif recent_restart(home, now):
-            st.pop("restart_pending", None)
+                claimed = W.claim_marker(_paths(home), W.RESTART_MARKER_S, "models share restart", OWNER, cur())
+                if ok and claimed:
+                    record_restart(home, now)
+                    run([bin_] + RB.RESTART_ARGV, RESTART_TIMEOUT_S)
+                    st.pop("restart_pending", None)
+                else:
+                    st["hold"] = "other"     # another owner holds the marker: no restart from us this run
     if done and not st.get("restart_pending"):
         release(home)
-        for k in ("down_since", "restart_checked", "resume_fail", "owner_pause", "restart_done"):
-            st.pop(k, None)
+        _clear_down_state(st)
         _baseline(st, snap_fn)
     else:
-        hold(home, now)
+        st["hold"] = "ours" if hold(home, cur()) else "other"
+
+
+def wind_down(home, now, run, binary, snap_fn):
+    """The feature is off (or its config is invalid). If a pause, a downloads switch-off or a hold of ours is still in place from
+    when it was on, undo them once (one try each) and clear our state; otherwise do nothing and run nothing. Returns None."""
+    st = load_state(home)
+    if not (_ours_pending(st) or st.get("down_since") is not None or st.get("hold")):
+        return None
+    bin_ = _bin(binary)
+    _resume_pause(st, run, bin_, snap_fn, once=True)
+    _restore_downloads(st, run, bin_, once=True)
+    release(home)
+    for k in ("paused_by_us", "pause_pending", "dl_by_us", "dl_pending", "restart_pending", "next_try", "privacy_prompt"):
+        st.pop(k, None)
+    _clear_down_state(st)
+    st["state"], st["updated"] = "disabled", now
+    save_state(home, st)
+    return None
 
 
 # ---------------------------------------------------------------- what the status post carries
 def status_block(home, client_dir, now=None):
-    """{"state", "path", "since", "down_s", "mounts_24h", "last_up", "paused_autopilot", "age_s"}: an enum, a path kind, counts and
-    timestamps. No address, name, path or key. Reads only the state file; runs nothing."""
+    """{"state", "path", "since", "down_s", "mounts_24h", "last_up", "paused_autopilot", "downloads_off", "privacy_prompt", "why",
+    "age_s"}: enums, booleans, a path kind, counts and timestamps. No address, name, path or key. Reads only the state file."""
     now = time.time() if now is None else now
     if not enabled(client_dir):
         return {"state": "disabled"}
@@ -609,7 +1026,11 @@ def status_block(home, client_dir, now=None):
     state = state if state in STATES else "down"
     out = {"state": state, "path": st.get("path") if st.get("path") in PATHS else None,
            "mounts_24h": len([t for t in st["mounts"] if now - t < DAY_S]),
-           "paused_autopilot": bool(st.get("paused_by_us"))}
+           "paused_autopilot": bool(st.get("paused_by_us")), "downloads_off": bool(st.get("dl_by_us"))}
+    if state == "keychain_denied" and st.get("why") in WHYS:
+        out["why"] = st["why"]
+    if st.get("privacy_prompt") is True:
+        out["privacy_prompt"] = True
     if isinstance(st.get("since"), (int, float)):
         out["since"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st["since"]))
     if isinstance(st.get("down_since"), (int, float)):
@@ -662,10 +1083,17 @@ def main(argv=None):
         return 0
     if len(argv) >= 2 and argv[0] == "--write-config":
         keys = ("server", "share", "mount_point", "weights_subdir", "marker_id", "user")
-        vals = dict(zip(keys, argv[2:]))
+        vals = dict(zip(keys, argv[2:8]))
+        if len(argv) > 8 and argv[8]:
+            vals["read_only"] = argv[8] == "true"
+        if len(argv) > 9 and argv[9]:
+            vals["addresses"] = [a for a in argv[9].split(",") if a]
         return 0 if write_config(argv[1], vals) else 1
     import bloom_ledger as LG
     home = LG.home_dir()
+    if argv[:1] == ["--wind-down"]:
+        wind_down(home, time.time(), _run, None, lambda: _snap(home, time.time()))
+        return 0
     block = step(home, HERE)
     if "--print" in argv:
         print(json.dumps(block, sort_keys=True))

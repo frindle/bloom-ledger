@@ -42,6 +42,7 @@ CLAIM_NAME = "sandbox-healer.json"        # per-Mac claim {"healer": "bin"|"ledg
 HEALER = "ledger"
 OWNER_FIX = "bl-autofix"                  # marker owners are ours alone; the other healer's "autofix"/"reenroll" stay foreign
 OWNER_REENROLL = "bl-reenroll"
+OWNER_SHARE = "bl-share"                  # the models-share hold: it stops restarts, it does not mean the Sandbox is under maintenance
 REENROLL_LOG = "sandbox-reenroll.log"
 AGENT_JOB = "io.darkbloom.sandbox.agent"
 
@@ -634,7 +635,8 @@ def suppression(cond, obs, state, now, paths):
     """Why this condition is not reported right now, or None. Fix-owned conditions ignore the marker and the grace."""
     if cond in FIX_CONDS:
         return None
-    if read_marker(paths, now):
+    m = read_marker(paths, now)
+    if m and m.get("owner") != OWNER_SHARE:      # a share outage can last hours: it must not hide the Sandbox alerts all that time
         return "maintenance marker"
     ch = state.get("version_changed_at")
     if ch and now - ch < VERSION_GRACE_S:

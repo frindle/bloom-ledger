@@ -108,8 +108,9 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
             "Runs only the commands in bloom_actions.py, and only when the ledger also has it on for this Mac.")
     except Exception:  # noqa: BLE001
         add("INFO", "Remote actions (control panel)", "could not read")
-    try:   # the models share (counts and states only; nothing is mounted or run here)
+    try:   # the models share (state file only; the one command run is the read-only `darkbloom models location`)
         import bloom_models_share as MS
+        import bloom_control as C
         here = Path(__file__).resolve().parent
         if not MS.enabled(here):
             add("INFO", "Models share", "off", "Off unless this Mac was installed with --models-share (see the README, Models share).")
@@ -123,12 +124,27 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
             elif state == "up":
                 add("PASS", "Models share", "mounted, path %s, %d mounts in 24 h" % (blk.get("path") or "unknown", blk.get("mounts_24h", 0)))
             else:
-                fixes = {"needs_password": "Save the share password once for each address the share is reached at (Thunderbolt and Ethernet): Finder, Go, Connect to Server, smb://ADDRESS/SHARE, Remember this password.",
-                         "keychain_denied": "A saved password exists but the Keychain refused it. Open Keychain Access, find the smb item for each address, Get Info, Access Control, and allow /usr/bin/python3 (or allow all applications).",
+                fixes = {"needs_password": "Save the share password once for each address the share is reached at, as a Keychain item the login can read: see the README, Models share, Keychain item.",
+                         "keychain_denied": "The saved password could not be read. The Keychain item's access list must allow /usr/bin/security (setup command: README, Models share, Keychain item), and the login Keychain must be unlocked.",
+                         "denied": "The library Mac refused the saved account or password. Re-save the password (README, Models share, Keychain item) and check the account can use the share.",
                          "wrong_marker": "The mounted share is not the library volume. Check --share-server, --share-name and --share-marker, and that the library Mac shares the right volume.",
                          "down": "The library Mac is not answering. It is remounted on its own when it is back (File Sharing on, same network or Thunderbolt link).",
                          "remounting": "The library Mac answers but the mount has not worked yet; it is tried again every 30 s."}
                 add("WARN", "Models share", state, fixes.get(state, ""))
+            if blk.get("privacy_prompt"):
+                add("WARN", "Darkbloom privacy prompt", "waiting", MS.PROMPT_TEXT + ". Nothing here answers it.")
+            try:   # Darkbloom's effective weights location, read-only (`darkbloom models location` with no argument only prints status)
+                mcfg = MS.config(here)
+                kind, eff = MS.location_status(mcfg, MS._run, C.darkbloom_bin())
+                want = MS.weights_path(mcfg)
+                if kind == "ok":
+                    add("PASS", "Darkbloom models location", "points at the share")
+                elif kind == "different":
+                    add("WARN", "Darkbloom models location", "not the share", MS.LOCATION_HINT % want)
+                else:
+                    add("INFO", "Darkbloom models location", "could not read", "Check by hand with `darkbloom models location`; it should show " + want + ".")
+            except Exception:  # noqa: BLE001
+                add("INFO", "Darkbloom models location", "could not read")
     except Exception:  # noqa: BLE001
         add("INFO", "Models share", "could not read")
     try:
