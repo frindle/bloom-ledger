@@ -81,13 +81,7 @@ def _measured(db, lo, hi, machine, cost, qual, minute_wh):
     with a payment in it); otherwise it has no metered energy to be taken from and stays out (its model keeps its estimate)."""
     if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'request_energy'").fetchone() is None:
         return {}
-    where = (" FROM request_energy WHERE start_ts >= ? AND start_ts < ? AND energy_j IS NOT NULL"
-             " AND COALESCE(',' || flags || ',', '') NOT LIKE '%,contended,%'")
-    args = [lo, hi]
-    tail = ""
-    if machine:
-        tail = " AND machine_id = ?"
-        args.append(machine)
+    args = [lo, hi, machine, machine]   # the Mac filter is a parameter, so the SQL stays literal
     per_min = {}   # (Mac, minute) -> {model: [joules, seconds]}
 
     def add(m, model, mn, joules, secs):
@@ -104,15 +98,18 @@ def _measured(db, lo, hi, machine, cost, qual, minute_wh):
 
     # requests that end in the minute they start: grouped in SQL
     sql = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), CAST(start_ts AS INTEGER) / 60, SUM(energy_j),"
-           " SUM(MAX(end_ts - start_ts, 0))" + where + " AND CAST(end_ts AS INTEGER) / 60 <= CAST(start_ts AS INTEGER) / 60"
-           + tail + " GROUP BY 1, 2, 3")
+           " SUM(MAX(end_ts - start_ts, 0)) FROM request_energy WHERE start_ts >= ? AND start_ts < ? AND energy_j IS NOT NULL"
+           " AND COALESCE(',' || flags || ',', '') NOT LIKE '%,contended,%' AND (? IS NULL OR machine_id = ?)"
+           " AND CAST(end_ts AS INTEGER) / 60 <= CAST(start_ts AS INTEGER) / 60 GROUP BY 1, 2, 3")
     for m, model, mn, joules, secs in db.execute(sql, args):
         if (m, mn) in qual:
             add(m, model, mn, joules, secs)
     # requests that run into later minutes: one by one, counted only when all their minutes are metered
     sql = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), CAST(start_ts AS INTEGER) / 60,"
-           " (CAST(end_ts AS INTEGER) - (end_ts = CAST(end_ts AS INTEGER))) / 60, MAX(end_ts - start_ts, 0), energy_j" + where
-           + " AND CAST(end_ts AS INTEGER) / 60 > CAST(start_ts AS INTEGER) / 60" + tail)
+           " (CAST(end_ts AS INTEGER) - (end_ts = CAST(end_ts AS INTEGER))) / 60, MAX(end_ts - start_ts, 0), energy_j"
+           " FROM request_energy WHERE start_ts >= ? AND start_ts < ? AND energy_j IS NOT NULL"
+           " AND COALESCE(',' || flags || ',', '') NOT LIKE '%,contended,%' AND (? IS NULL OR machine_id = ?)"
+           " AND CAST(end_ts AS INTEGER) / 60 > CAST(start_ts AS INTEGER) / 60")
     for m, model, first, last, secs, joules in db.execute(sql, args):
         if (m, first) not in qual:
             continue
@@ -174,12 +171,8 @@ def _paid_by_measured(db, lo, hi, machine, qual):
                " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
                " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)"
                " AND CAST(r.start_ts AS INTEGER) / 86400 != e.ts / 86400"
-               " AND CAST(r.start_ts AS INTEGER) % 86400 >= 64800")   # only the last 6 hours of a day can be paid on the next
-        args = [lo - 2 * 86400, hi, lo, hi]
-        if machine:
-            sql += " AND r.machine_id = ?"
-            args.append(machine)
-        rows = db.execute(sql, args).fetchall()
+               " AND CAST(r.start_ts AS INTEGER) % 86400 >= 64800 AND (? IS NULL OR r.machine_id = ?)")   # only the last 6 hours of a day can be paid on the next
+        rows = db.execute(sql, [lo - 2 * 86400, hi, lo, hi, machine, machine]).fetchall()
     except sqlite3.OperationalError:   # no request_energy table (or no job id in it)
         return {}
     out, cache = {}, {}
