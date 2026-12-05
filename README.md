@@ -207,6 +207,17 @@ curl -sS -X POST "$BLOOM_INGEST_URL/v1/notify" \
 
 `title` is 1 to 100 characters, `message` 1 to 1000, `priority` (optional) -1, 0 or 1. The Mac's display name is added to the title unless it is already there. Each Mac may send 30 an hour (`429` after that). `503 {"error": "pushover not configured"}` means no keys are saved or set. The title and message are never logged.
 
+## Optional: models share (weights on another Mac)
+
+For a Mac whose Darkbloom model weights live on another Mac's shared folder. Off unless you install with `--models-share`. One-time steps:
+
+1. On the library Mac: turn on File Sharing (System Settings, General, Sharing) and share the volume read-only. Run `./install.sh --upgrade --share-library /Volumes/YourShare` once; it writes the marker file `.bloom-ledger-share-id` and prints its id.
+2. On each Mac that reads the weights: in Finder choose Go, Connect to Server, `smb://ADDRESS/SHARE` for each address the library Mac is reached at (the Thunderbolt address and the Ethernet address), and tick Remember this password. The Keychain item is matched on that address text, so save one per address. If the Keychain asks, allow access.
+3. On each of those Macs: `./install.sh --upgrade --models-share --share-server NAME --share-name SHARE --share-mount /path/to/mountpoint --share-subdir hf-cache --share-marker ID`.
+4. Once the share shows as up in the doctor: `darkbloom models location <mount_point>/<weights_subdir>`, then `darkbloom restart`.
+
+The job never asks for or stores a password and never shows a window. States: `up`, `down` (library Mac not found), `remounting`, `needs_password` (no saved item for any address), `keychain_denied` (an item exists but the Keychain refused it), `wrong_marker` (not the library volume), `disabled`. While the share is gone it pauses Darkbloom Autopilot (only if you had it on) and resumes it when the share is back; a pause you made yourself is never touched.
+
 ## Optional: BloomGauge
 
 Nothing here needs BloomGauge. If it runs on a Mac and its Manager is picking the model, the ledger's own automatic switching stays out of the way on that Mac (see docs/fleet-advice.md). If you use it, tick the box in `/setup`, answer yes in the Mac installer, or set `BLOOM_BLOOMGAUGE=1`. Status shows "optional: not set up" until then, and that is never counted as a problem.

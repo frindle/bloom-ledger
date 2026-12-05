@@ -79,6 +79,11 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
         alerts.extend(SWA.open_alerts(db, now, names))
     except Exception:   # noqa: BLE001 - no snapshot table yet
         pass
+    try:   # a Mac's models share that needs the owner (password, wrong volume) or has stayed down
+        import bloom_share_alerts as SHA
+        alerts.extend(SHA.open_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
     return alerts
 
 

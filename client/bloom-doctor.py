@@ -108,6 +108,29 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
             "Runs only the commands in bloom_actions.py, and only when the ledger also has it on for this Mac.")
     except Exception:  # noqa: BLE001
         add("INFO", "Remote actions (control panel)", "could not read")
+    try:   # the models share (counts and states only; nothing is mounted or run here)
+        import bloom_models_share as MS
+        here = Path(__file__).resolve().parent
+        if not MS.enabled(here):
+            add("INFO", "Models share", "off", "Off unless this Mac was installed with --models-share (see the README, Models share).")
+        else:
+            blk = MS.status_block(home, here)
+            state, age = blk.get("state"), blk.get("age_s")
+            if not loaded("dev.bloom-ledger.share"):
+                add("FAIL", "Models share job loaded", "not loaded", "Rerun the installer with the same --models-share options; it is safe to run again.")
+            elif age is None or age > MS.STALE_S:
+                add("WARN", "Models share", "no recent run", "Wait a minute and run this again; if it stays, look at logs/share.log next to the client.")
+            elif state == "up":
+                add("PASS", "Models share", "mounted, path %s, %d mounts in 24 h" % (blk.get("path") or "unknown", blk.get("mounts_24h", 0)))
+            else:
+                fixes = {"needs_password": "Save the share password once for each address the share is reached at (Thunderbolt and Ethernet): Finder, Go, Connect to Server, smb://ADDRESS/SHARE, Remember this password.",
+                         "keychain_denied": "A saved password exists but the Keychain refused it. Open Keychain Access, find the smb item for each address, Get Info, Access Control, and allow /usr/bin/python3 (or allow all applications).",
+                         "wrong_marker": "The mounted share is not the library volume. Check --share-server, --share-name and --share-marker, and that the library Mac shares the right volume.",
+                         "down": "The library Mac is not answering. It is remounted on its own when it is back (File Sharing on, same network or Thunderbolt link).",
+                         "remounting": "The library Mac answers but the mount has not worked yet; it is tried again every 30 s."}
+                add("WARN", "Models share", state, fixes.get(state, ""))
+    except Exception:  # noqa: BLE001
+        add("INFO", "Models share", "could not read")
     add("INFO", "BloomGauge (optional)", "switched on" if cfg.get("bloomgauge") else "optional: not set up", "Nothing to do. It is never required.")
     return out
 

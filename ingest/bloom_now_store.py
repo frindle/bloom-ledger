@@ -48,6 +48,7 @@ SPEC = {
     "trace": "trace",
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL, "bloomgauge_auto": BOOL, "chip": STR},
     "local_models": "local_models",
+    "models_share": "models_share",     # client/bloom_models_share.py status_block: an enum, a path kind, counts, ages
     "sandbox_watch": "sandbox_watch",   # client/bloom_sandbox_watch.py; None when the Mac sends none
 }
 
@@ -102,6 +103,9 @@ def _clean(v, spec):
         ok = (AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
               else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
         return v if ok else None
+    if spec == "models_share":
+        import bloom_share_alerts as SHA
+        return SHA.clean(v)
     if spec == "sandbox_watch":
         import bloom_sandbox_alerts as SWA   # late: it imports the Pushover module
         return SWA.clean(v)
