@@ -637,12 +637,12 @@ def match_requests(db):
                       " WHERE job_id IS NULL AND end_ts >= ? ORDER BY end_ts, machine_id, ref, start_ts",
                       (top - MATCH_DAYS * 86400,)).fetchall()
     used = {r[0] for r in db.execute("SELECT job_id FROM request_energy WHERE job_id IS NOT NULL")}
-    sql = ("SELECT job_id, model, ts, completion_tokens FROM earnings WHERE job_id IS NOT NULL AND ts BETWEEN ? AND ? AND "
-           + EARN_MACHINE_SQL + " = ?")
     n_prefix = n_fallback = 0
     open_rows = []
     for mid, ref, start, model, end, otok in rows:
-        hits = {j for j, _m, _t, _c in db.execute(sql, (int(end) - MATCH_PREFIX_S, int(end) + MATCH_PREFIX_S, mid))
+        hits = {j for j, _m, _t, _c in db.execute(
+                "SELECT job_id, model, ts, completion_tokens FROM earnings WHERE job_id IS NOT NULL AND ts BETWEEN ? AND ?"
+                " AND COALESCE(owner_machine, source_machine) = ?", (int(end) - MATCH_PREFIX_S, int(end) + MATCH_PREFIX_S, mid))
                 if j.lower().startswith(ref.lower()) and j not in used}
         if len(hits) == 1:
             j = hits.pop()
@@ -656,7 +656,9 @@ def match_requests(db):
         mid, ref, start, model, end, otok = key
         if not model or otok is None:
             continue
-        cands[key] = {j for j, m, t, c in db.execute(sql, (int(end - MATCH_BEFORE_S) - 1, int(end + MATCH_AFTER_S) + 1, mid))
+        cands[key] = {j for j, m, t, c in db.execute(
+                "SELECT job_id, model, ts, completion_tokens FROM earnings WHERE job_id IS NOT NULL AND ts BETWEEN ? AND ?"
+                " AND COALESCE(owner_machine, source_machine) = ?", (int(end - MATCH_BEFORE_S) - 1, int(end + MATCH_AFTER_S) + 1, mid))
                       if m == model and j not in used and c is not None and abs(c - otok) <= MATCH_TOKEN_SLACK
                       and end - MATCH_BEFORE_S <= t <= end + MATCH_AFTER_S}
     taken = {}
