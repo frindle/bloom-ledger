@@ -40,7 +40,6 @@ UNCERTAIN_GAP_S = 300                # more than this between two posts: when a 
 CLOCK_SKEW_S = 600                   # a post time this far ahead of its arrival is not believed
 LATE_S = 3600                        # nor one this far behind it (a retried post is a few minutes late, not an hour)
 OP_DROP_GRACE_S = 180                # an operation with no id and no start time may drop out of a post this long without being over
-CHUNK = 150                          # intervals per earnings query (3 or 4 variables each, SQLite allows 999 on old builds)
 ACTIVE_PHASES = ("active", "transitioning", "recovering")   # Autopilot is in control: a residency change may be its doing
 UP_STATES = ("serving", "idle", "loading")                  # the provider is writing its state file
 OK_RESULTS = ("succeeded", "success", "ok", "done", "completed", "complete", "loaded", "unloaded")
@@ -58,23 +57,33 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
     " boot TEXT, op_key TEXT, pruned_at REAL, sent_at REAL, gone_at REAL, boots TEXT)",
 )
-MIGRATIONS = (   # columns a table made by an earlier version lacks: (table, column, definition)
-    ("autopilot_journal", "uncertain", "uncertain INTEGER NOT NULL DEFAULT 0"),
-    ("autopilot_journal", "was", "was TEXT"),   # the resident list before the post that first saw an operation (JSON, NULL = not known)
-    ("autopilot_last", "sent_at", "sent_at REAL"),
-    ("autopilot_last", "gone_at", "gone_at REAL"),
-    ("autopilot_last", "boots", "boots TEXT"),   # the boots this Mac's provider had before the latest one (JSON list, newest last)
+MIGRATIONS = (   # columns a table made by an earlier version lacks: (table, column, the whole statement that adds it)
+    ("autopilot_journal", "uncertain", "ALTER TABLE autopilot_journal ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0"),
+    # was: the resident list before the post that first saw an operation (JSON, NULL = not known)
+    ("autopilot_journal", "was", "ALTER TABLE autopilot_journal ADD COLUMN was TEXT"),
+    ("autopilot_last", "sent_at", "ALTER TABLE autopilot_last ADD COLUMN sent_at REAL"),
+    ("autopilot_last", "gone_at", "ALTER TABLE autopilot_last ADD COLUMN gone_at REAL"),
+    # boots: the boots this Mac's provider had before the latest one (JSON list, newest last)
+    ("autopilot_last", "boots", "ALTER TABLE autopilot_last ADD COLUMN boots TEXT"),
 )
+_HAVE = {"autopilot_journal": "PRAGMA table_info(autopilot_journal)", "autopilot_last": "PRAGMA table_info(autopilot_last)"}
 COLS = ("id", "machine_id", "at", "kind", "op_key", "op_kind", "reason", "phase_from", "phase_to", "from_models", "to_models",
         "loaded", "unloaded", "result", "started_at", "finished_at", "uncertain", "was")
+# the column list of COLS as whole literal statements (a test keeps them equal to COLS)
+SELECT_ROWS_BY_ID = ("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models, to_models,"
+                     " loaded, unloaded, result, started_at, finished_at, uncertain, was FROM autopilot_journal ORDER BY id")
+SELECT_ROWS_RECENT = ("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models, to_models,"
+                      " loaded, unloaded, result, started_at, finished_at, uncertain, was FROM autopilot_journal"
+                      " WHERE machine_id = ? AND at >= ? ORDER BY at DESC, id DESC LIMIT ?")
 
 
 def _ready(db):
     for s in SCHEMA:
         db.execute(s)
-    for table, col, ddl in MIGRATIONS:
-        if col not in {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}:
-            db.execute("ALTER TABLE %s ADD COLUMN %s" % (table, ddl))
+    have = {t: {r[1] for r in db.execute(q)} for t, q in _HAVE.items()}
+    for table, col, stmt in MIGRATIONS:
+        if col not in have[table]:
+            db.execute(stmt)
 
 
 ready = _ready   # for the server, which makes the tables on the shared connection before a read-only connection reads them
@@ -301,19 +310,19 @@ def is_restart(row):
 
 
 def _window_sums(db, mid, specs):
-    """{position: inference micro-USD this Mac earned in [lo, hi)} for specs [(lo, hi)], in one query per CHUNK intervals. Base and
+    """{position: inference micro-USD this Mac earned in [lo, hi)} for specs [(lo, hi)], in one query. Base and
     Sandbox pay do not depend on the model, so they are left out. A Mac's earnings are the rows the ledger matched to it (the
     owner, else the uploader)."""
     out = {}
     specs = [(i,) + s for i, s in enumerate(specs) if s[1] > s[0]]
-    for i in range(0, len(specs), CHUNK):
-        part = specs[i:i + CHUNK]
-        args = [x for s in part for x in s]
-        for k, v in db.execute(
-                "WITH w(k, lo, hi) AS (VALUES " + ",".join(["(?,?,?)"] * len(part)) + ") SELECT w.k, COALESCE(SUM(e.micro_usd), 0)"
-                " FROM w LEFT JOIN earnings e ON e.ts >= w.lo AND e.ts < w.hi AND COALESCE(e.owner_machine, e.source_machine) = ?"
-                " AND COALESCE(e.kind, '') NOT IN ('base', 'sandbox') GROUP BY w.k", args + [mid]):
-            out[k] = v
+    if not specs:
+        return out
+    for k, v in db.execute(
+            "WITH w(k, lo, hi) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]')"
+            " FROM json_each(?)) SELECT w.k, COALESCE(SUM(e.micro_usd), 0)"
+            " FROM w LEFT JOIN earnings e ON e.ts >= w.lo AND e.ts < w.hi AND COALESCE(e.owner_machine, e.source_machine) = ?"
+            " AND COALESCE(e.kind, '') NOT IN ('base', 'sandbox') GROUP BY w.k", (json.dumps(specs), mid)):
+        out[k] = v
     return out
 
 
@@ -323,16 +332,17 @@ def _piece_sums(db, mid, specs):
     a zero credit then is not a finding), and a row of another Mac counts for nothing."""
     out = {}
     specs = [(i,) + s for i, s in enumerate(specs) if s[2] > s[1]]
-    for i in range(0, len(specs), CHUNK):
-        part = specs[i:i + CHUNK]
-        args = [x for s in part for x in s]
-        for k, cred, una in db.execute(
-                "WITH w(k, model, lo, hi) AS (VALUES " + ",".join(["(?,?,?,?)"] * len(part)) + ") SELECT w.k,"
-                " COALESCE(SUM(CASE WHEN e.owner_machine = ? THEN e.micro_usd END), 0),"
-                " COALESCE(SUM(CASE WHEN e.owner_machine IS NULL THEN e.micro_usd END), 0)"
-                " FROM w LEFT JOIN earnings e ON e.model = w.model AND e.ts >= w.lo AND e.ts < w.hi"
-                " AND (e.owner_machine = ? OR (e.owner_machine IS NULL AND e.source_machine = ?)) GROUP BY w.k", args + [mid, mid, mid]):
-            out[k] = (cred, una)
+    if not specs:
+        return out
+    for k, cred, una in db.execute(
+            "WITH w(k, model, lo, hi) AS MATERIALIZED (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'),"
+            " json_extract(value, '$[2]'), json_extract(value, '$[3]') FROM json_each(?)) SELECT w.k,"
+            " COALESCE(SUM(CASE WHEN e.owner_machine = ? THEN e.micro_usd END), 0),"
+            " COALESCE(SUM(CASE WHEN e.owner_machine IS NULL THEN e.micro_usd END), 0)"
+            " FROM w LEFT JOIN earnings e ON e.model = w.model AND e.ts >= w.lo AND e.ts < w.hi"
+            " AND (e.owner_machine = ? OR (e.owner_machine IS NULL AND e.source_machine = ?)) GROUP BY w.k",
+            (json.dumps(specs), mid, mid, mid)):
+        out[k] = (cred, una)
     return out
 
 
@@ -561,8 +571,7 @@ def view(db, now, ids, names=None, mac=None, days=30):
     for mid in mids:
         at, snap = snaps.get(mid, (None, None))
         try:
-            rows = [_row(r) for r in db.execute("SELECT " + ", ".join(COLS) + " FROM autopilot_journal WHERE machine_id = ? AND at >= ?"
-                                                " ORDER BY at DESC, id DESC LIMIT ?", (mid, cut, MAX_ROWS))]
+            rows = [_row(r) for r in db.execute(SELECT_ROWS_RECENT, (mid, cut, MAX_ROWS))]
             count = db.execute("SELECT COUNT(*) FROM autopilot_journal WHERE machine_id = ? AND at >= ?", (mid, cut)).fetchone()[0]
         except sqlite3.OperationalError:
             rows, count = [], 0

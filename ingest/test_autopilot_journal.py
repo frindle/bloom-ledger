@@ -53,8 +53,14 @@ def op(**k):
     return d
 
 
+def test_literal_selects_list_exactly_the_cols():
+    for q in (J.SELECT_ROWS_BY_ID, J.SELECT_ROWS_RECENT):
+        cols = q.split(" FROM ")[0][len("SELECT "):]
+        assert tuple(x.strip() for x in cols.split(",")) == J.COLS
+
+
 def rows(c):
-    return [J._row(r) for r in c.execute("SELECT " + ", ".join(J.COLS) + " FROM autopilot_journal ORDER BY id")]
+    return [J._row(r) for r in c.execute(J.SELECT_ROWS_BY_ID)]
 
 
 def earn(c, ts, micro, model="m2", mac=MID, kind="inference", n=[0]):
@@ -257,6 +263,7 @@ def test_windows_before_and_after_have_half_open_edges():
     earn(c, T0 + 6 * H - 1, 200, model="m3")
     earn(c, T0 + 6 * H, 400, model="m3")   # at the edge: outside the 6 h window, inside the 24 h one
     earn(c, T0 + 6 * H, 5, kind="base", model=None)   # base pay is not compared
+    earn(c, T0 + 6 * H, 7, kind="sandbox", model=None)   # nor is sandbox pay
     earn(c, T0 + 25 * H, 1, model="m3")   # the archive reaches past the 24 h window
     _, v = verdict(c, T0 + 30 * H)
     w = v["journal"][0]["check"]["windows"]
@@ -1001,7 +1008,7 @@ def test_a_restart_ends_what_an_earlier_load_earned_so_the_old_load_is_not_credi
     assert first["new_models"][0]["earned_micro"] == 0 and first["new_models"][0]["resident_until"] == T0 + 10 * D - 30
     assert second["new_models"][0]["earned_micro"] == 700
     assert restart["reason"] == "restart" and restart["verdict"] == "unknown" and restart["new_models"] == []
-    assert J._summary([J._row(r) for r in c.execute("SELECT " + ", ".join(J.COLS) + " FROM autopilot_journal")], {}, T0 + 14 * D)["changes_30d"] == 2
+    assert J._summary([J._row(r) for r in c.execute(J.SELECT_ROWS_BY_ID)], {}, T0 + 14 * D)["changes_30d"] == 2
 
 
 def test_a_restart_with_no_known_list_before_it_still_ends_every_earlier_load():
