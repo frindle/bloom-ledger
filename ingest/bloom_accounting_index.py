@@ -38,6 +38,9 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS sandbox_attempts_id ON sandbox_attempts (attempt_id)",
     "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
     "CREATE INDEX IF NOT EXISTS earnings_ts ON earnings (ts)",
+    "CREATE INDEX IF NOT EXISTS earnings_model_ts ON earnings (model, ts)",   # the Autopilot journal's per-model credit
+    # The Autopilot journal's per-Mac reads (owner, else uploader): covering, so a Mac's windows are summed from the index alone
+    "CREATE INDEX IF NOT EXISTS earnings_mac_ts ON earnings (COALESCE(owner_machine, source_machine), ts, kind, micro_usd)",
     "CREATE INDEX IF NOT EXISTS earnings_job ON earnings (job_id)",
     # covers the by-model query (bloom_accounting_models) so it reads the index, not the table rows
     "CREATE INDEX IF NOT EXISTS earnings_models ON earnings (ts, kind, owner_machine, source_machine, model, completion_tokens, micro_usd)",
