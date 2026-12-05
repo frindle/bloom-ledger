@@ -138,6 +138,7 @@ def sanitize(obj):
     snap = _clean(obj, SPEC)
     if snap["darkbloom"].get("state") not in _STATES:
         snap["darkbloom"]["state"] = "unknown"
+    snap["fans_sent"] = "fans" in obj   # the fans go to bloom_fans_store; only whether the client sends them is kept (fans-missing)
     return snap
 
 

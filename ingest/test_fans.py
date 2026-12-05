@@ -15,6 +15,7 @@ import bloom_alerts as AL
 import bloom_doctor as DOC
 import bloom_fans_store as FS
 import bloom_machine_profiles as MPR
+import bloom_now_store as NOW
 from server_fixture import web  # noqa: F401
 
 HERE = Path(__file__).resolve().parent
@@ -358,10 +359,17 @@ def test_fan_stalled_needs_a_real_target(db):
     assert FS.alerts(db, T0 + 70, {}) == []                                 # target must be over 500; None is not a target
 
 
-def post_status(db, mid, t, snap='{"fans": []}'):
-    db.execute("CREATE TABLE IF NOT EXISTS machine_now (machine_id TEXT PRIMARY KEY, received_at REAL, snapshot TEXT)")
-    db.execute("INSERT OR REPLACE INTO machine_now VALUES (?,?,?)", (mid, t, snap))
-    db.commit()
+def post_status(db, mid, t, body=None):
+    """A status post as the Mac sends it, through NOW.post (a dict body, default one that carries "fans": []); a str body
+    is stored as the raw snapshot text."""
+    if isinstance(body, str):
+        db.execute("CREATE TABLE IF NOT EXISTS machine_now (machine_id TEXT PRIMARY KEY, received_at REAL, snapshot TEXT)")
+        db.execute("INSERT OR REPLACE INTO machine_now VALUES (?,?,?)", (mid, t, body))
+        db.commit()
+        return
+    body = {"fans": []} if body is None else body
+    status, _ = NOW.post(db, mid, json.dumps(dict(body, darkbloom={"state": "idle"})), t)
+    assert status == 200
 
 
 def test_fans_missing_after_fifteen_minutes_while_still_posting_and_clears(db):
@@ -496,9 +504,9 @@ def test_a_fan_alternating_around_the_floor_never_opens(db):
 def test_fans_missing_only_for_a_client_that_sends_fans(db):
     put(db, T0, fan(0, 4800.0, 4800.0))
     now = T0 + 16 * 60
-    post_status(db, "m1", now - 20, '{"v": 1}')                             # rolled back to a client with no "fans" key
+    post_status(db, "m1", now - 20, {"v": 1})                               # rolled back to a client with no "fans" key
     assert FS.alerts(db, now, {}) == []
-    for snap in ('{"fans": null}', '{"fans": []}'):                         # a new client whose read failed or found no fans
+    for snap in ({"fans": None}, {"fans": []}, {"fans": [{"fan": 0, "rpm": 1.0}]}):                         # a new client whose read failed or found no fans
         post_status(db, "m1", now - 20, snap)
         assert names_of(FS.alerts(db, now, {})) == [("fans-missing", "m1", None)], snap
     post_status(db, "m1", now - 20, "not json")                             # unreadable status keeps the old behaviour
@@ -551,7 +559,7 @@ def test_new_alerts_equal_the_old_scan_on_random_data(db):
             rows = [fan(n, rng.choice([0.0, 50.0, 2000.0, 4000.0]), rng.choice([None, 300.0, 3000.0])) for n in range(rng.randint(1, 2))]
             put(db, t, *rows, mid=mid)
         if rng.random() < 0.8:
-            post_status(db, mid, t + rng.choice([5, 400, 2000]), rng.choice(['{"fans": []}', '{"fans": null}']))
+            post_status(db, mid, t + rng.choice([5, 400, 2000]), rng.choice([{"fans": []}, {"fans": None}]))
     for now in (T0 + 100, T0 + 1500, T0 + 5000, T0 + 90000):
         new = sorted((a["alert"], a["machine_id"], a.get("fan")) for a in FS.alerts(db, now, {}))
         assert new == sorted(_old_alerts(db, now, {})), now
@@ -664,3 +672,60 @@ def test_iokit_backend_refuses_any_other_selector_and_a_closed_connection(iokit)
 def test_read_key_sends_the_key_size_from_key_info():
     got, fake = run(two_fans())
     assert got and got[0]["rpm"] == 2317.5                                  # FakeSMC refuses a read whose size is not info.size
+
+
+def test_fans_missing_end_to_end_through_the_status_post(db):
+    put(db, T0, fan(0, 4800.0, 4800.0), mid="new")
+    put(db, T0, fan(0, 4800.0, 4800.0), mid="old")
+    now = T0 + 16 * 60
+    post_status(db, "new", T0, {"fans": [{"fan": 0, "rpm": 4800.0}]})     # a Mac whose posts carried fans, then the samples stopped
+    post_status(db, "new", now - 20, {"fans": []})
+    post_status(db, "old", now - 20, {"v": 1})                              # a client that never sent fans
+    assert "fans" not in json.loads(db.execute("SELECT snapshot FROM machine_now WHERE machine_id = 'new'").fetchone()[0])
+    assert names_of(FS.alerts(db, now, {})) == [("fans-missing", "new", None)]
+
+
+def test_a_snapshot_stored_before_the_marker_raises_nothing(db):
+    put(db, T0, fan(0, 4800.0, 4800.0))
+    post_status(db, "m1", T0 + 16 * 60 - 20, '{"darkbloom": {"state": "idle"}}')
+    assert FS.alerts(db, T0 + 16 * 60, {}) == []
+
+
+def test_fan_low_does_not_count_samples_from_before_a_long_gap(db):
+    put(db, T0, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 60, fan(0, 2000.0, 2000.0))                                # low, then the Mac sleeps for two hours
+    put(db, T0 + 7200, fan(0, 2000.0, 2000.0))
+    assert FS.alerts(db, T0 + 7210, {"m1": 60.0}) == []                     # one sample after the gap: not yet
+    put(db, T0 + 7260, fan(0, 2000.0, 2000.0))
+    assert names_of(FS.alerts(db, T0 + 7270, {"m1": 60.0})) == [("fan-low", "m1", "fan0")]
+    # the gap also ends the look when it sits between a mixed pair and the low pair before it
+    put(db, T0 + 10000, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 10060, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 10120, fan(0, 4800.0, 4800.0))
+    put(db, T0 + 20000, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 20060, fan(0, 4800.0, 4800.0))
+    assert FS.alerts(db, T0 + 20070, {"m1": 60.0}) == []
+
+
+def test_fan_low_text_matches_the_samples_it_was_raised_for(db):
+    put(db, T0, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 60, fan(0, 2000.0, 2000.0))
+    put(db, T0 + 120, fan(0, 4800.0, 4800.0))                               # back over the floor, one sample: still open
+    got = FS.alerts(db, T0 + 130, {"m1": 60.0})
+    assert len(got) == 1 and "under the" not in got[0]["text"] and "back at 4800 rpm" in got[0]["text"]
+    assert "100%" in got[0]["text"] and "60%" in got[0]["text"]
+    put(db, T0 + 180, fan(0, 2000.0, 2000.0))                               # low again: the original wording
+    put(db, T0 + 240, fan(0, 2000.0, 2000.0))
+    got = FS.alerts(db, T0 + 250, {"m1": 60.0})
+    assert len(got) == 1 and "2000 rpm" in got[0]["text"] and "under the 60%" in got[0]["text"]
+
+
+def test_fan_low_look_back_ends_at_a_middle_sample_that_lacks_the_fan(db):
+    # newest first: low, high (a mixed pair decides nothing), then a sample without fan 1, then two low ones. The look ends at
+    # the sample without the fan (return False); skipping over it (continue) would wrongly find the low pair behind it.
+    put(db, T0, fan(1, 2000.0, 2000.0), fan(0, 4800.0, 4800.0))
+    put(db, T0 + 60, fan(1, 2000.0, 2000.0), fan(0, 4800.0, 4800.0))
+    put(db, T0 + 120, fan(0, 4800.0, 4800.0))
+    put(db, T0 + 180, fan(1, 4800.0, 4800.0), fan(0, 4800.0, 4800.0))
+    put(db, T0 + 240, fan(1, 2000.0, 2000.0), fan(0, 4800.0, 4800.0))
+    assert [a for a in FS.alerts(db, T0 + 250, {"m1": 60.0}) if a["key"] == "fan1"] == []

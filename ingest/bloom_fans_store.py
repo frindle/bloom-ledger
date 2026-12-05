@@ -157,8 +157,11 @@ def _machines(db):
 def _low_open(samples, n, floor):
     """True when fan n's fan-low episode is open: newest first, take consecutive sample pairs; a pair both under the floor
     opens it, a pair both at or over the floor closes it, a mixed pair decides nothing (look one sample further back), and a
-    sample without the fan ends the look."""
+    sample without the fan ends the look. Two samples more than FRESH_S apart also end it: what came before a gap does not
+    count toward "low for a while"."""
     for i in range(len(samples) - 1):
+        if samples[i][0] - samples[i + 1][0] > FRESH_S:
+            return False
         a, b = samples[i][1].get(n), samples[i + 1][1].get(n)
         if a is None or b is None:
             return False
@@ -173,11 +176,13 @@ def _low_open(samples, n, floor):
 
 
 def _posts_fans(db, mid):
-    """False when the Mac's latest status post came from a client that does not send fans at all (no "fans" key: an old or
-    rolled-back client), True otherwise (a new client sends "fans": a list, or null when its read failed)."""
+    """False when the Mac's latest status post came from a client that does not send fans at all (an old or rolled-back
+    client), True otherwise (a new client sends "fans": a list, or null when its read failed). bloom_now_store.sanitize
+    records that as the snapshot's "fans_sent" marker (the fans themselves are not kept in the snapshot); a snapshot
+    stored before the marker existed counts as not sent until the Mac's next post."""
     try:
         got = db.execute("SELECT snapshot FROM machine_now WHERE machine_id = ?", (mid,)).fetchone()
-        return "fans" in json.loads(got[0])
+        return json.loads(got[0]).get("fans_sent") is True
     except Exception:   # noqa: BLE001 - unreadable status: keep the old behaviour
         return True
 
@@ -204,10 +209,14 @@ def alerts(db, now, floors, names=None):
                 a, b = new[n], old[n]
                 if floor is not None and _low_open(samples, n, floor):
                     pa = pct(a)
+                    if pa < floor:
+                        text = ("%s: fan %d is at %d rpm (%s%% of its maximum), under the %s%% you set. "
+                                "Check that a fan-control app still holds the fans up." % (who, n, round(a["rpm"]), _fmt(pa), _fmt(floor)))
+                    else:
+                        text = ("%s: fan %d is back at %d rpm (%s%% of its maximum), at or over the %s%% you set, but it was under it "
+                                "a moment ago and has not held there for two samples." % (who, n, round(a["rpm"]), _fmt(pa), _fmt(floor)))
                     out.append({"alert": "fan-low", "machine_id": mid, "name": who, "key": "fan%d" % n, "fan": n,
-                                "rpm": a["rpm"], "pct": pa, "floor_pct": floor,
-                                "text": "%s: fan %d is at %d rpm (%s%% of its maximum), under the %s%% you set. "
-                                        "Check that a fan-control app still holds the fans up." % (who, n, round(a["rpm"]), _fmt(pa), _fmt(floor))})
+                                "rpm": a["rpm"], "pct": pa, "floor_pct": floor, "text": text})
                 if all(r["rpm"] is not None and r["target"] is not None and r["rpm"] < STALL_RPM and r["target"] > STALL_TARGET for r in (a, b)):
                     out.append({"alert": "fan-stalled", "machine_id": mid, "name": who, "key": "fan%d" % n, "fan": n,
                                 "rpm": a["rpm"], "target": a["target"],
