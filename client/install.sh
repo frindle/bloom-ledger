@@ -26,7 +26,8 @@
 #                   unless given. Detects the Sandbox health problems, and only then: recovers stuck slots (at most 2 per 24 h)
 #                   and re-enrolls the Mac with `darkbloom sandbox setup` when the App Attest key stops signing (at most 6 per
 #                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
-#                   --force, start, update, report, uninstall or pause. Rerunning without it turns it off again
+#                   --force, start, update, report, uninstall or pause. Refused when ~/.darkbloom/sandbox-healer.json names another healer.
+#                   Rerunning without it turns it off again
 #   --replace-old   stop the older LaunchAgents this client replaces (com.*.bloom-{power-log,archive,ship,earnings-archive})
 #                   and move their plists aside (kept, not deleted); other com.*.bloom-* jobs are left running
 #   --uninstall     remove everything this installer put on the Mac: the LaunchAgents, the client folder, the Keychain token
@@ -179,6 +180,22 @@ if [ -z "$PY" ]; then
   rm -rf "$APP/python"
   mv "$TMP/py/python" "$APP/python"
   PY="$APP/python/bin/python3"
+fi
+
+# --sandbox-heal: refuse when this Mac's healer claim names another healer, or is anything but a small regular JSON file that says "ledger"
+# (same rules as the client's claim_allows). No claim file: fine.
+if [ "$SANDBOX_HEAL" = 1 ] && { [ -e "$DBK/sandbox-healer.json" ] || [ -L "$DBK/sandbox-healer.json" ]; }; then
+  "$PY" - "$DBK/sandbox-healer.json" <<'PYEOF' || die "--sandbox-heal refused: $DBK/sandbox-healer.json does not say this Mac's Sandbox is healed by the ledger (another healer, or the claim is unreadable)"
+import json, os, stat, sys
+fd = None
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    ok = stat.S_ISREG(os.fstat(fd).st_mode)
+    c = json.loads(os.read(fd, 4096).decode("utf-8")) if ok else None
+    sys.exit(0 if isinstance(c, dict) and c.get("healer") == "ledger" else 1)
+except Exception:
+    sys.exit(1)
+PYEOF
 fi
 
 MID=""
