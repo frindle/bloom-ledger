@@ -35,10 +35,11 @@ State is `recover` in <home>/ledger-control.json. The status post carries counts
   phase        active, paused, waiting, shadow, transitioning, recovering, off, unknown (any other value in the state file)
   condition    not-running, stalled, disconnected
   waiting_for  no-state, no-autopilot, owner-stop, not-loaded, bloomgauge, phase, autopilot-transitioning, autopilot-recovering,
-               hold, own-hold, draining, recent-restart, update-lock, operation, ladder, no-binary, dry-run, marker-lock"""
+               hold, own-hold, draining, recent-restart, update-lock, operation, ladder, no-binary, dry-run, marker-lock, agent-unknown"""
 import fcntl
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -145,15 +146,18 @@ def proc_alive(pid, run=R._run_out):
 
 
 def launch_agent(run=R._run_out):
-    """(loaded, enabled) for the provider LaunchAgent in this user's GUI domain. A job `darkbloom stop` disabled is not enabled."""
+    """(loaded, enabled) for the provider LaunchAgent in this user's GUI domain. A job `darkbloom stop` disabled is not enabled.
+    enabled is None when launchctl errored or timed out (the owner's intent is unknown)."""
     dom = "gui/%d" % os.getuid()
     try:
         rc, _ = run(["launchctl", "print", "%s/%s" % (dom, PROVIDER_JOB)], 10)
         loaded = rc == 0
         rc2, out = run(["launchctl", "print-disabled", dom], 10)
     except (OSError, subprocess.SubprocessError):
-        return False, False
-    on = rc2 == 0
+        return None, None                # launchctl failed or timed out: unknown, not "stopped by the owner"
+    if rc2 != 0:
+        return loaded, None
+    on = True
     head = '"%s" =>' % PROVIDER_JOB
     for line in out.splitlines():
         line = line.strip()
@@ -162,13 +166,28 @@ def launch_agent(run=R._run_out):
     return loaded, on
 
 
-def ops_running(run=R._run_out):
-    """True while an Autopilot, update, restart or switch command of Darkbloom's is running (so a plain restart would collide)."""
+def ops_running(run=R._run_out, own_pid=None):
+    """True while an Autopilot, update, restart, switch, stop or start command of Darkbloom's is running (so a plain restart would
+    collide or undo the owner). The provider itself runs as `darkbloom start --foreground ...`, so pgrep's matches are filtered
+    here: a `start --foreground` command line and the provider's own pid (`own_pid`) are not an operation. Cannot tell (pgrep
+    fails, or prints a match this cannot read): True, do not act."""
     try:
-        rc, _ = run(["/usr/bin/pgrep", "-f", OPS_PATTERN], 5)
+        rc, out = run(["/usr/bin/pgrep", "-fl", OPS_PATTERN], 5)
     except (OSError, subprocess.SubprocessError):
-        return True                      # cannot tell: do not act
-    return rc == 0
+        return True
+    if rc != 0:
+        return False if rc == 1 else True       # 1 is pgrep's "nothing matched"; anything else is an error
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    if not lines:
+        return True
+    for ln in lines:
+        pid, _, cmd = ln.partition(" ")
+        if own_pid is not None and pid == str(own_pid):
+            continue
+        if pid.isdigit() and re.search(r" start --foreground( |$)", " " + cmd.strip()):
+            continue
+        return True
+    return False
 
 
 def update_lock_held(home):
@@ -299,6 +318,10 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
         return _block(rc, now, "healthy" if ok_now else "idle", phase)
     rc["healthy_since"] = None
     loaded, on = (agent or (lambda: launch_agent(run)))()      # the owner's intent, whatever is wrong with the provider
+    if on is None:                                             # launchctl failed: unknown is not an owner stop, and not a reason to act
+        rc["since"] = {}
+        save()
+        return _block(rc, now, "blocked", phase, cond, "agent-unknown")
     if not on or (cond == "not-running" and not loaded):       # `darkbloom stop` disabled the agent, or it is not installed
         rc["since"] = {}
         save()
@@ -316,7 +339,7 @@ def step(home, client_dir, snap, now=None, run=R._run_out, binary=None, dry=Fals
             why = "recent-restart"
         elif (lock or (lambda: update_lock_held(home)))():
             why = "update-lock"
-        elif (ops or (lambda: ops_running(run)))():
+        elif (ops or (lambda: ops_running(run, obs["pid"])))():
             why = "operation"
     if why:                              # a guard in the way: the condition must hold again from the start afterwards
         rc["since"] = {}

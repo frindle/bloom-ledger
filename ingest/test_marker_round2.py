@@ -165,7 +165,7 @@ def test_a_restart_action_holds_the_marker_while_it_runs_then_clears(tmp_path):
     assert out["outcome"] == "ok"
     mine = [m for m in r.markers_seen if m and m["owner"] == A.OWNER]
     assert A.OWNER == "bl-action" and mine and mine[0]["until"] - (NOW + 1) == W.RESTART_MARKER_S
-    assert not (r.home / W.MARKER_NAME).exists()
+    assert marker_of(r.home)["owner"] == A.OWNER and marker_of(r.home)["until"] < mine[0]["until"]     # shrunk to a settling hold
 
 
 def test_a_restart_action_gives_up_on_a_foreign_hold(tmp_path):

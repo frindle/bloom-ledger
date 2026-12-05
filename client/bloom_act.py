@@ -96,11 +96,16 @@ def _outcome(home, st, now, p, run, binary, sandbox_bin, plist):
         mark = SimpleNamespace(marker=Path(home) / W.MARKER_NAME)
         if not W.claim_marker(mark, W.RESTART_MARKER_S, "remote action restart", OWNER, now):
             return "skipped:hold"        # another owner holds the marker (or its lock is unusable): restart nothing
+    out = "failed"
     try:
-        return _run_steps(home, st, rs, now, steps, bins, run)
+        out = _run_steps(home, st, rs, now, steps, bins, run)
+        return out
     finally:
         if mark is not None:
-            W.clear_marker(mark, OWNER)
+            if out == "ok":      # a restarted provider is still settling: a short hold, not a gap
+                W.claim_marker(mark, R.SETTLE_MARKER_S, "remote action settling", OWNER, time.time(), shrink=True)
+            else:
+                W.clear_marker(mark, OWNER)
 
 
 def _run_steps(home, st, rs, now, steps, bins, run):
@@ -110,7 +115,7 @@ def _run_steps(home, st, rs, now, steps, bins, run):
             st["restore"] = rs
             C._save(home, st)
         try:
-            rc, _ = run([bins[tool]] + argv, AC.TIMEOUT_S)
+            rc, _ = run([bins[tool]] + argv, W.RESTART_TIMEOUT_S if argv == ["restart"] else AC.TIMEOUT_S)
         except (OSError, subprocess.SubprocessError):
             rc = 1
         if rc != 0:

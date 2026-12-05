@@ -116,7 +116,7 @@ if [ "$UNINSTALL" = 1 ]; then
   rm -f "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json"
   # the marker's lock file and the ledger's own control state (it holds the auto-recover state); the marker itself only when
   # one of our owners (bl-*) wrote it, never another tool's
-  rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
+  rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/sandbox-maintenance.tmp" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
   if grep -q '"owner": "bl-' "$DBK/sandbox-maintenance.json" 2>/dev/null; then rm -f "$DBK/sandbox-maintenance.json"; fi
   if [ "$DELETE_DATA" = 1 ]; then
     rm -rf "$DBK/ledger-spool"
