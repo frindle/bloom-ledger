@@ -7,7 +7,7 @@ import bloom_accounting_models as MD
 import bloom_digest as DG
 import bloom_ingest as I
 import bloom_machine_profiles as MPR
-from test_accounting_models import REQUEST_ENERGY, SCHED
+from test_accounting_models import SCHED
 
 
 TZ = "America/Los_Angeles"
@@ -32,14 +32,12 @@ def ledger(tmp_path, models, rates=True, measured=False):
         for _ in range(n):
             db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, dbk_state, other_work, tokens_delta,"
                        " sandbox_jobs) VALUES ('m1',?,?,60,1,'serving',0,5,0)", (t0 + 60 * i, wh))
-            db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, completion_tokens, source_machine) VALUES (?,?,?,?,?,?,?)",
-                       ("e%d" % i, t0 + 60 * i + 1, micro, "job", name, 10, "m1"))
+            db.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, completion_tokens, source_machine, job_id)"
+                       " VALUES (?,?,?,?,?,?,?,?)", ("e%d" % i, t0 + 60 * i + 1, micro, "job", name, 10, "m1", "j%d" % i))
             i += 1
     for k in range(60):
         db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, dbk_state, other_work, tokens_delta,"
                    " sandbox_jobs) VALUES ('m1',?,?,60,1,'idle',0,0,0)", (t0 + 3600 * 5 + 60 * k, 3.0))
-    if measured:
-        db.execute(REQUEST_ENERGY)
     if rates:
         for k, v in (("rate_schedule", SCHED), ("rate_adder_usd_per_kwh", "0"), ("universal_charge_usd_per_kwh", "0"), ("county_fee_pct", "0")):
             import bloom_accounting_config as C
@@ -91,8 +89,8 @@ def test_measured_basis_shows_and_uses_the_measured_energy(tmp_path):
     db = ledger(tmp_path, {"big": (20, 70000, 20.0)}, measured=True)
     t0 = midnight(DAY)
     for k in range(20):   # 2 Wh each, measured, instead of the 20 Wh the minutes drew
-        db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, energy_j) VALUES ('m1',?,?,?,?,?)",
-                   ("r%d" % k, "big", t0 + 60 * k + 5, t0 + 60 * k + 15, 7200.0))
+        db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, energy_j, job_id) VALUES ('m1',?,?,?,?,?,?)",
+                   ("r%d" % k, "big", t0 + 60 * k + 5, t0 + 60 * k + 15, 7200.0, "j%d" % k))
     db.commit()
     part, body = model_part(db)
     assert part == ["Alpha, big: 20 requests, 40 Wh running requests, earns 350x its power (measured)"]

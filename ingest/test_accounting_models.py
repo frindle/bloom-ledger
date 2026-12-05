@@ -233,11 +233,6 @@ def test_route_serves_rows_from_the_database(web):  # noqa: F811
     assert AS.build(db, DAY, "day")["totals"]["earned_micro"] == 500
 
 
-REQUEST_ENERGY = ("CREATE TABLE request_energy (machine_id TEXT NOT NULL, ref TEXT NOT NULL, model TEXT, start_ts REAL NOT NULL,"
-                  " end_ts REAL NOT NULL, output_tokens INTEGER, energy_j REAL, incr_j REAL, gpu_j REAL, samples INTEGER,"
-                  " max_concurrency INTEGER, flags TEXT, job_id TEXT, PRIMARY KEY (machine_id, ref, start_ts))")
-
-
 def request(db, ref, ts, joules, model="alpha", flags=None, machine="m4", dur=10.0, job=None):
     db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, output_tokens, energy_j, flags, job_id)"
                " VALUES (?,?,?,?,?,?,?,?,?)", (machine, ref, model, ts, ts + dur, 10, joules, flags, job))
@@ -247,18 +242,18 @@ def test_estimated_without_the_table_or_rows():
     db = make()
     minute(db, T0, wh=1000.0, tok=4)
     earn(db, T0 + 1, 1000, "alpha", 4)
+    db.execute("DROP TABLE request_energy")      # an older database: no table at all
     assert run(db)["basis"] == "estimated" and by(run(db))["m4", "alpha"]["basis"] == "estimated"
-    db.execute(REQUEST_ENERGY)
+    AX.create_schema(db)                         # the real schema (#65): the table exists, without rows
     assert run(db)["basis"] == "estimated" and by(run(db))["m4", "alpha"]["power_micro"] == 100000
 
 
 def test_measured_energy_replaces_the_split_and_the_rest_goes_to_idle():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=1000.0, tok=4)
     minute(db, T0 + 60, wh=500.0)
-    earn(db, T0 + 1, 9000, "alpha", 4)
-    request(db, "r1", T0 + 2, 1800.0)                      # 0.5 Wh
+    earn(db, T0 + 1, 9000, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 1800.0, job="J1")            # 0.5 Wh
     request(db, "r2", T0 + 20, 1800.0)                     # 0.5 Wh
     request(db, "r3", T0 + 30, 99999.0, model="gamma", flags="partial,contended")   # contended: left out
     request(db, "r4", T0 + 40, 7200.0, model="beta", flags="short")  # 2 Wh, a model with no payment here
@@ -274,12 +269,11 @@ def test_measured_energy_replaces_the_split_and_the_rest_goes_to_idle():
 
 def test_measured_is_per_mac_and_period_and_needs_rates():
     db = make()
-    db.execute(REQUEST_ENERGY)
     for m in ("m4", "m5"):
         minute(db, T0, wh=1000.0, tok=4, machine=m)
-        earn(db, T0 + 1, 1000, "alpha", 4, machine=m)
-    request(db, "r1", T0 + 2, 3600.0, machine="m4")        # only m4 is measured
-    request(db, "old", T0 - 86400 * 3, 3600.0, machine="m5")   # outside the period
+        earn(db, T0 + 1, 1000, "alpha", 4, machine=m, job="J" + m)
+    request(db, "r1", T0 + 2, 3600.0, machine="m4", job="Jm4")   # only m4 is measured
+    request(db, "old", T0 - 86400 * 3, 3600.0, machine="m5", job="Jm5")   # outside the period
     r = by(run(db))
     assert r["m4", "alpha"]["basis"] == "measured" and r["m5", "alpha"]["basis"] == "estimated"
     assert run(db)["basis"] == "mixed"
@@ -293,11 +287,10 @@ def test_the_literal_machine_expression_matches_the_index_constant():
 
 def test_a_partly_measured_period_is_mixed_and_uses_each_days_own_source():
     db = make()
-    db.execute(REQUEST_ENERGY)
     for d in (0, 1):                                      # two UTC days of the same period, the first one measured
         minute(db, T0 + 86400 * d, wh=1000.0, tok=4)
-        earn(db, T0 + 86400 * d + 1, 5000, "alpha", 4)
-    request(db, "r1", T0 + 2, 7200.0)                     # 2 Wh on day one
+        earn(db, T0 + 86400 * d + 1, 5000, "alpha", 4, job="J%d" % d)
+    request(db, "r1", T0 + 2, 7200.0, job="J0")           # 2 Wh on day one
     out = MD.model_net(db, DAY, "2026-10-16", settings=S)
     a = by(out)["m4", "alpha"]
     assert a["basis"] == "mixed" and out["basis"] == "mixed"
@@ -310,7 +303,6 @@ def test_a_partly_measured_period_is_mixed_and_uses_each_days_own_source():
 
 def test_a_measured_model_with_no_jobs_is_a_row_with_zero_earnings():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0)
     request(db, "r1", T0 + 2, 3600.0, model="ghost")
     r = by(run(db))["m4", "ghost"]
@@ -338,17 +330,15 @@ def test_null_kind_is_a_job_and_reconciles():
 def test_measured_energy_is_priced_at_its_own_minute():
     sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}, {"start": "12:00", "end": "24:00", "rate": "0.30"}]}]
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=1000.0, tok=4)
-    earn(db, T0 + 1, 1000, "alpha", 4)
-    request(db, "r1", T0 + 2, 3600.0 * 10)   # 10 Wh at 12:00 -> 0.30/kWh -> 3000 micro
+    earn(db, T0 + 1, 1000, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 10, job="J1")   # 10 Wh at 12:00 -> 0.30/kWh -> 3000 micro
     assert by(MD.model_net(db, DAY, DAY, settings=dict(S, rate_schedule=sched)))["m4", "alpha"]["power_micro"] == 3000
 
 
 def test_an_unpriced_measured_minute_makes_power_unknown():
     sched = [{"months": [10], "periods": [{"start": "00:00", "end": "24:00", "rate": "0.10"}]}]
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, utc(2026, 10, 31, 12, 0), wh=1000.0, tok=4)
     minute(db, utc(2026, 11, 1, 1, 0), wh=1000.0, tok=4)
     request(db, "r1", utc(2026, 11, 1, 1, 0), 3600.0)
@@ -358,11 +348,10 @@ def test_an_unpriced_measured_minute_makes_power_unknown():
 def test_an_unpriced_estimated_minute_stays_unknown_when_a_measured_request_replaces_its_day():
     sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}]}]
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, utc(2026, 10, 15, 13, 0), wh=1000.0, tok=4)          # 13:00 is outside the entered schedule
-    earn(db, utc(2026, 10, 15, 13, 0) + 1, 1000, "alpha", 4)
+    earn(db, utc(2026, 10, 15, 13, 0) + 1, 1000, "alpha", 4, job="J1")
     minute(db, utc(2026, 10, 15, 10, 0), wh=10.0, tok=4)
-    request(db, "r1", utc(2026, 10, 15, 10, 0), 3600.0)             # priced
+    request(db, "r1", utc(2026, 10, 15, 10, 0), 3600.0, job="J1")   # priced, tied to the payment in the unpriced minute
     out = run(db, settings=dict(S, rate_schedule=sched))
     assert by(out)["m4", "alpha"]["basis"] == "measured" and out["power_known"] is False and out["totals"]["power_micro"] is None
 
@@ -375,11 +364,10 @@ def no_negative(out):
 
 def test_a_measured_day_replaces_the_unattributed_bucket_and_idle_stays_non_negative():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=1000.0, tok=4)                    # served, but the payment landed a minute later
     minute(db, T0 + 60, wh=0.0)
-    earn(db, T0 + 61, 5000, "alpha", 4)
-    request(db, "r1", T0 + 2, 3600.0 * 900)             # 900 Wh measured in the first minute
+    earn(db, T0 + 61, 5000, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 900, job="J1")   # 900 Wh measured in the first minute
     out = run(db)
     r = by(out)
     assert r["m4", "alpha"]["wh"] == pytest.approx(900.0) and r["m4", "alpha"]["basis"] == "measured"
@@ -391,7 +379,6 @@ def test_a_measured_day_replaces_the_unattributed_bucket_and_idle_stays_non_nega
 
 def test_a_request_in_a_minute_without_a_good_reading_is_not_charged():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0)                            # idle, metered
     minute(db, T0 + 60, wh=500.0, ok=0)                 # a gap
     request(db, "gap", T0 + 62, 3600.0 * 30)            # 30 Wh started in the gap
@@ -407,15 +394,14 @@ def test_a_request_in_a_minute_without_a_good_reading_is_not_charged():
 
 def test_requests_outside_metered_minutes_leave_the_row_estimated_or_mixed():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=1000.0, tok=4)
     earn(db, T0 + 1, 1000, "alpha", 4)
     request(db, "gap", T0 + 600, 3600.0 * 5)            # no reading in that minute
     out = run(db)
     assert by(out)["m4", "alpha"]["basis"] == "estimated" and by(out)["m4", "alpha"]["power_micro"] == 100000
     minute(db, T0 + 86400, wh=1000.0, tok=4)
-    earn(db, T0 + 86400 + 1, 1000, "alpha", 4)
-    request(db, "ok", T0 + 86400 + 2, 3600.0)           # day two measured, day one stays an estimate
+    earn(db, T0 + 86400 + 1, 1000, "alpha", 4, job="J2")
+    request(db, "ok", T0 + 86400 + 2, 3600.0, job="J2")  # day two measured, day one stays an estimate
     assert by(MD.model_net(db, DAY, "2026-10-16", settings=S))["m4", "alpha"]["basis"] == "mixed"
 
 
@@ -432,11 +418,10 @@ def test_a_payment_in_an_own_work_minute_is_a_job_earning_and_the_minute_is_char
 def test_idle_is_unpriced_on_a_measured_day_when_a_replaced_minute_was_unpriced():
     sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}]}]
     db = make()
-    db.execute(REQUEST_ENERGY)
     t13 = utc(2026, 10, 15, 13, 0)
     minute(db, t13, wh=1000.0, tok=4)                   # outside the schedule
-    earn(db, t13 + 1, 1000, "alpha", 4)
-    request(db, "r1", t13 + 2, 3600.0)
+    earn(db, t13 + 1, 1000, "alpha", 4, job="J1")
+    request(db, "r1", t13 + 2, 3600.0, job="J1")
     out = run(db, settings=dict(S, rate_schedule=sched))
     r = by(out)
     assert r["m4", "idle"]["power_micro"] is None and r["m4", "idle"]["net_micro"] is None
@@ -446,13 +431,12 @@ def test_idle_is_unpriced_on_a_measured_day_when_a_replaced_minute_was_unpriced(
 def kinds_db(kind):
     """One 100 Wh minute of the given kind with a 85 Wh request starting in it, and a quiet idle minute after it."""
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4 if kind in ("plain", "sbx") else 0, other=int(kind in ("own", "ownpay")), sbx=int(kind == "sbx"),
            ok=int(kind != "gap"))
     minute(db, T0 + 60, wh=10.0)
     if kind in ("plain", "ownpay"):
-        earn(db, T0 + 5, 700, "alpha", 4)
-    request(db, "r1", T0 + 2, 3600.0 * 85)
+        earn(db, T0 + 5, 700, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 85, job="J1")
     return db
 
 
@@ -472,10 +456,9 @@ def test_a_request_is_charged_only_from_a_minute_whose_energy_is_a_models_to_giv
 
 def test_a_request_never_takes_more_than_its_minute_metered():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
-    earn(db, T0 + 5, 700, "alpha", 4)
-    request(db, "r1", T0 + 2, 3600.0 * 300)
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 300, job="J1")
     request(db, "r2", T0 + 3, 3600.0 * 100, model="beta")
     out = run(db)
     r = by(out)
@@ -488,14 +471,13 @@ def test_a_request_never_takes_more_than_its_minute_metered():
 
 def test_a_model_whose_requests_were_left_out_keeps_its_estimate_on_a_measured_day():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)                       # alpha is measured here
     minute(db, T0 + 120, wh=60.0, tok=4)                  # beta only has a contended request
     minute(db, T0 + 180, wh=40.0, tok=4)                  # beta's payment with no request row at all
-    earn(db, T0 + 5, 700, "alpha", 4)
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
     earn(db, T0 + 125, 500, "beta", 4)
     earn(db, T0 + 185, 400, "beta", 4)
-    request(db, "a", T0 + 2, 3600.0 * 30)
+    request(db, "a", T0 + 2, 3600.0 * 30, job="J1")
     request(db, "b", T0 + 122, 3600.0 * 9, model="beta", flags="contended")
     out = run(db)
     r = by(out)
@@ -507,24 +489,23 @@ def test_a_model_whose_requests_were_left_out_keeps_its_estimate_on_a_measured_d
     assert out["totals"]["wh"] == pytest.approx(200.0)
     # a model that is measured on one day and only estimated on another is mixed
     minute(db, T0 + 86400, wh=50.0, tok=4)
-    earn(db, T0 + 86400 + 5, 100, "beta", 4)
+    earn(db, T0 + 86400 + 5, 100, "beta", 4, job="J2")
     m = by(MD.model_net(db, DAY, "2026-10-16", settings=S))
     assert m["m4", "beta"]["basis"] == "estimated"
-    request(db, "b2", T0 + 86400 + 2, 3600.0 * 5, model="beta")
+    request(db, "b2", T0 + 86400 + 2, 3600.0 * 5, model="beta", job="J2")
     m = by(MD.model_net(db, DAY, "2026-10-16", settings=S))
     assert m["m4", "beta"]["basis"] == "mixed" and m["m4", "beta"]["wh"] == pytest.approx(105.0)
 
 
 def test_an_estimate_comes_before_a_measured_request_in_its_minute():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)                       # alpha's request runs here, beta's payment (no request rows) lands here
     minute(db, T0 + 60, wh=100.0, tok=4)                  # half beta's payment, half alpha's (measured, so free)
     earn(db, T0 + 5, 700, "beta", 4)
     earn(db, T0 + 65, 700, "beta", 4)
-    earn(db, T0 + 66, 700, "alpha", 4)
+    earn(db, T0 + 66, 700, "alpha", 4, job="J1")
     request(db, "a", T0 + 2, 3600.0 * 80, model="alpha")
-    request(db, "a2", T0 + 62, 3600.0 * 80, model="alpha")
+    request(db, "a2", T0 + 62, 3600.0 * 80, model="alpha", job="J1")
     out = run(db)
     r = by(out)
     no_negative(out)
@@ -535,7 +516,6 @@ def test_an_estimate_comes_before_a_measured_request_in_its_minute():
 
 def test_a_request_that_runs_into_a_minute_without_a_reading_is_left_out_whole():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 60, wh=50.0, ok=0)
     earn(db, T0 + 5, 700, "alpha", 4)
@@ -555,11 +535,10 @@ def test_a_request_that_runs_into_a_minute_without_a_reading_is_left_out_whole()
 
 def test_minute_share_stays_within_one_when_requests_overlap():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
-    earn(db, T0 + 5, 700, "alpha", 4)
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
     for k in range(5):
-        request(db, "r%d" % k, T0 + 2 + k, 3600.0 * 1, dur=50.0)    # five requests of 50 s inside one 60 s minute
+        request(db, "r%d" % k, T0 + 2 + k, 3600.0 * 1, dur=50.0, job="J1" if k == 0 else None)    # five requests of 50 s inside one 60 s minute
     out = run(db)
     r = by(out)
     assert r["m4", "alpha"]["minutes"] == pytest.approx(0.05) and r["m4", "idle"]["minutes"] == pytest.approx(0.95)
@@ -569,7 +548,6 @@ def test_minute_share_stays_within_one_when_requests_overlap():
 
 def test_a_payment_after_midnight_for_a_measured_request_is_not_charged_again():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 23, 59)
     minute(db, t, wh=100.0, tok=4)
     minute(db, t + 60, wh=100.0, tok=4)                    # 00:00 on the 16th
@@ -592,7 +570,6 @@ def test_a_payment_after_midnight_for_a_measured_request_is_not_charged_again():
 
 def test_a_payment_in_the_next_month_for_a_measured_request_is_not_charged_again():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 31, 23, 59)
     minute(db, t, wh=100.0, tok=4)
     minute(db, t + 60, wh=100.0, tok=4)                    # 00:00 on 1 November
@@ -617,11 +594,10 @@ def test_a_payment_in_the_next_month_for_a_measured_request_is_not_charged_again
 
 def test_a_request_longer_than_a_minute_is_charged_in_full_over_the_minutes_it_ran():
     db = make()
-    db.execute(REQUEST_ENERGY)
     for k in range(3):
         minute(db, T0 + 60 * k, wh=100.0, tok=4)
-    earn(db, T0 + 125, 700, "alpha", 4)
-    request(db, "r1", T0 + 1, 3600.0 * 280, dur=170.0)     # 280 Wh over 59, 60 and 51 s of three 100 Wh minutes
+    earn(db, T0 + 125, 700, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 1, 3600.0 * 280, dur=170.0, job="J1")     # 280 Wh over 59, 60 and 51 s of three 100 Wh minutes
     out = run(db)
     r = by(out)
     no_negative(out)
@@ -631,7 +607,6 @@ def test_a_request_longer_than_a_minute_is_charged_in_full_over_the_minutes_it_r
 
 def test_a_long_request_is_split_by_seconds_of_overlap_and_each_minute_is_capped():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 60, wh=30.0, tok=4)
     minute(db, T0 + 120, wh=100.0, tok=4)
@@ -646,7 +621,6 @@ def test_a_long_request_is_split_by_seconds_of_overlap_and_each_minute_is_capped
 
 def test_a_model_with_a_contended_request_keeps_its_estimate_for_the_whole_day():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 120, wh=100.0, tok=4)
     earn(db, T0 + 5, 700, "alpha", 4)
@@ -663,7 +637,6 @@ def test_a_model_with_a_contended_request_keeps_its_estimate_for_the_whole_day()
 
 def test_a_late_payment_in_an_own_work_minute_with_another_measured_request_leaves_no_negative():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 23, 59)
     minute(db, t, wh=100.0, tok=4)
     minute(db, t + 60, wh=100.0, other=1)                 # 00:00 on the 16th, own work
@@ -683,7 +656,6 @@ def test_a_late_payment_in_an_own_work_minute_with_another_measured_request_leav
 
 def test_a_request_across_midnight_is_never_measured_and_the_days_add_up():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 23, 59)
     minute(db, t, wh=100.0, tok=4)
     minute(db, t + 60, wh=100.0, tok=4)
@@ -699,7 +671,6 @@ def test_a_request_across_midnight_is_never_measured_and_the_days_add_up():
 
 def test_a_long_request_that_starts_in_a_minute_without_a_reading_is_left_out():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, ok=0)
     minute(db, T0 + 60, wh=100.0, tok=4)
     minute(db, T0 + 120, wh=100.0, tok=4)
@@ -712,7 +683,6 @@ def test_a_long_request_that_starts_in_a_minute_without_a_reading_is_left_out():
 
 def test_a_request_measured_in_an_own_work_minute_before_the_period_is_not_estimated_again():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 14, 20, 0)
     minute(db, t, wh=100.0, other=1)                      # own work and no payment: the whole minute stays "other"
     request(db, "r1", t + 2, 3600.0 * 40, job="J1")
@@ -727,11 +697,10 @@ def test_a_request_measured_in_an_own_work_minute_before_the_period_is_not_estim
 
 def test_a_request_ending_exactly_on_a_minute_boundary_does_not_touch_the_next_minute():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     minute(db, T0 + 60, wh=100.0, ok=0)                   # a gap right after the end
-    earn(db, T0 + 5, 700, "alpha", 4)
-    request(db, "r1", T0 + 30, 3600.0 * 20, dur=30.0)     # ends at T0 + 60
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 30, 3600.0 * 20, dur=30.0, job="J1")     # ends at T0 + 60
     minute(db, T0 + 120, wh=100.0, tok=4)
     minute(db, T0 + 180, wh=100.0, tok=4)
     minute(db, T0 + 240, wh=100.0, ok=0)
@@ -745,7 +714,6 @@ def test_a_request_ending_exactly_on_a_minute_boundary_does_not_touch_the_next_m
 def test_a_request_over_a_priced_and_an_unpriced_minute_makes_only_its_rows_unknown():
     sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}]}]
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 11, 59)
     minute(db, t - 60, wh=100.0, tok=4)
     earn(db, t - 55, 700, "beta", 4)                      # beta only in a priced minute
@@ -761,7 +729,6 @@ def test_a_request_over_a_priced_and_an_unpriced_minute_makes_only_its_rows_unkn
 
 def test_a_payment_long_after_its_measured_request_is_never_estimated():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 18, 0)                          # six hours before midnight
     minute(db, t, wh=100.0, tok=4)
     request(db, "r1", t + 2, 3600.0 * 40, job="J1")
@@ -779,7 +746,6 @@ def test_a_payment_long_after_its_measured_request_is_never_estimated():
 
 def test_a_contended_request_paid_the_next_day_leaves_the_payment_estimated():
     db = make()
-    db.execute(REQUEST_ENERGY)
     t = utc(2026, 10, 15, 22, 0)
     minute(db, t, wh=100.0, tok=4)
     request(db, "r1", t + 2, 3600.0 * 40, job="J1", flags="short,contended")
@@ -792,7 +758,6 @@ def test_a_contended_request_paid_the_next_day_leaves_the_payment_estimated():
 
 def test_a_measured_request_on_another_mac_frees_no_payment():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, machine="m5")
     request(db, "r1", T0 + 2, 3600.0 * 40, machine="m5", job="J1")   # measured on m5
     ts = utc(2026, 10, 16, 1, 0)
@@ -806,7 +771,6 @@ def test_a_measured_request_on_another_mac_frees_no_payment():
 
 def test_a_payment_with_no_model_for_a_measured_request_with_no_model_is_not_estimated_again():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     request(db, "r1", T0 + 2, 3600.0 * 40, model=None, job="J1")
     ts = utc(2026, 10, 16, 1, 0)
@@ -821,7 +785,6 @@ def test_a_payment_with_no_model_for_a_measured_request_with_no_model_is_not_est
 
 def test_a_request_with_negative_energy_is_left_out_and_the_model_keeps_its_estimate():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     earn(db, T0 + 5, 900, "alpha", 4)
     request(db, "r1", T0 + 2, -3600.0 * 40)
@@ -833,7 +796,6 @@ def test_a_request_with_negative_energy_is_left_out_and_the_model_keeps_its_esti
 
 def test_a_payment_tied_to_two_measured_requests_is_freed_once():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     request(db, "r1", T0 + 2, 3600.0 * 20, job="J1")
     request(db, "r2", T0 + 20, 3600.0 * 20, job="J1")   # the same job id twice, a retry
@@ -847,7 +809,6 @@ def test_a_payment_tied_to_two_measured_requests_is_freed_once():
 
 def test_payments_with_no_model_and_named_unknown_share_one_freed_weight():
     db = make()
-    db.execute(REQUEST_ENERGY)
     minute(db, T0, wh=100.0, tok=4)
     request(db, "r1", T0 + 2, 3600.0 * 40, model=None, job="J1")
     ts = utc(2026, 10, 16, 1, 0)
@@ -860,18 +821,16 @@ def test_payments_with_no_model_and_named_unknown_share_one_freed_weight():
 
 def test_a_local_day_takes_its_measured_status_from_the_whole_utc_days_it_overlaps():
     db = make()
-    db.execute(REQUEST_ENERGY)
     request(db, "c", utc(2026, 10, 15, 3, 0), 3600.0 * 5, flags="contended")   # 14 October in Los Angeles, 15th in UTC
     minute(db, T0, wh=100.0, tok=4)
-    earn(db, T0 + 5, 700, "alpha", 4)
-    request(db, "a", T0 + 2, 3600.0 * 40)
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
+    request(db, "a", T0 + 2, 3600.0 * 40, job="J1")
     r = by(MD.model_net(db, DAY, DAY, settings=S, tz="America/Los_Angeles"))
     assert r["m4", "alpha"]["wh"] == pytest.approx(100.0) and r["m4", "alpha"]["basis"] == "estimated"
 
 
 def test_both_plans_of_the_payment_match_return_the_same_rows():
     db = make()
-    db.execute(REQUEST_ENERGY)
     for k in range(6):
         request(db, "r%d" % k, T0 + 60 * k, 3600.0, model=("a", "b", None)[k % 3], machine=("m4", "m5")[k % 2], job="J%d" % k)
         earn(db, T0 + 86400 + 60 * k, 900, ("a", "b", "")[k % 3], 4, machine=("m4", "m5")[k % 3 % 2], job="J%d" % k)
@@ -879,6 +838,119 @@ def test_both_plans_of_the_payment_match_return_the_same_rows():
         args = (mac, mac, T0, T0 + 3 * 86400)
         one = sorted(db.execute(MD._PAID_BY_REQUEST_SQL, args), key=repr)
         assert one and one == sorted(db.execute(MD._PAID_BY_PAYMENT_SQL, args), key=repr)
+
+
+def test_a_payment_with_no_request_row_keeps_its_whole_model_day_estimated():
+    db = make()
+    for k in range(10):                                   # the morning: the sampler was not running yet, 10 paid minutes
+        t = utc(2026, 10, 15, 2, 0) + 60 * k
+        minute(db, t, wh=100.0, tok=4)
+        earn(db, t + 5, 900, "alpha", 4)
+    minute(db, T0, wh=100.0, tok=4)                       # the afternoon: one measured request, 10 Wh
+    earn(db, T0 + 15, 900, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 10, job="J1")
+    out = run(db)
+    r = by(out)
+    no_negative(out)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(1100.0) and r["m4", "alpha"]["basis"] == "estimated"
+    assert ("m4", "unattributed") not in r and ("m4", "idle") not in r and r["m4", "alpha"]["earned_micro"] == 9900
+
+
+def test_a_model_day_is_measured_only_when_every_payment_has_a_measured_request():
+    def fleet(linked):
+        db = make()
+        for k in range(3):
+            minute(db, T0 + 120 * k, wh=100.0, tok=4)
+            earn(db, T0 + 120 * k + 5, 900, "alpha", 4, job="J%d" % k)
+            if k < linked:
+                request(db, "r%d" % k, T0 + 120 * k + 2, 3600.0 * 10, job="J%d" % k)
+        request(db, "r9", T0 + 1000, 3600.0 * 10, job="J9")        # a request that no payment belongs to: still alpha's
+        minute(db, T0 + 960, wh=100.0, tok=4)
+        return by(run(db))
+    two = fleet(2)                                        # the third payment has no row: the day stays estimated
+    assert two["m4", "alpha"]["wh"] == pytest.approx(300.0) and two["m4", "alpha"]["basis"] == "estimated"
+    three = fleet(3)                                      # every payment has one: measured, 10 Wh each from its 4 requests
+    assert three["m4", "alpha"]["wh"] == pytest.approx(40.0) and three["m4", "alpha"]["basis"] == "measured"
+    assert three["m4", "alpha"]["earned_micro"] == 2700
+
+
+def test_one_payment_tied_to_two_requests_covers_only_itself():
+    db = make()
+    for k in range(2):
+        minute(db, T0 + 120 * k, wh=100.0, tok=4)
+    earn(db, T0 + 5, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 125, 900, "alpha", 4, job="J2")                       # J2 has no request row
+    request(db, "r1", T0 + 2, 3600.0 * 10, job="J1")
+    request(db, "r2", T0 + 20, 3600.0 * 10, job="J1")                   # the same job id twice, a retry
+    r = by(run(db))
+    assert r["m4", "alpha"]["wh"] == pytest.approx(200.0) and r["m4", "alpha"]["basis"] == "estimated"
+
+
+def test_a_sandbox_payment_on_the_edge_of_a_utc_day_does_not_unmeasure_the_day():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    earn(db, T0 + 5, 700, "alpha", 4, job="J1")
+    request(db, "a", T0 + 2, 3600.0 * 40, job="J1")
+    earn(db, utc(2026, 10, 15, 3, 0), 50, "alpha", 4, kind="sandbox")   # before the period (a local day), same UTC day
+    r = by(MD.model_net(db, DAY, DAY, settings=S, tz="America/Los_Angeles"))
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(40.0)
+
+
+def test_a_payment_whose_request_is_not_measured_is_estimated_not_lost():
+    db = make()
+    t = utc(2026, 10, 15, 22, 0)
+    minute(db, t, wh=100.0, tok=4)
+    request(db, "r1", t + 2, 3600.0 * 40, job="J1")                    # fine by itself
+    request(db, "r2", t + 20, 3600.0 * 40, flags="contended")         # but its model's day is estimated
+    ts = utc(2026, 10, 16, 1, 0)
+    minute(db, ts, wh=100.0, tok=4)
+    earn(db, ts + 5, 900, "alpha", 4, job="J1")
+    out = MD.model_net(db, DAY, "2026-10-16", settings=S)
+    r = by(out)
+    assert r["m4", "alpha"]["wh"] == pytest.approx(100.0) and r["m4", "alpha"]["earned_micro"] == 900
+    assert r["m4", "unattributed"]["wh"] == pytest.approx(100.0) and out["totals"]["wh"] == pytest.approx(200.0)
+
+
+def test_a_partial_request_is_left_out_like_a_contended_one():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    minute(db, T0 + 60, wh=100.0, tok=4)
+    earn(db, T0 + 65, 900, "alpha", 4, job="J1")
+    request(db, "r1", T0 + 2, 3600.0 * 5, dur=90.0, flags="partial", job="J1")
+    r = by(run(db))
+    assert r["m4", "alpha"]["basis"] == "estimated" and r["m4", "alpha"]["wh"] == pytest.approx(100.0)
+    db.execute("UPDATE request_energy SET flags = 'estimated,short'")      # these flags do not leave it out
+    assert by(run(db))["m4", "alpha"]["basis"] == "measured"
+    db.execute("UPDATE request_energy SET flags = 'estimated,partial,short'")
+    assert by(run(db))["m4", "alpha"]["basis"] == "estimated"
+
+
+def test_estimated_models_get_their_own_cost_and_the_free_part_gets_the_rest():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    minute(db, T0 + 60, wh=100.0, tok=4)
+    request(db, "a", T0 + 2, 3600.0 * 5, model="alpha", job="J1")      # alpha is measured that day
+    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                       # freed, weight 4
+    earn(db, T0 + 66, 900, "beta", 40)                                 # beta is estimated, weight 40
+    r = by(run(db))
+    assert r["m4", "beta"]["wh"] == pytest.approx(100.0 * 40 / 44)
+    assert r["m4", "beta"]["power_micro"] == round(10000 * 40 / 44)
+
+
+def test_two_payments_of_no_model_and_unknown_cannot_claim_the_same_freed_weight_twice():
+    def case():
+        db = make()
+        minute(db, utc(2026, 10, 15, 12, 0), wh=100.0, tok=4)
+        request(db, "r1", T0 + 2, 3600.0 * 20, model=None, job="J1")
+        request(db, "r2", T0 + 20, 3600.0 * 20, model=None, job="J2")
+        ts = utc(2026, 10, 16, 1, 0)
+        minute(db, ts, wh=100.0, tok=8)
+        earn(db, ts + 5, 900, None, 4, job="J1")
+        earn(db, ts + 7, 900, "unknown", 4, job="J2")
+        return by(MD.model_net(db, "2026-10-16", "2026-10-16", settings=S))
+    r = case()
+    assert r["m4", "unknown"]["wh"] == 0.0 and r["m4", "unknown"]["basis"] == "measured"
+    assert r["m4", "unattributed"]["wh"] == pytest.approx(100.0)
 
 
 PROP_EARLY = utc(2026, 10, 30, 18, 0)
@@ -891,10 +963,11 @@ def prop_db(rnd, template):
     """Two Macs: four minutes on 30 October, then 23:50 on the 31st to 00:12 on 1 November, with every kind of minute;
     requests of 4 s to 5 min (over gaps and midnight, contended, without energy or model, wanting more than a minute has)
     tied by job id to payments that land up to a day and a half later, now and then on the other Mac or under another
-    model; and payments of no request, Sandbox runs and base rewards."""
+    model; and (in about half the fleets) payments of no request, Sandbox runs and base rewards."""
     db = sqlite3.connect(":memory:")
     template.backup(db)
     n = 0
+    tidy = rnd.random() < 0.5          # a tidy fleet pays only for requests, so whole days can be measured
     for mac, other in (("m4", "m5"), ("m5", "m4")):
         for ts in [PROP_EARLY + 60 * k for k in range(4)] + [PROP_T + 60 * k for k in range(22)]:
             kind = rnd.choice(("idle", "gpu", "gpu", "gpu", "other", "sbx", "gap"))
@@ -908,12 +981,13 @@ def prop_db(rnd, template):
                 dur = rnd.choice((4.0, 30.0, 61.0, 150.0, 300.0))
                 model = rnd.choice(("a", "a", "b", "c", None))
                 request(db, "r%d" % n, st, rnd.choice((None, 0.0, 3600.0 * 10, 3600.0 * 60, 3600.0 * 400)), model=model, dur=dur,
-                        flags=rnd.choice((None, None, None, "contended", "short,contended")), machine=mac, job="J%d" % n)
+                        flags=rnd.choice((None, None, None, None, None, "contended", "short,contended", "partial", "estimated,partial")),
+                        machine=mac, job="J%d" % n)
                 if rnd.random() < 0.8:
                     late = rnd.choice((1, 30, 200, 700)) if ts >= PROP_T else 30 * 3600 + rnd.randint(0, 600)
                     earn(db, int(st + dur + late), 1000, model if rnd.random() < 0.9 else "b", rnd.choice((0, 4, 40)),
                          machine=mac if rnd.random() < 0.85 else other, job="J%d" % n)
-            if rnd.random() < 0.35:
+            if not tidy and rnd.random() < 0.35:
                 earn(db, ts + rnd.randint(0, 59), 500, rnd.choice(("a", "b", None)), rnd.choice((0, 4, 40)), machine=mac)
             if rnd.random() < 0.05:
                 earn(db, ts + 1, 50, None, 0, kind="base", machine=mac)
@@ -927,39 +1001,44 @@ def got(rows, key, k):
 
 def prop_oracle(db):
     """Worked out from the rules, apart from the module: the measured (Mac, model, UTC day) keys, the Wh their requests
-    measured, and the payment keys (Mac, model, day) whose own request was measured (so never estimated)."""
+    measured, and the payment keys (Mac, model, day) with a payment whose own request was measured (so never estimated)."""
     good = set(db.execute("SELECT machine_id, ts / 60 FROM power_minutes WHERE power_ok"))
-    status, req_wh, linked = {}, {}, {}
+    status, req_wh, tied = {}, {}, {}
     for m, model, st, en, joules, flags, job in db.execute(
             "SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j, flags, job_id FROM request_energy"):
         first = int(st // 60)
         last = max(first, math.ceil(en / 60) - 1)
-        left_out = ("contended" in (flags or "").split(",") or joules is None or joules < 0 or first // 1440 != last // 1440
-                    or any((m, k) not in good for k in range(first, last + 1)))
+        left_out = (bool({"contended", "partial"} & set((flags or "").split(","))) or joules is None or joules < 0
+                    or first // 1440 != last // 1440 or any((m, k) not in good for k in range(first, last + 1)))
         for d in range(first // 1440, last // 1440 + 1):
             status[(m, model, d)] = not left_out and status.get((m, model, d), True)
         if not left_out:
             req_wh[(m, model, first // 1440)] = req_wh.get((m, model, first // 1440), 0.0) + joules / 3600.0
-            linked[job] = (m, model, first // 1440)
-    measured = {k for k, v in status.items() if v}
-    freed = set()
-    for m, model, ts, job in db.execute("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), ts,"
-                                        " job_id FROM earnings WHERE COALESCE(kind, 'job') NOT IN ('sandbox', 'base')"):
-        if linked.get(job) in measured and linked[job][0] == m:
-            freed.add((m, model, ts // 86400))
+        tied.setdefault((m, job), []).append((m, model, first // 1440))
+    clean = {k for k, v in status.items() if v and k in req_wh}
+    total, covered = {}, {}
+    pays = db.execute("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), ts, job_id FROM earnings"
+                      " WHERE COALESCE(kind, 'job') NOT IN ('sandbox', 'base')").fetchall()
+    for m, model, ts, job in pays:
+        k = (m, model, ts // 86400)
+        total[k] = total.get(k, 0) + 1
+        covered[k] = covered.get(k, 0) + any(r in clean for r in tied.get((m, job), ()))
+    measured = {k for k in clean if covered.get(k, 0) == total.get(k, 0)}
+    freed = {(m, model, ts // 86400) for m, model, ts, job in pays if any(r in measured for r in tied.get((m, job), ()))}
     return measured, req_wh, freed
 
 
 def test_the_minute_ledger_holds_on_random_fleets_around_a_month_end():
     template = make()
-    template.execute(REQUEST_ENERGY)
     keys = ("wh", "power_micro", "earned_micro", "jobs")   # (rows round Wh to 1e-6, so sums agree to 1e-5)
+    n_measured = n_freed = 0
     for seed in range(300):
         db = prop_db(random.Random(seed), template)
         plain = sqlite3.connect(":memory:")
         db.backup(plain)
         plain.execute("DELETE FROM request_energy")        # the estimate alone
         measured, req_wh, freed = prop_oracle(db)
+        n_measured, n_freed = n_measured + len(measured), n_freed + len(freed)
         metered = {}
         for m, ts, wh in db.execute("SELECT machine_id, ts, wh FROM power_minutes WHERE power_ok"):
             metered[(m, ts // 86400)] = metered.get((m, ts // 86400), 0.0) + wh
@@ -997,3 +1076,4 @@ def test_the_minute_ledger_holds_on_random_fleets_around_a_month_end():
                 whole = got(spans[0], (m, label), k)
                 months = got(spans[1], (m, label), k) + got(spans[2], (m, label), k)
                 assert day_sum == pytest.approx(whole, abs=1e-5) and months == pytest.approx(whole, abs=1e-5), (seed, m, label, k)
+    assert n_measured > 150 and n_freed > 150      # the generator really makes measured days and freed payments
