@@ -1,6 +1,7 @@
 name: ci
 on:
   push:
+    branches: [main]
   pull_request:
 # A newer push to the same branch cancels the older run, so stale runs don't hold the macOS runners.
 concurrency:
@@ -9,9 +10,13 @@ concurrency:
 jobs:
   test:
     runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
     container: python:3.12
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
       - run: pip install pytest playwright && playwright install --with-deps chromium
       - run: PYTHONPATH=lib python -m pytest ingest -q
       - run: PYTHONPATH=lib python -m pytest lib -q
@@ -19,6 +24,7 @@ jobs:
       - run: apt-get update && apt-get install -y shellcheck && shellcheck -S warning client/install.sh deploy/mac/*.sh update.sh tests/e2e/*.sh
   image:
     runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    timeout-minutes: 20
     needs: test
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +47,7 @@ jobs:
   browser:
     name: browser new-user path (compose)
     runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: start the compose stack
@@ -65,6 +72,7 @@ jobs:
   upgrade:
     name: upgrade keeps data (old update.sh install)
     runs-on: ${{ (vars.CI_HOSTED != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
