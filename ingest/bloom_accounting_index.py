@@ -38,6 +38,7 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS sandbox_attempts_id ON sandbox_attempts (attempt_id)",
     "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
     "CREATE INDEX IF NOT EXISTS earnings_ts ON earnings (ts)",
+    "CREATE INDEX IF NOT EXISTS earnings_model_ts ON earnings (model, ts)",   # the Autopilot journal's per-model credit
     "CREATE INDEX IF NOT EXISTS earnings_job ON earnings (job_id)",
     # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
     "CREATE TABLE IF NOT EXISTS dbk_machines (dbk_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL)",

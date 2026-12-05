@@ -20,6 +20,7 @@ STR = "str"
 NUM = "num"
 BOOL = "bool"
 STRS = "strs"
+NSTRS = "strs?"   # a list of strings, or None when the field is absent or not a list (unknown, not empty)
 _STATES = ("serving", "idle", "loading", "off", "unknown")
 
 SPEC = {
@@ -33,7 +34,7 @@ SPEC = {
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
         "autopilot": {"enabled": BOOL, "paused": BOOL, "active": BOOL, "observe_only": BOOL, "enrolled": BOOL, "phase": STR,
-                      "selected": STRS, "selected_n": NUM, "resident": STRS,   # Darkbloom's own autopilot, from its state file
+                      "selected_n": NUM, "resident": NSTRS,   # Darkbloom's own autopilot, from its state file
                       "operation": {"id": STR, "kind": STR, "reason": STR, "from": STRS, "to": STRS, "result": STR,
                                     "started_at": STR, "finished_at": STR}},   # (bloom_advice, bloom_autopilot_journal)
     },
@@ -130,6 +131,8 @@ def _clean(v, spec):
         return rows
     if spec == BOOL:
         return v if isinstance(v, bool) else None
+    if spec == NSTRS:
+        return [x[:120] for x in v[:16] if isinstance(x, str)] if isinstance(v, list) else None
     return [x[:120] for x in v[:16] if isinstance(x, str)] if isinstance(v, list) else []
 
 

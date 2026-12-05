@@ -591,7 +591,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(404, {"error": "unknown machine"})
                     return
                 AX.create_schema(self.server.db)
-                self.reply(200, APJ.view(self.server.db, time.time(), ids, MPR.names(self.server.db), mac, days))
+                APJ.ready(self.server.db)
+                self.server.db.commit()
+                names = MPR.names(self.server.db)
+            with books_reader(self.server.db) as rdb:   # the earnings reads can take seconds: not under DB_LOCK
+                out = APJ.view(rdb, time.time(), ids, names, mac, days)
+            self.reply(200, out)
         elif self.path == "/autopilot":
             self.send_html(APP.page())
         elif self.path == "/v1/fleet/shadow":

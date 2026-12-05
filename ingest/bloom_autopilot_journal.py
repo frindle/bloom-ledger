@@ -7,12 +7,18 @@ writes one row per change:
 - phase:      the Autopilot phase changed (off, waiting, shadow, active, transitioning, recovering, paused).
 - operation:  one Autopilot operation, from its start to its end. A repeated post of the same operation updates its row: it is
               told apart by the operation's own id, else by (kind, started time).
-- residency:  the Mac's resident models changed while Autopilot was in control and no operation was seen, so it happened between
-              two posts. A change seen with an operation is added to that operation's row instead.
+- residency:  the Mac's resident models changed while Autopilot was in control and no open operation was seen, so it happened
+              between two posts. A change seen with an operation that is not finished yet is added to that operation's row.
 
 Rows are kept 400 days. The earnings check is worked out when the journal is read, never stored, because its windows keep
 moving. Money is integer micro-USD. Per-model earnings come from the same ledger rows as /v1/earnings/machines: which Mac earned
-a paid job is matched by the ledger, not reported, so every earnings figure here is an estimate. Read only toward Darkbloom."""
+a paid job is matched by the ledger, not reported, so every earnings figure is an estimate and never an exact one. When the
+ledger cannot say, the verdict is "unknown" or "pending", never "earned". Read only toward Darkbloom.
+
+Times: a change is stamped with the Mac's own clock (the post's `sent_at`, kept between the previous post and the arrival), not
+the arrival time. A post whose `sent_at` is not after the last accepted one is ignored (a late or repeated post). When more than
+UNCERTAIN_GAP_S passed since the previous post, or the Mac's clock is not believable, the change happened somewhere inside the
+gap: the row is marked `uncertain` and its verdict is "unknown"."""
 import datetime as dt
 import json
 import sqlite3
@@ -26,6 +32,11 @@ MAX_ROWS = 500
 MAX_MODELS = 16
 DAY_S = 86400
 SHORT_H, LONG_H = 6, 24              # the two windows around a change
+UNCERTAIN_GAP_S = 300                # more than this between two posts: when a change in between happened is not known
+CLOCK_SKEW_S = 600                   # a post time this far ahead of its arrival is not believed
+LATE_S = 3600                        # nor one this far behind it (a retried post is a few minutes late, not an hour)
+OP_DROP_GRACE_S = 180                # an operation with no id and no start time may drop out of a post this long without being over
+CHUNK = 150                          # intervals per earnings query (3 or 4 variables each, SQLite allows 999 on old builds)
 ACTIVE_PHASES = ("active", "transitioning", "recovering")   # Autopilot is in control: a residency change may be its doing
 UP_STATES = ("serving", "idle", "loading")                  # the provider is writing its state file
 OK_RESULTS = ("succeeded", "success", "ok", "done", "completed", "complete", "loaded", "unloaded")
@@ -36,19 +47,30 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS autopilot_journal (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, at REAL NOT NULL,"
     " kind TEXT NOT NULL, op_key TEXT, op_kind TEXT, reason TEXT, phase_from TEXT, phase_to TEXT,"
     " from_models TEXT NOT NULL DEFAULT '[]', to_models TEXT NOT NULL DEFAULT '[]', loaded TEXT NOT NULL DEFAULT '[]',"
-    " unloaded TEXT NOT NULL DEFAULT '[]', result TEXT, started_at REAL, finished_at REAL)",
+    " unloaded TEXT NOT NULL DEFAULT '[]', result TEXT, started_at REAL, finished_at REAL, uncertain INTEGER NOT NULL DEFAULT 0)",
     "CREATE UNIQUE INDEX IF NOT EXISTS autopilot_journal_op ON autopilot_journal (machine_id, op_key)",
     "CREATE INDEX IF NOT EXISTS autopilot_journal_mac ON autopilot_journal (machine_id, at)",
     "CREATE TABLE IF NOT EXISTS autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
-    " boot TEXT, op_key TEXT, pruned_at REAL)",
+    " boot TEXT, op_key TEXT, pruned_at REAL, sent_at REAL, gone_at REAL)",
+)
+MIGRATIONS = (   # columns a table made by an earlier version lacks: (table, column, definition)
+    ("autopilot_journal", "uncertain", "uncertain INTEGER NOT NULL DEFAULT 0"),
+    ("autopilot_last", "sent_at", "sent_at REAL"),
+    ("autopilot_last", "gone_at", "gone_at REAL"),
 )
 COLS = ("id", "machine_id", "at", "kind", "op_key", "op_kind", "reason", "phase_from", "phase_to", "from_models", "to_models",
-        "loaded", "unloaded", "result", "started_at", "finished_at")
+        "loaded", "unloaded", "result", "started_at", "finished_at", "uncertain")
 
 
 def _ready(db):
     for s in SCHEMA:
         db.execute(s)
+    for table, col, ddl in MIGRATIONS:
+        if col not in {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}:
+            db.execute("ALTER TABLE %s ADD COLUMN %s" % (table, ddl))
+
+
+ready = _ready   # for the server, which makes the tables on the shared connection before a read-only connection reads them
 
 
 def _strs(v):
@@ -77,6 +99,15 @@ def _load(v):
     return out if isinstance(out, list) else []
 
 
+def _load_res(v):
+    """The resident list kept last time, or None when none was known ("null")."""
+    try:
+        out = json.loads(v) if v else None
+    except ValueError:
+        out = None
+    return out if isinstance(out, list) else None
+
+
 def is_success(result):
     return isinstance(result, str) and result.strip().lower() in OK_RESULTS
 
@@ -97,8 +128,9 @@ def _op_key(op, started, kind, last_key):
 
 
 def record(db, machine_id, snap, now):
-    """Fold one status post into the journal. Does nothing for a post without an Autopilot block or from a provider that is not
-    writing its state file (its Autopilot figures would be old). Never raises for a malformed block."""
+    """Fold one status post into the journal. Does nothing for a post without an Autopilot block, from a provider that is not
+    writing its state file (its Autopilot figures would be old) or that is not newer than the last one taken. Never raises for a
+    malformed block."""
     dbk = (snap or {}).get("darkbloom") if isinstance(snap, dict) else None
     ap = dbk.get("autopilot") if isinstance(dbk, dict) else None
     if not isinstance(ap, dict) or dbk.get("state") not in UP_STATES:
@@ -107,51 +139,89 @@ def record(db, machine_id, snap, now):
     phase = ap.get("phase") if isinstance(ap.get("phase"), str) and ap.get("phase") else None
     if phase is None and ap.get("enrolled") is None:   # an older client, or a Darkbloom with no Autopilot state: nothing to journal
         return
-    known = ap.get("enabled") is not None   # autopilot_state was in the file: its resident list means something
-    resident = sorted(set(_strs(ap.get("resident"))))
+    # None: the post did not carry the resident list (autopilot_state or its resident_models missing). That is unknown, not
+    # "nothing is loaded": the last known list stays and no change is written.
+    resident = sorted(set(_strs(ap.get("resident")))) if isinstance(ap.get("resident"), list) else None
     boot = dbk.get("started_at") if isinstance(dbk.get("started_at"), str) else None
-    last = db.execute("SELECT phase, resident, boot, op_key, pruned_at FROM autopilot_last WHERE machine_id = ?", (machine_id,)).fetchone()
-    last_phase, last_res, last_boot, last_key, pruned = (last[0], _load(last[1]), last[2], last[3], last[4]) if last else (None,) * 5
+    last = db.execute("SELECT phase, resident, boot, op_key, pruned_at, sent_at, seen_at, gone_at FROM autopilot_last WHERE machine_id = ?",
+                      (machine_id,)).fetchone()
+    last_phase, last_res, last_boot, last_key, pruned, last_sent, last_seen, gone_at = (
+        (last[0], _load_res(last[1]), last[2], last[3], last[4], last[5], last[6], last[7]) if last else (None,) * 8)
+    sent = _epoch(snap.get("sent_at"))
+    if sent is not None and last_sent is not None and sent <= last_sent and last_sent - sent < LATE_S:
+        return   # a late or repeated post: an older picture than the one already taken
+    prev = last_sent if last_sent is not None else last_seen
+    skewed = sent is not None and not now - LATE_S <= sent <= now + CLOCK_SKEW_S   # a clock that cannot be believed
+    t = now if sent is None or skewed else min(sent, now)
+    if prev is not None:
+        t = max(t, prev)   # never before the previous post
+    uncertain = skewed or (prev is not None and t - prev > UNCERTAIN_GAP_S)
     try:
         if phase and phase != last_phase and not (last_phase is None and phase == "off"):
             db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, phase_from, phase_to) VALUES (?,?,?,?,?)",
-                       (machine_id, now, "phase", last_phase, phase))
+                       (machine_id, t, "phase", last_phase, phase))
         op = ap.get("operation") if isinstance(ap.get("operation"), dict) else None
-        key = _upsert_op(db, machine_id, op, now, last_key) if op else None
-        closed = last_key if last_key and last_key != key else None
+        key = closed = held = None
+        closing = t
+        keep, gone_next = None, None
+        if op:
+            kind = op.get("kind") if isinstance(op.get("kind"), str) else None
+            started = _epoch(op.get("started_at"))
+            key = _op_key(op, started, kind, last_key) or "seen:%s|%d" % (kind or "", int(t))
+            keep = key
+            closed = last_key if last_key and last_key != key else None
+        elif last_key:
+            if last_key.startswith("seen:"):   # no id, no start time: it may only have dropped out of this one post
+                gone_next = gone_at if gone_at is not None else t
+                if t - gone_next < OP_DROP_GRACE_S:
+                    keep = held = last_key
+                else:
+                    closed, closing, gone_next = last_key, gone_next, None
+            else:
+                closed = last_key
+        # an operation row takes a residency change only while it was open before this post (or is new in it)
+        open_before = {}
+        for k in {key, last_key} - {None}:
+            row = db.execute("SELECT finished_at FROM autopilot_journal WHERE machine_id = ? AND op_key = ?", (machine_id, k)).fetchone()
+            open_before[k] = row is None or row[0] is None
+        if op:
+            _upsert_op(db, machine_id, op, key, t)
         if closed:   # the operation is gone: it ended since the last post and the post did not show its end
-            db.execute("UPDATE autopilot_journal SET finished_at = COALESCE(finished_at, ?) WHERE machine_id = ? AND op_key = ?",
-                       (now, machine_id, closed))
-        if known and last and boot == last_boot and set(resident) != set(last_res) and (
+            db.execute("UPDATE autopilot_journal SET uncertain = CASE WHEN finished_at IS NULL AND ? THEN 1 ELSE uncertain END,"
+                       " finished_at = COALESCE(finished_at, ?) WHERE machine_id = ? AND op_key = ?",
+                       (1 if uncertain else 0, closing, machine_id, closed))
+        if resident is not None and last_res is not None and boot == last_boot and set(resident) != set(last_res) and (
                 ap.get("active") is True or phase in ACTIVE_PHASES or last_phase in ACTIVE_PHASES):
             loaded, unloaded = sorted(set(resident) - set(last_res)), sorted(set(last_res) - set(resident))
-            target = key or closed
+            target = key or closed or held
             row = db.execute("SELECT loaded, unloaded FROM autopilot_journal WHERE machine_id = ? AND op_key = ?",
-                             (machine_id, target)).fetchone() if target else None
-            if row:   # an operation was seen with the change: the change belongs to its row
+                             (machine_id, target)).fetchone() if target and open_before.get(target) else None
+            if row:   # an unfinished operation was seen with the change: the change belongs to its row
                 db.execute("UPDATE autopilot_journal SET loaded = ?, unloaded = ? WHERE machine_id = ? AND op_key = ?",
                            (_j(sorted(set(_load(row[0])) | set(loaded))), _j(sorted(set(_load(row[1])) | set(unloaded))), machine_id, target))
             else:
-                db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, loaded, unloaded) VALUES (?,?,?,?,?)",
-                           (machine_id, now, "residency", _j(loaded), _j(unloaded)))
+                db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, loaded, unloaded, uncertain) VALUES (?,?,?,?,?,?)",
+                           (machine_id, t, "residency", _j(loaded), _j(unloaded), 1 if uncertain else 0))
         if pruned is None or now - pruned >= PRUNE_EVERY_S:
             db.execute("DELETE FROM autopilot_journal WHERE machine_id = ? AND at < ?", (machine_id, now - KEEP_S))
             pruned = now
-        db.execute("INSERT INTO autopilot_last (machine_id, seen_at, phase, resident, boot, op_key, pruned_at) VALUES (?,?,?,?,?,?,?)"
+        db.execute("INSERT INTO autopilot_last (machine_id, seen_at, phase, resident, boot, op_key, pruned_at, sent_at, gone_at)"
+                   " VALUES (?,?,?,?,?,?,?,?,?)"
                    " ON CONFLICT(machine_id) DO UPDATE SET seen_at = excluded.seen_at, phase = excluded.phase,"
-                   " resident = excluded.resident, boot = excluded.boot, op_key = excluded.op_key, pruned_at = excluded.pruned_at",
-                   (machine_id, now, phase or last_phase, _j(resident if known else last_res), boot, key, pruned))
+                   " resident = excluded.resident, boot = excluded.boot, op_key = excluded.op_key, pruned_at = excluded.pruned_at,"
+                   " sent_at = excluded.sent_at, gone_at = excluded.gone_at",
+                   (machine_id, now, phase or last_phase, _j(resident if resident is not None else last_res), boot, keep, pruned,
+                    last_sent if sent is None or skewed else sent, gone_next))
         db.commit()
     except Exception:
         db.rollback()
         raise
 
 
-def _upsert_op(db, machine_id, op, now, last_key):
-    """Insert the operation's row, or update it when an earlier post already had it. Returns its key."""
+def _upsert_op(db, machine_id, op, key, t):
+    """Insert the operation's row, or update it when an earlier post already had it."""
     kind = op.get("kind") if isinstance(op.get("kind"), str) else None
     started, finished = _epoch(op.get("started_at")), _epoch(op.get("finished_at"))
-    key = _op_key(op, started, kind, last_key) or "seen:%s|%d" % (kind or "", int(now))
     result = op.get("result") if isinstance(op.get("result"), str) else None
     reason = op.get("reason") if isinstance(op.get("reason"), str) else None
     frm, to = _strs(op.get("from")), _strs(op.get("to"))
@@ -165,9 +235,8 @@ def _upsert_op(db, machine_id, op, now, last_key):
     else:
         db.execute("INSERT INTO autopilot_journal (machine_id, at, kind, op_key, op_kind, reason, from_models, to_models, result,"
                    " started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                   (machine_id, started if started is not None else now, "operation", key, kind, reason, _j(frm), _j(to), result,
+                   (machine_id, started if started is not None else t, "operation", key, kind, reason, _j(frm), _j(to), result,
                     started, finished))
-    return key
 
 
 # ---- reading --------------------------------------------------------------------------------------------------------------
@@ -176,6 +245,7 @@ def _row(r):
     d = dict(zip(COLS, r))
     for k in ("from_models", "to_models", "loaded", "unloaded"):
         d[k] = _load(d[k])
+    d["uncertain"] = bool(d.get("uncertain"))
     return d
 
 
@@ -195,28 +265,55 @@ def change_of(row):
     return when, new, old
 
 
-def _window(db, mid, lo, hi):
-    """Inference earnings of one Mac in [lo, hi). Base and Sandbox pay do not depend on the model, so they are left out."""
-    return db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
-                      " AND ts >= ? AND ts < ? AND COALESCE(kind, '') NOT IN ('base', 'sandbox')", (mid, lo, hi)).fetchone()[0]
+def _window_sums(db, mid, specs):
+    """{position: inference micro-USD this Mac earned in [lo, hi)} for specs [(lo, hi)], in one query per CHUNK intervals. Base and
+    Sandbox pay do not depend on the model, so they are left out. A Mac's earnings are the rows the ledger matched to it (the
+    owner, else the uploader)."""
+    out = {}
+    specs = [(i,) + s for i, s in enumerate(specs) if s[1] > s[0]]
+    for i in range(0, len(specs), CHUNK):
+        part = specs[i:i + CHUNK]
+        args = [x for s in part for x in s]
+        for k, v in db.execute(
+                "WITH w(k, lo, hi) AS (VALUES " + ",".join(["(?,?,?)"] * len(part)) + ") SELECT w.k, COALESCE(SUM(e.micro_usd), 0)"
+                " FROM w LEFT JOIN earnings e ON e.ts >= w.lo AND e.ts < w.hi AND COALESCE(e.owner_machine, e.source_machine) = ?"
+                " AND COALESCE(e.kind, '') NOT IN ('base', 'sandbox') GROUP BY w.k", args + [mid]):
+            out[k] = v
+    return out
 
 
-def _model_earned(db, mid, models, lo, hi):
-    """What `models` earned on this Mac in [lo, hi): one query per model (a Mac holds a handful)."""
-    if hi <= lo:
-        return 0
-    return sum(db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
-                          " AND ts >= ? AND ts < ? AND model = ?", (mid, lo, hi, m)).fetchone()[0] for m in models)
+def _model_sums(db, mid, specs):
+    """{position: (credited, unattributed)} micro-USD of one model in [lo, hi) for specs [(model, lo, hi)]. Credited counts only the
+    rows the ledger says this Mac owns; a row with no owner that this Mac uploaded is only "unattributed" (it may be this Mac's, so
+    a zero credit then is not a finding), and a row of another Mac counts for nothing."""
+    out = {}
+    specs = [(i,) + s for i, s in enumerate(specs) if s[2] > s[1]]
+    for i in range(0, len(specs), CHUNK):
+        part = specs[i:i + CHUNK]
+        args = [x for s in part for x in s]
+        for k, cred, una in db.execute(
+                "WITH w(k, model, lo, hi) AS (VALUES " + ",".join(["(?,?,?,?)"] * len(part)) + ") SELECT w.k,"
+                " COALESCE(SUM(CASE WHEN e.owner_machine = ? THEN e.micro_usd END), 0),"
+                " COALESCE(SUM(CASE WHEN e.owner_machine IS NULL THEN e.micro_usd END), 0)"
+                " FROM w LEFT JOIN earnings e ON e.model = w.model AND e.ts >= w.lo AND e.ts < w.hi"
+                " AND (e.owner_machine = ? OR (e.owner_machine IS NULL AND e.source_machine = ?)) GROUP BY w.k", args + [mid, mid, mid]):
+            out[k] = (cred, una)
+    return out
 
 
-def _data(db):
-    """(latest earnings ts, {Macs that have any earnings row}); (None, set()) when the earnings table does not exist yet."""
+def _data(db, mids=()):
+    """(latest earnings ts, {Mac: its latest earnings ts}) for the Macs that have any earnings row; (None, {}) when the earnings
+    table does not exist yet. The latest ts is how far the ledger's archive reaches: a window that ends later is not over."""
     try:
         through = db.execute("SELECT MAX(ts) FROM earnings").fetchone()[0]
-        macs = {r[0] for r in db.execute("SELECT DISTINCT COALESCE(earnings.owner_machine, earnings.source_machine) FROM earnings")}
+        latest = {}
+        for mid in mids:
+            r = db.execute("SELECT ts FROM earnings WHERE COALESCE(owner_machine, source_machine) = ? ORDER BY ts DESC LIMIT 1", (mid,)).fetchone()
+            if r:
+                latest[mid] = r[0]
     except sqlite3.OperationalError:
-        return None, set()
-    return through, macs
+        return None, {}
+    return through, latest
 
 
 def _rate(net, chip, models):
@@ -227,65 +324,90 @@ def _rate(net, chip, models):
 
 
 def check(db, mid, rows, now, data=None, net=None, chip=None):
-    """{journal row id: earnings check} for the rows of one Mac (any order). A row with no model change has no entry.
+    """{journal row id: earnings check} for the rows of one Mac (any order). A row with no model change has no entry. Every
+    figure is an estimate (`estimated` is always true).
 
     - new_models: what each newly loaded model earned on this Mac while it stayed resident (from the change until a later
-      row unloaded it, else now), counting only the paid jobs the ledger credited to this Mac.
+      row unloaded it, else now), counting only the paid jobs the ledger says this Mac owns (a job with no owner is never
+      credited to it: `unattributed_micro` shows what that was).
     - windows: the Mac's inference earnings the 6 and 24 hours after the change against the same time before it. A window is
-      over once the whole span has passed.
+      over (`over`) only when the clock has passed its end AND the earnings archive reaches its end; until then it is
+      `pending`.
     - expect: Darkbloom's network median micro-USD a day on this Mac's chip for the unloaded and for the loaded models,
       as the advice reads them now.
     - verdict: "earned" (the new models earned more than 0 while resident), "too early" (nothing yet, and the short window is
       not over while they are still resident), "unknown" (the ledger has no earnings for this Mac, or none yet covering the
-      window) or "nothing yet" (the window is over and they earned nothing). A change that only unloaded models has no new
-      model to credit: its verdict reads the Mac's own earnings in the short window after it ("mac" basis)."""
-    through, macs = data if data is not None else _data(db)
+      window, or part of what the model earned is not matched to a Mac, or the change time is not known) or "nothing yet"
+      (the window is over and they earned nothing). A change that only unloaded models has no new model to credit: its verdict
+      reads the Mac's own earnings in the short window after it against the same time before it (`basis` "mac"): more is
+      "earned", the same or less "nothing yet". That is a comparison of two stretches of time, not proof that the unload paid."""
+    through, latest = data if data is not None else _data(db, [mid])
+    have = mid in latest and through is not None
     changes = []
     for r in sorted(rows, key=lambda x: (x["at"], x["id"])):
         when, new, old = change_of(r)
         if when is not None and (new or old):
-            changes.append((r["id"], when, new, old))
-    out = {}
-    for rid, when, new, old in changes:
-        end = {}
+            changes.append((r["id"], when, new, old, bool(r.get("uncertain"))))
+    if not changes:
+        return {}
+    ends, wpos, mpos = {}, {}, {}
+    wspecs, mspecs = [], []
+    for rid, when, new, _old, _unc in changes:
         for m in new:   # resident until a later change unloaded it
-            end[m] = min((w for _i, w, _n, o in changes if w > when and m in o), default=now)
-            end[m] = min(end[m], now)
-        wins = {}
+            ends[rid, m] = min(min((w for _i, w, _n, o, _u in changes if w > when and m in o), default=now), now)
+            mpos[rid, m] = len(mspecs)
+            mspecs.append((m, when, ends[rid, m]))
         for h in (SHORT_H, LONG_H):
             span = h * 3600
-            over = now >= when + span
-            row = {"hours": h, "over": over, "before_micro": None, "after_micro": None, "delta_micro": None}
-            if mid in macs:
-                try:
-                    row["before_micro"] = _window(db, mid, when - span, when)
-                    row["after_micro"] = _window(db, mid, when, min(when + span, now))
-                    row["delta_micro"] = row["after_micro"] - row["before_micro"]
-                except sqlite3.OperationalError:
-                    pass
+            wpos[rid, h, "before"] = len(wspecs)
+            wspecs.append((when - span, when))
+            wpos[rid, h, "after"] = len(wspecs)
+            wspecs.append((when, min(when + span, now)))
+    wsum = _window_sums(db, mid, wspecs) if have and wspecs else {}
+    msum = _model_sums(db, mid, mspecs) if have and mspecs else {}
+    out = {}
+    for rid, when, new, old, unc in changes:
+        wins = {}
+        for h in (SHORT_H, LONG_H):
+            end_w = when + h * 3600
+            over = now >= end_w and have and through >= end_w
+            row = {"hours": h, "over": over, "pending": not over, "before_micro": None, "after_micro": None, "delta_micro": None}
+            if have:
+                row["before_micro"] = wsum.get(wpos[rid, h, "before"], 0)
+                row["after_micro"] = wsum.get(wpos[rid, h, "after"], 0)
+                row["delta_micro"] = row["after_micro"] - row["before_micro"]
             wins["%dh" % h] = row
         per = []
-        try:
-            for m in new:
-                per.append({"model": m, "resident_until": end[m], "earned_micro": _model_earned(db, mid, [m], when, end[m])}
-                           if mid in macs else {"model": m, "resident_until": end[m], "earned_micro": None})
-        except sqlite3.OperationalError:
-            per = [{"model": m, "resident_until": end[m], "earned_micro": None} for m in new]
+        for m in new:
+            end = ends[rid, m]
+            cred, una = msum.get(mpos[rid, m], (0, 0))
+            per.append({"model": m, "resident_until": end, "earned_micro": cred if have else None,
+                        "unattributed_micro": una if have else None})
         basis = "model" if new else "mac"
-        have = mid in macs and through is not None
-        earned = sum(p["earned_micro"] or 0 for p in per) if basis == "model" else (wins["%dh" % SHORT_H]["after_micro"] or 0)
-        still = basis == "mac" or any(end[m] >= now for m in new)
-        window_end = when + SHORT_H * 3600 if basis == "mac" else min(when + SHORT_H * 3600, max(end.values()))
-        if have and earned > 0:
-            verdict = "earned"
-        elif now < when + SHORT_H * 3600 and still:
+        earned = sum(p["earned_micro"] or 0 for p in per)
+        unattributed = sum(p["unattributed_micro"] or 0 for p in per)
+        still = basis == "mac" or any(p["resident_until"] >= now for p in per)
+        short_end = when + SHORT_H * 3600
+        window_end = short_end if basis == "mac" else min(short_end, max(p["resident_until"] for p in per))
+        if unc:   # the change happened somewhere inside a gap between two posts: no window around it can be trusted
+            verdict = "unknown"
+        elif basis == "model":
+            if have and earned > 0:
+                verdict = "earned"
+            elif now < short_end and still:
+                verdict = "too early"
+            elif not have or through < window_end or unattributed > 0:
+                verdict = "unknown"
+            else:
+                verdict = "nothing yet"
+        elif now < short_end:
             verdict = "too early"
-        elif not have or through < window_end:
+        elif not have or through < short_end:
             verdict = "unknown"
         else:
-            verdict = "nothing yet"
-        out[rid] = {"at": when, "new_models": per, "old_models": old, "basis": basis, "model_earned_micro":
-                    sum(p["earned_micro"] or 0 for p in per) if per and have else None, "windows": wins,
+            verdict = "earned" if wins["%dh" % SHORT_H]["delta_micro"] > 0 else "nothing yet"
+        out[rid] = {"at": when, "new_models": per, "old_models": old, "basis": basis, "uncertain": unc, "model_earned_micro":
+                    earned if per and have else None, "windows": wins,
                     "expect": {"old_micro_per_day": _rate(net, chip, old), "new_micro_per_day": _rate(net, chip, new),
                                "basis": "network median now, this Mac's chip"},
                     "verdict": verdict, "estimated": True}
@@ -310,20 +432,25 @@ def state_of(snap, at, now):
     enrolled = ap.get("enrolled") if isinstance(ap.get("enrolled"), bool) else ap.get("enabled") if isinstance(ap.get("enabled"), bool) else None
     return {"posted": at is not None, "age_s": None if at is None else max(0, int(now - at)), "enrolled": enrolled,
             "phase": ap.get("phase"), "paused": ap.get("paused"), "active": ap.get("active"), "observe_only": ap.get("observe_only"),
-            "resident": _strs(ap.get("resident")), "selected": _strs(ap.get("selected")), "selected_n": ap.get("selected_n"),
+            "resident": _strs(ap.get("resident")) if isinstance(ap.get("resident"), list) else None, "selected_n": ap.get("selected_n"),
             "operation": ap.get("operation") if isinstance(ap.get("operation"), dict) else None,
             "downloads": dl if isinstance(dl, bool) else None, "downloads_default": dl is None and enrolled is True}
 
 
 def _summary(rows, checks, now):
+    """Counts for the page. A change counts as judged only once its 6 hour window is over (the clock is past it and the earnings
+    archive reaches it); only a model change judged "earned" counts as earned. A change that only unloaded a model is compared
+    on the Mac's total earnings, which proves nothing about the unload, so it is left out of earned_*."""
     out = {}
     for label, days in (("7d", 7), ("30d", 30)):
         cut = now - days * DAY_S
         mine = [r for r in rows if r["kind"] in ("operation", "residency") and r["at"] >= cut]
+        judged = [r for r in mine if (checks.get(r["id"]) or {}).get("windows", {}).get("%dh" % SHORT_H, {}).get("over")]
         out["changes_" + label] = len(mine)
-        out["earned_" + label] = sum(1 for r in mine if (checks.get(r["id"]) or {}).get("verdict") == "earned")
+        out["judged_" + label] = len(judged)
+        out["earned_" + label] = sum(1 for r in judged if checks[r["id"]]["basis"] == "model" and checks[r["id"]]["verdict"] == "earned")
     deltas = [c["windows"]["%dh" % LONG_H]["delta_micro"] for r in rows if r["at"] >= now - 30 * DAY_S
-              for c in [checks.get(r["id"])] if c and c["windows"]["%dh" % LONG_H]["over"]
+              for c in [checks.get(r["id"])] if c and not c["uncertain"] and c["windows"]["%dh" % LONG_H]["over"]
               and c["windows"]["%dh" % LONG_H]["delta_micro"] is not None]
     out["measured_30d"] = len(deltas)
     out["rate_change_micro_per_day"] = round(sum(deltas) / len(deltas)) if deltas else None   # a 24 h window is one day
@@ -331,34 +458,49 @@ def _summary(rows, checks, now):
 
 
 def view(db, now, ids, names=None, mac=None, days=30):
-    """GET /v1/autopilot/journal: {"at", "days", "machines": [state + summary per Mac], "journal": [rows, newest first]}. Each
-    journal row of a model change carries its earnings check. `ids`: the Macs to list; `mac` limits to one."""
-    _ready(db)
+    """GET /v1/autopilot/journal: {"at", "days", "truncated", "total", "machines": [state + summary per Mac], "journal": [rows,
+    newest first]}. Each journal row of a model change carries its earnings check. `ids`: the Macs to list; `mac` limits to one.
+    At most MAX_ROWS rows per Mac are read; when a Mac has more, `truncated` is true and `total` says how many there are.
+    `db` may be a read-only connection of its own: nothing here writes, and the server makes the tables first (`ready`)."""
     days = max(1, min(int(days), KEEP_S // DAY_S))
     snaps = _snapshots(db)
-    data = _data(db)
     try:
         net = NET.snapshot(db, now)
     except sqlite3.Error:
         net = None
     machines, journal = [], []
-    for mid in sorted(set(ids)) if mac is None else [mac]:
+    total = 0
+    cut = now - max(days, 30) * DAY_S
+    mids = sorted(set(ids)) if mac is None else [mac]
+    data = _data(db, mids)
+    for mid in mids:
         at, snap = snaps.get(mid, (None, None))
-        rows = [_row(r) for r in db.execute("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models, to_models, loaded, unloaded,"
-                                            " result, started_at, finished_at FROM autopilot_journal WHERE machine_id = ? AND at >= ?"
-                                            " ORDER BY at DESC, id DESC LIMIT ?",
-                                            (mid, now - max(days, 30) * DAY_S, MAX_ROWS))]
+        try:
+            rows = [_row(r) for r in db.execute("SELECT " + ", ".join(COLS) + " FROM autopilot_journal WHERE machine_id = ? AND at >= ?"
+                                                " ORDER BY at DESC, id DESC LIMIT ?", (mid, cut, MAX_ROWS))]
+            count = db.execute("SELECT COUNT(*) FROM autopilot_journal WHERE machine_id = ? AND at >= ?", (mid, cut)).fetchone()[0]
+        except sqlite3.OperationalError:
+            rows, count = [], 0
+        total += count
         chip = ADV.chip_of(snap, ADV.described_for(db, mid))
-        checks = check(db, mid, rows, now, data, net, chip)
+        try:
+            checks = check(db, mid, rows, now, data, net, chip)
+        except sqlite3.OperationalError:   # an earnings table that lacks a column
+            checks = check(db, mid, rows, now, (None, {}), net, chip)
         for r in rows:
             r["check"] = checks.get(r["id"])
             r.pop("op_key", None)
         state = state_of(snap, at, now)
-        state.update({"machine_id": mid, "name": (names or {}).get(mid) or mid, "summary": _summary(rows, checks, now)})
+        state.update({"machine_id": mid, "name": (names or {}).get(mid) or mid, "summary": _summary(rows, checks, now),
+                      "truncated": count > len(rows), "total": count})
         machines.append(state)
         journal += [r for r in rows if r["at"] >= now - days * DAY_S]
     journal.sort(key=lambda r: (r["at"], r["id"]), reverse=True)
-    return {"at": now, "days": days, "machines": machines, "journal": journal,
-            "basis": "Earnings are estimates: the ledger matches each paid job to the Mac that served it. Only inference jobs are"
-                     " compared (base and Sandbox pay do not depend on the model). Windows are 6 and 24 hours; changes close"
-                     " together share their windows. Network medians are Darkbloom's figures now, for this Mac's chip."}
+    return {"at": now, "days": days, "truncated": any(m["truncated"] for m in machines), "total": total, "machines": machines,
+            "journal": journal,
+            "basis": "Every earnings figure here is an estimate: the ledger matches each paid job to the Mac that served it. Only"
+                     " inference jobs are compared (base and Sandbox pay do not depend on the model). Windows are 6 and 24 hours."
+                     " A window is pending until its time has passed and the earnings archive reaches it. A verdict is unknown"
+                     " when the ledger has no earnings for the Mac or the window, when some earnings are not matched to a Mac, or"
+                     " when the change happened in a gap between two status posts. Network medians are Darkbloom's figures now,"
+                     " for this Mac's chip."}

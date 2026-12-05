@@ -103,15 +103,52 @@ def _first(d, keys):
     return None
 
 
+ISO_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?")
+
+
+def _iso_epoch(v):
+    """Epoch seconds from an ISO 8601 string that names its zone (Z or an offset), or None. Python 3.9's fromisoformat takes only
+    3 or 6 fraction digits, so the fraction is cut or padded to 6 here (Darkbloom writes nanoseconds). A time with no zone is
+    not read: it would be taken as this Mac's local time, which is not what Darkbloom meant."""
+    m = ISO_TIME.fullmatch(v.strip()[:64]) if isinstance(v, str) else None
+    if not m or not m.group(4):
+        return None
+    zone = "+00:00" if m.group(4) == "Z" else (m.group(4) if ":" in m.group(4) else m.group(4)[:3] + ":" + m.group(4)[3:])
+    frac = "." + m.group(3).ljust(6, "0")[:6] if m.group(3) else ""
+    try:
+        return dt.datetime.fromisoformat(m.group(1) + "T" + m.group(2) + frac + zone).timestamp()
+    except ValueError:
+        return None
+
+
 def _when(v):
-    """ISO time from epoch seconds or milliseconds or an ISO string, or None."""
+    """ISO time from epoch seconds or milliseconds or an ISO string with a zone, or None."""
     e = _epoch(v)
-    if e is None and isinstance(v, str):
-        try:
-            e = dt.datetime.fromisoformat(v.strip().replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            e = None
+    if e is None:
+        e = _iso_epoch(v)
     return None if e is None else P.utc_iso(e)
+
+
+TOKEN = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def _token(v):
+    """A short lower-case word (reason, result), None when absent, "other" for anything else: no free text, no path, goes out."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    v = v.strip().lower()
+    return v if TOKEN.fullmatch(v) else "other"
+
+
+def _op_id(v):
+    """The operation's own id as a short string; a number is kept (as text) too."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        v = int(v) if v.is_integer() else v
+    return _s(str(v) if isinstance(v, (int, float)) else v, 80)
 
 
 def _op_names(v):
@@ -130,8 +167,10 @@ def _model_ids(v):
 def autopilot_part(d):
     """Darkbloom's own Autopilot, from daemon-state.json: only the fields named here, never a hash, path or key. Every field
     is None or empty when the file lacks it. phase: autopilot_phase (off, waiting, shadow, active, transitioning, recovering,
-    paused); enrolled: consent_enabled; selected / resident: model ids (selected_n is how many the set holds); operation:
-    the current autopilot_operation (id, kind, reason, from, to, result, started_at, finished_at) or None."""
+    paused); enrolled: consent_enabled; resident: model ids, or None when the file does not say (None is unknown, [] is
+    nothing loaded); selected_n: how many models Autopilot may use (the list itself is not sent); operation: the current
+    autopilot_operation (id, kind, reason, from, to, result, started_at, finished_at) or None. reason and result are short
+    lower-case words ([a-z0-9_-], up to 40) or "other"."""
     ap = _dict(d.get("autopilot_state"))
     flags = {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused", "active", "observe_only")}
     enrolled = ap.get("consent_enabled")
@@ -139,12 +178,12 @@ def autopilot_part(d):
     op = d.get("autopilot_operation")
     out = dict(flags, enrolled=enrolled if isinstance(enrolled, bool) else None,
                phase=_s(d.get("autopilot_phase"), 40),
-               selected=_model_ids(sel), selected_n=len(sel) if isinstance(sel, list) else None,
-               resident=_model_ids(ap.get("resident_models")), operation=None)
+               selected_n=len(sel) if isinstance(sel, list) else None,
+               resident=_model_ids(ap.get("resident_models")) if isinstance(ap.get("resident_models"), list) else None, operation=None)
     if isinstance(op, dict):
-        out["operation"] = {"id": _s(_first(op, OP_ID), 80), "kind": _s(_first(op, OP_KIND), 40), "reason": _s(op.get("reason"), 40),
+        out["operation"] = {"id": _op_id(_first(op, OP_ID)), "kind": _s(_first(op, OP_KIND), 40), "reason": _token(op.get("reason")),
                             "from": _op_names(_first(op, OP_FROM)), "to": _op_names(_first(op, OP_TO)),
-                            "result": _s(_first(op, OP_RESULT), 40), "started_at": _when(_first(op, OP_START)),
+                            "result": _token(_first(op, OP_RESULT)), "started_at": _when(_first(op, OP_START)),
                             "finished_at": _when(_first(op, OP_END))}
     return out
 

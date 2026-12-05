@@ -4,11 +4,14 @@ import bloom_web as WEB
 
 BODY = """<main><h1>Autopilot</h1>
 <p class="meta">Once a Mac is enrolled, Darkbloom's Autopilot, not the ledger, decides which models it loads. This page only records
-each change it makes and whether the model it loaded earned anything on that Mac. Nothing here changes a Mac.</p>
+each change it makes and whether the model it loaded earned anything on that Mac. Every earnings figure is an estimate. A verdict
+is Unknown when the ledger cannot say (no earnings for the Mac or the window yet, jobs not matched to a Mac, or a change that
+happened in a gap between two status posts) and Too early while its first 6 hours are not over. Nothing here changes a Mac.</p>
 <div class="picker"><label for="days">Show the last</label>
 <select id="days"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="90">90 days</option>
 <option value="400">400 days</option></select></div>
 <p id="err" class="bl-err" role="alert"></p>
+<p id="cut" class="note" hidden></p>
 <div id="macs"></div>
 <p id="none" class="note" hidden>No Macs yet.</p>
 <p id="basis" class="meta"></p></main>"""
@@ -26,7 +29,7 @@ function stateLines(m){
   var dl = m.downloads === true ? "on" : m.downloads === false ? "off" : m.downloads_default ? "on (the default)" : "n/a";
   var phase = m.phase || (m.posted ? "n/a" : "no status yet");
   return [["Enrolled", yn(m.enrolled, "yes", "no")], ["Phase", phase], ["Paused", yn(m.paused, "yes", "no")], ["Autopilot in control", yn(m.active, "yes", m.observe_only ? "no (shadow, watching only)" : "no")],
-          ["Loaded now", m.posted ? names(m.resident) : "n/a"], ["Models Autopilot may use", m.selected_n == null ? "n/a" : String(m.selected_n)],
+          ["Loaded now", m.posted && m.resident != null ? names(m.resident) : "n/a"], ["Models Autopilot may use", m.selected_n == null ? "n/a" : String(m.selected_n)],
           ["Downloads on its behalf", dl]];
 }
 function opText(r){
@@ -36,23 +39,25 @@ function opText(r){
 }
 function what(r){
   if (r.kind === "phase") return "Phase " + (r.phase_from ? r.phase_from + " to " : "now ") + r.phase_to;
-  if (r.kind === "residency") return "Models changed between two posts (loaded: " + names(r.loaded) + "; unloaded: " + names(r.unloaded) + ")";
+  if (r.kind === "residency") return "Models changed between two posts (loaded: " + names(r.loaded) + "; unloaded: " + names(r.unloaded) + ")" + (r.uncertain ? ". The time is not known: more than a few minutes passed between the two posts" : "");
   return opText(r);
 }
 function detail(c){
   if (!c) return "";
   var bits = [];
-  c.new_models.forEach(function(p){ bits.push(p.model + " earned " + usd(p.earned_micro) + " while loaded"); });
+  if (c.basis === "mac") bits.push("Only models were unloaded, so this compares the Mac's total earnings (it does not show the unload paid)");
+  c.new_models.forEach(function(p){ bits.push(p.model + " earned about " + usd(p.earned_micro) + " while loaded" + (p.unattributed_micro ? " (and " + usd(p.unattributed_micro) + " not matched to a Mac)" : "")); });
   [c.windows["6h"], c.windows["24h"]].forEach(function(w){
     if (w.before_micro == null) return;
-    bits.push(w.hours + " h after " + usd(w.after_micro) + " vs " + usd(w.before_micro) + " before" + (w.over ? "" : " (window still open)"));
+    bits.push(w.hours + " h after " + usd(w.after_micro) + " vs " + usd(w.before_micro) + " before" + (w.over ? "" : " (pending)"));
   });
+  if (c.uncertain) bits.push("The change time is not known (a gap between two posts), so no verdict");
   var e = c.expect;
   if (e.old_micro_per_day != null || e.new_micro_per_day != null) bits.push("network median a day: old " + usd(e.old_micro_per_day) + ", new " + usd(e.new_micro_per_day));
   return bits.join(". ") + (bits.length ? "." : "");
 }
 function summaryText(s){
-  var t = s.changes_7d + " changes in 7 days, " + s.changes_30d + " in 30 days; " + s.earned_30d + " of the 30-day changes earned.";
+  var t = s.changes_7d + " changes in 7 days, " + s.changes_30d + " in 30 days; " + s.earned_30d + " of the " + s.judged_30d + " 30-day changes whose first 6 hours are over earned (estimate).";
   return t + (s.rate_change_micro_per_day == null ? " Earnings rate after vs before: n/a." : " Average change in earnings a day, 24 h after vs 24 h before: " + usd(s.rate_change_micro_per_day) + " (" + s.measured_30d + " changes).");
 }
 function panel(m, rows){
@@ -81,6 +86,9 @@ function panel(m, rows){
 function render(d){
   var box = $("macs"); box.textContent = "";
   d.machines.forEach(function(m){ box.appendChild(panel(m, d.journal.filter(function(r){ return r.machine_id === m.machine_id; }))); });
+  var cut = d.machines.filter(function(m){ return m.truncated; });
+  $("cut").hidden = !cut.length;
+  $("cut").textContent = cut.length ? "Only the newest 500 changes are listed for " + cut.map(function(m){ return m.name + " (" + m.total + " recorded)"; }).join(", ") + ", so its counts are incomplete." : "";
   $("none").hidden = d.machines.length > 0; $("basis").textContent = d.basis || ""; $("err").textContent = "";
 }
 function load(){

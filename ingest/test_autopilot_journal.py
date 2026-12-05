@@ -3,6 +3,7 @@ verdicts, the API and the page. Fake data only."""
 import json
 import sqlite3
 import sys
+import time
 from pathlib import Path
 
 import bloom_accounting_index as AX
@@ -27,11 +28,18 @@ def db():
     return c
 
 
-def snap(phase="active", resident=("m1",), op=None, boot="2026-11-01T00:00:00Z", **ap):
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def snap(phase="active", resident=("m1",), op=None, boot="2026-11-01T00:00:00Z", sent=None, **ap):
     a = {"enabled": True, "enrolled": True, "paused": False, "active": phase == "active", "observe_only": False,
-         "phase": phase, "resident": list(resident), "selected": ["m1", "m2"], "selected_n": 2, "operation": op}
+         "phase": phase, "resident": None if resident is None else list(resident), "selected_n": 2, "operation": op}
     a.update(ap)
-    return {"darkbloom": {"state": "serving", "started_at": boot, "autopilot": a}}
+    out = {"darkbloom": {"state": "serving", "started_at": boot, "autopilot": a}}
+    if sent is not None:
+        out["sent_at"] = iso(sent)
+    return out
 
 
 def op(**k):
@@ -42,8 +50,7 @@ def op(**k):
 
 
 def rows(c):
-    return [J._row(r) for r in c.execute("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models,"
-                                                  " to_models, loaded, unloaded, result, started_at, finished_at FROM autopilot_journal ORDER BY id")]
+    return [J._row(r) for r in c.execute("SELECT " + ", ".join(J.COLS) + " FROM autopilot_journal ORDER BY id")]
 
 
 def earn(c, ts, micro, model="m2", mac=MID, kind="inference", n=[0]):
@@ -72,7 +79,7 @@ def test_client_allowlist_drops_unknown_keys_and_hashes():
 
 def test_client_missing_or_partial_fields():
     ap = CL.autopilot_part({})
-    assert ap["phase"] is None and ap["enrolled"] is None and ap["operation"] is None and ap["resident"] == [] and ap["selected_n"] is None
+    assert ap["phase"] is None and ap["enrolled"] is None and ap["operation"] is None and ap["resident"] is None and ap["selected_n"] is None
     ap = CL.autopilot_part({"autopilot_phase": 7, "autopilot_state": "junk", "autopilot_operation": {"kind": "load"}})
     assert ap["phase"] is None and ap["operation"]["kind"] == "load" and ap["operation"]["to"] == [] and ap["operation"]["started_at"] is None
 
@@ -90,6 +97,7 @@ def test_server_spec_refilters_the_block():
 def test_never_enrolled_or_missing_block_writes_nothing():
     c = db()
     J.record(c, MID, {"darkbloom": {"state": "serving"}}, T0)
+    J.record(c, MID, {"darkbloom": {"state": "serving", "autopilot": {"resident": ["m1"], "selected_n": 2}}}, T0 + 60)   # no phase, no enrolled
     J.record(c, MID, {"darkbloom": {"state": "serving", "autopilot": {"phase": None, "enrolled": None, "resident": []}}}, T0)
     J.record(c, MID, {"darkbloom": {"state": "unknown", "autopilot": {"phase": "active"}}}, T0)
     J.record(c, MID, {}, T0)
@@ -245,6 +253,7 @@ def test_windows_before_and_after_have_half_open_edges():
     earn(c, T0 + 6 * H - 1, 200, model="m3")
     earn(c, T0 + 6 * H, 400, model="m3")   # at the edge: outside the 6 h window, inside the 24 h one
     earn(c, T0 + 6 * H, 5, kind="base", model=None)   # base pay is not compared
+    earn(c, T0 + 25 * H, 1, model="m3")   # the archive reaches past the 24 h window
     _, v = verdict(c, T0 + 30 * H)
     w = v["journal"][0]["check"]["windows"]
     assert (w["6h"]["before_micro"], w["6h"]["after_micro"]) == (30, 300) and w["6h"]["over"] is True
@@ -262,12 +271,19 @@ def test_window_not_over_is_flagged_and_failed_operation_has_no_check():
     assert by[T0]["check"]["windows"]["6h"]["over"] is False and by[T0 + 100]["check"] is None
 
 
-def test_unload_only_change_reads_the_macs_own_earnings():
+def test_unload_only_change_is_judged_by_the_before_after_delta_and_never_counts_as_earned():
     c = db()
     done_row(c, loaded=[], unloaded=["m1"], to=[], frm=["m1"])
-    earn(c, T0 + 60, 50, model="m9")
-    assert verdict(c, T0 + 2 * H)[0] == "earned"
-    assert J.view(c, T0 + 2 * H, [MID], {})["journal"][0]["check"]["basis"] == "mac"
+    earn(c, T0 - H, 100, model="m9")   # before: 100
+    earn(c, T0 + 60, 50, model="m9")   # after: 50. The Mac earned something, but less than before
+    earn(c, T0 + 7 * H, 1, model="m9")
+    v, out = verdict(c, T0 + 7 * H)
+    assert v == "nothing yet" and out["journal"][0]["check"]["basis"] == "mac"
+    earn(c, T0 + 70, 500, model="m9")   # after: 550 against 100
+    v, out = verdict(c, T0 + 7 * H)
+    assert v == "earned" and out["machines"][0]["summary"]["earned_30d"] == 0   # a Mac-wide comparison proves nothing about the unload
+    assert out["machines"][0]["summary"]["judged_30d"] == 1
+    assert verdict(c, T0 + 2 * H)[0] == "too early"
 
 
 def test_model_unloaded_later_only_counts_earnings_while_resident():
@@ -319,3 +335,489 @@ def test_post_then_read_back_through_the_server(web):  # noqa: F811
     st, _, body = web("GET", "/v1/autopilot/journal?mac=mac1&days=400")
     kinds = [r["kind"] for r in json.loads(body)["journal"]]
     assert st == 200 and "operation" in kinds and "phase" in kinds
+
+
+# ---- fix round 1 ---------------------------------------------------------------------------------------------------
+
+def residency(c):
+    return [r for r in rows(c) if r["kind"] == "residency"]
+
+
+def earn_as(c, ts, micro, model="m2", owner=None, source=MID, n=[0]):
+    n[0] += 1
+    c.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, owner_machine, source_machine) VALUES (?,?,?,?,?,?,?)",
+              ("x%d" % n[0], ts, micro, "inference", model, owner, source))
+
+
+def test_view_reads_without_db_lock_on_a_connection_of_its_own(web, monkeypatch):  # noqa: F811
+    import server as SV
+    seen = []
+    real = SV.APJ.view
+
+    def spy(rdb, *a, **k):
+        seen.append((SV.DB_LOCK.locked(), rdb is web.db))
+        return real(rdb, *a, **k)
+    monkeypatch.setattr(SV.APJ, "view", spy)
+    assert web("GET", "/v1/autopilot/journal")[0] == 200
+    assert seen == [(False, False)]
+
+
+def test_earnings_index_is_added_to_an_existing_database():
+    c = sqlite3.connect(":memory:")
+    AX.create_schema(c)
+    c.execute("DROP INDEX earnings_model_ts")   # a database made before the index
+    c.execute("INSERT INTO earnings (ledger_id, ts, micro_usd, model) VALUES ('a', 1, 1, 'm')")
+    c.commit()
+    AX.create_schema(c)
+    AX.create_schema(c)
+    assert c.execute("SELECT 1 FROM sqlite_master WHERE name = 'earnings_model_ts'").fetchone()
+    assert c.execute("SELECT COUNT(*) FROM earnings").fetchone()[0] == 1
+    plan = " ".join(str(r) for r in c.execute("EXPLAIN QUERY PLAN SELECT SUM(micro_usd) FROM earnings WHERE model = 'm' AND ts >= 1 AND ts < 9"))
+    assert "earnings_model_ts" in plan
+
+
+def test_view_does_few_earnings_queries_however_many_changes_and_stays_fast():
+    c = db()
+    rng = 300_000
+    c.executemany("INSERT INTO earnings (ledger_id, ts, micro_usd, kind, model, owner_machine, source_machine) VALUES (?,?,?,?,?,?,?)",
+                  [("e%d" % i, T0 - 20 * 86400 + i * 8, 10, "inference", "m%d" % (i % 6), "mac-%d" % (i % 3), "mac-%d" % (i % 3))
+                   for i in range(rng)])
+    ids = ["mac-0", "mac-1", "mac-2"]
+    for mid in ids:
+        for k in range(40):
+            at = T0 - 19 * 86400 + k * 40000
+            c.execute("INSERT INTO autopilot_journal (machine_id, at, kind, op_key, op_kind, from_models, to_models, loaded, unloaded, result,"
+                      " started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (mid, at, "operation", "id:%d" % at, "load", '["m0"]', '["m1","m2","m3"]', '["m1","m2","m3"]', '["m0"]',
+                       "succeeded", at, at))
+    c.commit()
+    sql = []
+    c.set_trace_callback(sql.append)
+    t0 = time.time()
+    v = J.view(c, T0, ids, {}, None, 30)
+    took = time.time() - t0
+    c.set_trace_callback(None)
+    assert sum(1 for q in sql if "earnings" in q) <= 3 * 4 + 1   # per Mac: its latest ts, the window sums, the model credit
+    assert took < 8 and len(v["journal"]) > 0 and all(m["summary"]["changes_30d"] > 0 for m in v["machines"])
+    assert any(r["check"]["new_models"][0]["earned_micro"] > 0 for r in v["journal"])
+
+
+# phantom residency: a post without the resident list is unknown, not "nothing is loaded"
+
+def test_client_sends_none_for_an_absent_resident_list_and_a_list_when_present():
+    assert CL.autopilot_part({"autopilot_state": {"enabled": True}})["resident"] is None
+    assert CL.autopilot_part({"autopilot_state": {"resident_models": "x"}})["resident"] is None
+    assert CL.autopilot_part({})["resident"] is None
+    assert CL.autopilot_part({"autopilot_state": {"resident_models": []}})["resident"] == []
+    s = NOW.sanitize({"darkbloom": {"state": "serving", "autopilot": {"phase": "active", "resident": None}}})
+    assert s["darkbloom"]["autopilot"]["resident"] is None
+    s = NOW.sanitize({"darkbloom": {"state": "serving", "autopilot": {"phase": "active", "resident": []}}})
+    assert s["darkbloom"]["autopilot"]["resident"] == []
+
+
+def test_a_post_without_resident_models_writes_no_unload_and_reload():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=None), T0 + 60)
+    J.record(c, MID, snap("active", resident=("m1",)), T0 + 120)
+    assert residency(c) == [] and json.loads(c.execute("SELECT resident FROM autopilot_last").fetchone()[0]) == ["m1"]
+    J.record(c, MID, snap("active", resident=None), T0 + 180)
+    J.record(c, MID, snap("active", resident=("m1", "m3")), T0 + 240)
+    r = residency(c)
+    assert len(r) == 1 and r[0]["loaded"] == ["m3"] and r[0]["unloaded"] == []
+
+
+def test_known_guard_reads_the_resident_field_not_enabled():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), enabled=None), T0)
+    J.record(c, MID, snap("active", resident=("m1", "m3"), enabled=None), T0 + 60)   # no `enabled`, but the list is there
+    assert len(residency(c)) == 1
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",)), T0)
+    J.record(c, MID, snap("active", resident=None, enabled=True), T0 + 60)   # `enabled` set, the list is not
+    J.record(c, MID, snap("active", resident=("m2",), enabled=True), T0 + 120)
+    assert [(r["loaded"], r["unloaded"]) for r in residency(c)] == [(["m2"], ["m1"])]
+    c = db()
+    J.record(c, MID, snap("active", resident=None), T0)   # never known: the first list is a first sight, not a change
+    J.record(c, MID, snap("active", resident=("m1",)), T0 + 60)
+    assert residency(c) == []
+
+
+# late and repeated posts
+
+def test_late_or_repeated_post_is_ignored():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60), T0 + 60)
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0 + 30), T0 + 90)   # sent before the last one taken
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60), T0 + 95)   # the same post again
+    r = residency(c)
+    assert len(r) == 1 and r[0]["loaded"] == ["m2"] and r[0]["unloaded"] == ["m1"]
+    assert c.execute("SELECT sent_at FROM autopilot_last").fetchone()[0] == T0 + 60
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 61), T0 + 100)   # a newer one is taken again
+    assert c.execute("SELECT sent_at FROM autopilot_last").fetchone()[0] == T0 + 61
+
+
+# the Mac's own time, and a gap that makes the time unknown
+
+def test_change_is_stamped_with_the_macs_time_not_the_arrival():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60), T0 + 3000)   # a retried post, 50 minutes late
+    r = residency(c)[0]
+    assert r["at"] == T0 + 60 and r["uncertain"] is False
+
+
+def test_clock_that_cannot_be_believed_makes_the_change_uncertain_and_uses_arrival():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60 + 2 * H), T0 + 60)   # two hours ahead
+    r = residency(c)[0]
+    assert r["at"] == T0 + 60 and r["uncertain"] is True
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60), T0 + 60 + 2 * H)   # delivered two hours late
+    r = residency(c)[0]
+    assert r["at"] == T0 + 2 * H + 60 and r["uncertain"] is True
+
+
+def test_change_after_a_long_gap_is_uncertain_and_its_verdict_is_unknown():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 10 * H), T0 + 10 * H)   # 10 h of silence
+    r = residency(c)[0]
+    assert r["at"] == T0 + 10 * H and r["uncertain"] is True
+    earn(c, T0 + 20 * H, 1, model="m3")   # the archive is current
+    earn(c, T0 + 10 * H + 5, 9_000)       # m2 earned, but when it was loaded is not known
+    v = J.view(c, T0 + 20 * H, [MID], {})
+    assert v["journal"][0]["uncertain"] is True and v["journal"][0]["check"]["verdict"] == "unknown"
+    assert v["machines"][0]["summary"]["earned_30d"] == 0 and v["machines"][0]["summary"]["rate_change_micro_per_day"] is None
+
+
+def test_gap_at_the_limit_is_still_certain():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + J.UNCERTAIN_GAP_S), T0 + J.UNCERTAIN_GAP_S)
+    assert residency(c)[0]["uncertain"] is False
+    J.record(c, MID, snap("active", resident=("m3",), sent=T0 + 2 * J.UNCERTAIN_GAP_S + 1), T0 + 2 * J.UNCERTAIN_GAP_S + 1)
+    assert residency(c)[1]["uncertain"] is True
+
+
+# a finished operation does not take later changes
+
+def test_a_finished_operation_does_not_absorb_a_later_change():
+    c = db()
+    J.record(c, MID, snap("transitioning", resident=("m1",), op=op()), T0)
+    J.record(c, MID, snap("active", resident=("m2",), op=op(result="succeeded", finished_at="2027-01-15T08:01:00Z")), T0 + 60)
+    J.record(c, MID, snap("active", resident=("m2", "m3"), op=op(result="succeeded", finished_at="2027-01-15T08:01:00Z")), T0 + 120)
+    o = [r for r in rows(c) if r["kind"] == "operation"]
+    assert len(o) == 1 and o[0]["loaded"] == ["m2"] and o[0]["unloaded"] == ["m1"]
+    r = residency(c)
+    assert len(r) == 1 and r[0]["loaded"] == ["m3"]
+
+
+def test_an_unfinished_operation_takes_changes_across_posts_and_keeps_both():
+    c = db()
+    J.record(c, MID, snap("transitioning", resident=("m1",), op=op()), T0)
+    J.record(c, MID, snap("transitioning", resident=("m2",), op=op()), T0 + 30)
+    J.record(c, MID, snap("transitioning", resident=("m2", "m3"), op=op()), T0 + 60)
+    o = [r for r in rows(c) if r["kind"] == "operation"]
+    assert len(o) == 1 and o[0]["loaded"] == ["m2", "m3"] and o[0]["unloaded"] == ["m1"] and residency(c) == []
+
+
+# an operation with no id and no start time
+
+def test_keyless_operation_that_drops_out_of_a_post_keeps_its_row():
+    c = db()
+    keyless = op(id=None, started_at=None)
+    J.record(c, MID, snap("transitioning", op=keyless), T0)
+    J.record(c, MID, snap("transitioning", op=None), T0 + 30)
+    J.record(c, MID, snap("transitioning", op=keyless), T0 + 60)
+    ops = [r for r in rows(c) if r["kind"] == "operation"]
+    assert len(ops) == 1 and ops[0]["finished_at"] is None
+    J.record(c, MID, snap("active", op=None), T0 + 90)
+    J.record(c, MID, snap("active", op=None), T0 + 90 + J.OP_DROP_GRACE_S)   # gone for good: closed at the time it first dropped out
+    ops = [r for r in rows(c) if r["kind"] == "operation"]
+    assert ops[0]["finished_at"] == T0 + 90
+    J.record(c, MID, snap("transitioning", op=keyless), T0 + 600)   # a later one is a new operation
+    assert len([r for r in rows(c) if r["kind"] == "operation"]) == 2
+
+
+def test_keyless_operation_with_a_different_kind_is_a_new_row():
+    c = db()
+    J.record(c, MID, snap("transitioning", op=op(id=None, started_at=None, kind="load")), T0)
+    J.record(c, MID, snap("transitioning", op=op(id=None, started_at=None, kind="unload")), T0 + 30)
+    assert len([r for r in rows(c) if r["kind"] == "operation"]) == 2
+    assert [r["finished_at"] for r in rows(c) if r["kind"] == "operation"] == [T0 + 30, None]
+
+
+def test_operation_row_is_not_lost_when_a_post_is_missing_the_resident_list():
+    c = db()
+    J.record(c, MID, snap("transitioning", resident=("m1",), op=op()), T0)
+    J.record(c, MID, snap("active", resident=None, op=None), T0 + 30)
+    assert [r["finished_at"] for r in rows(c) if r["kind"] == "operation"] == [T0 + 30] and residency(c) == []
+
+
+# migration of a table made by the first version
+
+def test_tables_from_the_first_version_gain_the_new_columns():
+    c = sqlite3.connect(":memory:")
+    AX.create_schema(c)
+    c.execute("CREATE TABLE autopilot_journal (id INTEGER PRIMARY KEY AUTOINCREMENT, machine_id TEXT NOT NULL, at REAL NOT NULL,"
+              " kind TEXT NOT NULL, op_key TEXT, op_kind TEXT, reason TEXT, phase_from TEXT, phase_to TEXT,"
+              " from_models TEXT NOT NULL DEFAULT '[]', to_models TEXT NOT NULL DEFAULT '[]', loaded TEXT NOT NULL DEFAULT '[]',"
+              " unloaded TEXT NOT NULL DEFAULT '[]', result TEXT, started_at REAL, finished_at REAL)")
+    c.execute("CREATE TABLE autopilot_last (machine_id TEXT PRIMARY KEY, seen_at REAL NOT NULL, phase TEXT, resident TEXT NOT NULL,"
+              " boot TEXT, op_key TEXT, pruned_at REAL)")
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 60), T0 + 60)
+    assert len(residency(c)) == 1
+    assert J.view(c, T0 + 100, [MID], {})["journal"][0]["uncertain"] is False
+
+
+# verdicts that must not overstate
+
+def test_earning_with_no_owner_is_not_credited_to_a_macs_change():
+    c = db()
+    done_row(c)
+    earn_as(c, T0 - H, 100, model="m1", owner=MID)   # this Mac has earnings history
+    earn_as(c, T0 + 100, 9_000, model="m2", owner=None, source="mac-b")   # another Mac's job, no owner
+    earn(c, T0 + 7 * H, 1, model="m3")
+    v, out = verdict(c, T0 + 8 * H)
+    assert v == "nothing yet" and out["journal"][0]["check"]["new_models"][0]["earned_micro"] == 0
+    earn_as(c, T0 + 150, 4_000, model="m2", owner="mac-b", source=MID)   # owned by another Mac
+    assert verdict(c, T0 + 8 * H)[0] == "nothing yet"
+    earn_as(c, T0 + 200, 7, model="m2", owner=None, source=MID)   # uploaded by this Mac, owner not worked out: could be its own
+    v, out = verdict(c, T0 + 8 * H)
+    assert v == "unknown" and out["journal"][0]["check"]["new_models"][0]["unattributed_micro"] == 7
+    earn_as(c, T0 + 250, 5, model="m2", owner=MID)
+    v, out = verdict(c, T0 + 8 * H)
+    assert v == "earned" and out["journal"][0]["check"]["new_models"][0]["earned_micro"] == 5
+
+
+def test_window_is_over_only_when_the_clock_and_the_archive_have_both_passed_its_end():
+    c = db()
+    done_row(c)
+    earn(c, T0 + 10, 7, model="m2")
+    w = J.view(c, T0 + 7 * H, [MID], {})["journal"][0]["check"]["windows"]["6h"]
+    assert w["over"] is False and w["pending"] is True   # the clock is past it, the archive is not
+    earn(c, T0 + 6 * H, 1, model="m3")
+    w = J.view(c, T0 + 7 * H, [MID], {})["journal"][0]["check"]["windows"]["6h"]
+    assert w["over"] is True and w["pending"] is False
+    assert J.view(c, T0 + 6 * H, [MID], {})["journal"][0]["check"]["windows"]["6h"]["over"] is True   # at the edge
+    assert J.view(c, T0 + 6 * H - 1, [MID], {})["journal"][0]["check"]["windows"]["6h"]["over"] is False
+
+
+def test_summary_counts_only_windows_that_are_over():
+    c = db()
+    done_row(c)
+    earn(c, T0 + 10, 7, model="m2")
+    s = J.view(c, T0 + 7 * H, [MID], {})["machines"][0]["summary"]
+    assert (s["changes_30d"], s["judged_30d"], s["earned_30d"]) == (1, 0, 0)   # earned, but the archive has not reached the window
+    earn(c, T0 + 6 * H, 1, model="m3")
+    s = J.view(c, T0 + 7 * H, [MID], {})["machines"][0]["summary"]
+    assert (s["changes_30d"], s["judged_30d"], s["earned_30d"], s["earned_7d"]) == (1, 1, 1, 1)
+    assert s["rate_change_micro_per_day"] is None and s["measured_30d"] == 0   # the 24 h window is not over
+
+
+def test_rate_change_uses_only_24h_windows_that_are_over():
+    c = db()
+    done_row(c)
+    earn(c, T0 - H, 40, model="m1")
+    earn(c, T0 + H, 100, model="m2")
+    earn(c, T0 + 24 * H, 1, model="m3")
+    s = J.view(c, T0 + 25 * H, [MID], {})["machines"][0]["summary"]
+    assert s["measured_30d"] == 1 and s["rate_change_micro_per_day"] == 100 - 40
+    s = J.view(c, T0 + 23 * H, [MID], {})["machines"][0]["summary"]   # now is before the end of the 24 h window
+    assert s["measured_30d"] == 0
+
+
+def test_unfinished_rows_without_a_result_do_not_get_a_change():
+    c = db()
+    c.execute("INSERT INTO autopilot_journal (machine_id, at, kind, op_key, op_kind, from_models, to_models, result)"
+              " VALUES (?,?,?,?,?,?,?,?)", (MID, T0, "operation", "id:1", "load", '["m1"]', '["m2"]', None))
+    earn(c, T0 + 10, 5)
+    assert J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"] is None   # no result and nothing seen: no target credited
+    c.execute("UPDATE autopilot_journal SET started_at = ?", (T0,))
+    assert J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"] is None   # nor from its start time
+    c.execute("UPDATE autopilot_journal SET result = 'mystery'")
+    assert J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"] is None   # a result that is not known to be a success
+    c.execute("UPDATE autopilot_journal SET result = 'succeeded'")
+    ck = J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"]
+    assert ck["at"] == T0 and [p["model"] for p in ck["new_models"]] == ["m2"] and ck["old_models"] == ["m1"]
+    c.execute("UPDATE autopilot_journal SET result = 'failed'")
+    assert J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"] is None
+
+
+def test_seen_change_without_a_result_is_dated_by_its_start_time_only():
+    c = db()
+    c.execute("INSERT INTO autopilot_journal (machine_id, at, kind, op_key, op_kind, loaded, started_at) VALUES (?,?,?,?,?,?,?)",
+              (MID, T0, "operation", "id:1", "load", '["m2"]', T0 + 5))
+    ck = J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"]
+    assert ck["at"] == T0 + 5 and ck["new_models"][0]["model"] == "m2"
+    c.execute("UPDATE autopilot_journal SET started_at = NULL")
+    assert J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"] is None
+
+
+def test_model_unloaded_before_the_short_window_ends_is_not_too_early():
+    c = db()
+    done_row(c, at=T0)
+    done_row(c, at=T0 + H, loaded=["m3"], unloaded=["m2"], to=["m3"], frm=["m2"])
+    earn(c, T0 + 2 * H, 1, model="m3")   # the archive reaches the unload
+    first = [r for r in J.view(c, T0 + 2 * H, [MID], {})["journal"] if r["at"] == T0][0]["check"]
+    assert first["verdict"] == "nothing yet"   # m2 sat there for an hour and earned nothing; it is no longer resident
+    assert first["new_models"][0]["resident_until"] == T0 + H
+    first = [r for r in J.view(c, T0 + H, [MID], {})["journal"] if r["at"] == T0][0]["check"]   # the unload is exactly now
+    assert first["verdict"] == "too early" and first["new_models"][0]["resident_until"] == T0 + H
+
+
+def test_archive_must_reach_the_end_of_the_time_the_model_was_resident():
+    c = db()
+    done_row(c, at=T0)
+    done_row(c, at=T0 + H, loaded=["m3"], unloaded=["m2"], to=["m3"], frm=["m2"])
+    earn(c, T0 + H - 1, 1, model="m3")
+    first = [r for r in J.view(c, T0 + 2 * H, [MID], {})["journal"] if r["at"] == T0][0]["check"]
+    assert first["verdict"] == "unknown"
+    earn(c, T0 + H, 1, model="m3")
+    first = [r for r in J.view(c, T0 + 2 * H, [MID], {})["journal"] if r["at"] == T0][0]["check"]
+    assert first["verdict"] == "nothing yet"
+
+
+def test_network_medians_go_to_the_right_side(monkeypatch):
+    c = db()
+    done_row(c, to=["m2"], frm=["m1"])
+    monkeypatch.setattr(J.NET, "snapshot", lambda db, now: {"earnings": {"models": {}}})
+    monkeypatch.setattr(J.ADV, "chip_of", lambda snap, described=None: "Apple M5 Ultra")
+    monkeypatch.setattr(J.ADV, "serving_rate", lambda net, chip, models: 111 if "m1" in models else 222 if "m2" in models else 0)
+    e = J.view(c, T0 + 8 * H, [MID], {})["journal"][0]["check"]["expect"]
+    assert (e["old_micro_per_day"], e["new_micro_per_day"]) == (111, 222)
+
+
+def test_state_reads_enrolled_from_its_own_field_and_selected_list_is_not_kept():
+    st = J.state_of({"darkbloom": {"autopilot": {"enrolled": True, "enabled": False, "selected_n": 3, "selected": ["m1"], "resident": None}}}, T0, T0)
+    assert st["enrolled"] is True and "selected" not in st and st["selected_n"] == 3 and st["resident"] is None
+    assert J.state_of({"darkbloom": {"autopilot": {"enrolled": False, "enabled": True}}}, T0, T0)["enrolled"] is False
+    assert J.state_of({"darkbloom": {"autopilot": {"enabled": True}}}, T0, T0)["enrolled"] is True   # an older client sent only this
+    assert J.state_of({"darkbloom": {"autopilot": {"resident": []}}}, T0, T0)["resident"] == []
+
+
+def test_api_rows_do_not_carry_the_internal_operation_key():
+    c = db()
+    done_row(c)
+    r = J.view(c, T0 + 8 * H, [MID], {})["journal"][0]
+    assert "op_key" not in r and r["uncertain"] is False
+
+
+def test_days_shorter_than_30_still_feeds_the_30_day_summary():
+    c = db()
+    done_row(c, at=T0 - 20 * 86400)
+    v = J.view(c, T0, [MID], {}, days=7)
+    assert v["journal"] == [] and v["machines"][0]["summary"]["changes_30d"] == 1 and v["machines"][0]["summary"]["changes_7d"] == 0
+
+
+def test_journal_is_cut_at_500_rows_and_says_so():
+    c = db()
+    c.executemany("INSERT INTO autopilot_journal (machine_id, at, kind, phase_to) VALUES (?,?,?,?)",
+                  [(MID, T0 - i, "phase", "active") for i in range(J.MAX_ROWS + 25)])
+    v = J.view(c, T0, [MID], {}, days=30)
+    assert len(v["journal"]) == J.MAX_ROWS and v["truncated"] is True and v["total"] == J.MAX_ROWS + 25
+    assert v["machines"][0]["truncated"] is True and v["machines"][0]["total"] == J.MAX_ROWS + 25
+    c.execute("DELETE FROM autopilot_journal WHERE at < ?", (T0 - J.MAX_ROWS + 1,))
+    v = J.view(c, T0, [MID], {}, days=30)
+    assert len(v["journal"]) == J.MAX_ROWS and v["truncated"] is False and v["total"] == J.MAX_ROWS
+
+
+# when Autopilot is in control
+
+def test_residency_change_counts_while_autopilot_is_active_or_just_left_it():
+    for first, second, active2 in (("active", "shadow", False), ("shadow", "active", True), ("shadow", "recovering", False)):
+        c = db()
+        J.record(c, MID, snap(first, resident=("m1",), active=first == "active"), T0)
+        J.record(c, MID, snap(second, resident=("m2",), active=active2), T0 + 60)
+        assert len(residency(c)) == 1, (first, second)
+    c = db()
+    J.record(c, MID, snap("shadow", resident=("m1",), active=False), T0)
+    J.record(c, MID, snap("shadow", resident=("m2",), active=True), T0 + 60)   # in control by its flag alone
+    assert len(residency(c)) == 1
+    c = db()
+    J.record(c, MID, snap("shadow", resident=("m1",), active=False), T0)
+    J.record(c, MID, snap("paused", resident=("m2",), active=False), T0 + 60)
+    assert residency(c) == []
+
+
+# ---- client edges ---------------------------------------------------------------------------------------------------
+
+def op_of(**k):
+    return CL.autopilot_part({"autopilot_operation": k})["operation"]
+
+
+def test_client_keeps_numeric_ids_as_text():
+    assert op_of(id=12)["id"] == "12" and op_of(id=12.0)["id"] == "12" and op_of(operation_id="x1")["id"] == "x1"
+    assert op_of(id=True)["id"] is None and op_of(id=float("nan"))["id"] is None and op_of(kind="load")["id"] is None
+
+
+def test_client_times_need_a_zone_and_nanoseconds_parse():
+    assert op_of(started_at="2027-01-15T08:00:00Z")["started_at"] == "2027-01-15T08:00:00Z"
+    assert op_of(started_at="2027-01-15T08:00:00")["started_at"] is None   # no zone: not this Mac's local time
+    assert op_of(started_at="2027-01-15 08:00:00")["started_at"] is None
+    assert op_of(started_at="2027-01-15T08:00:00.123456789Z")["started_at"] == "2027-01-15T08:00:00Z"
+    assert op_of(started_at="2027-01-15T08:00:00.5Z")["started_at"] == "2027-01-15T08:00:00Z"
+    assert op_of(started_at="2027-01-15T09:00:00.123+01:00")["started_at"] == "2027-01-15T08:00:00Z"
+    assert op_of(started_at="2027-01-15T09:00:00+0100")["started_at"] == "2027-01-15T08:00:00Z"
+    assert op_of(started_at="2027-01-15T08:00:00.1234567890123Z")["started_at"] is None   # more than nanoseconds: not a time
+    assert op_of(started_at="not a time")["started_at"] is None
+    assert op_of(started_at=1_800_000_000)["started_at"] == op_of(started_at=1_800_000_000_000)["started_at"]
+
+
+def test_client_reason_and_result_are_short_tokens_or_other():
+    o = op_of(reason="demand", result="Succeeded")
+    assert o["reason"] == "demand" and o["result"] == "succeeded"
+    o = op_of(reason="/Users/someone/models/x", result="failed: could not read /Users/someone/x")
+    assert o["reason"] == "other" and o["result"] == "other"
+    assert op_of(reason="a" * 41)["reason"] == "other" and op_of(reason="a" * 40)["reason"] == "a" * 40
+    assert op_of(reason="not enough memory")["reason"] == "other" and op_of(reason="  ")["reason"] is None
+    assert op_of(kind="load")["reason"] is None and op_of(kind="load")["result"] is None
+    assert op_of(status="load_failed")["result"] == "load_failed"
+
+
+def test_client_does_not_send_the_selected_list():
+    ap = CL.autopilot_part({"autopilot_state": {"selected_models": ["m1", "m2", "m3"]}})
+    assert "selected" not in ap and ap["selected_n"] == 3
+
+
+# survivors of the first mutant run
+
+def test_a_post_with_the_same_send_time_as_the_last_one_is_ignored_even_with_a_different_list():
+    c = db()
+    J.record(c, MID, snap("active", resident=("m1",), sent=T0), T0)
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0), T0 + 5)
+    assert residency(c) == []
+    J.record(c, MID, snap("active", resident=("m2",), sent=T0 + 1), T0 + 6)
+    assert len(residency(c)) == 1
+
+
+def test_a_post_with_no_autopilot_state_journals_nothing():
+    c = db()
+    J.record(c, MID, {"darkbloom": {"state": "serving"}}, T0)
+    J.record(c, MID, {"darkbloom": {"state": "serving", "autopilot": {"resident": ["m1"], "selected_n": 2}}}, T0 + 60)   # no phase, no enrolled
+    assert c.execute("SELECT COUNT(*) FROM autopilot_last").fetchone()[0] == 0 and rows(c) == []
+
+
+def test_unload_only_change_is_unknown_while_the_archive_does_not_reach_the_window_end():
+    c = db()
+    done_row(c, loaded=[], unloaded=["m1"], to=[], frm=["m1"])
+    earn(c, T0 - H, 100, model="m9")
+    earn(c, T0 + 3 * H, 1, model="m9")   # the archive stops 3 h after the change; the 6 h window needs more
+    v, out = verdict(c, T0 + 7 * H)
+    assert v == "unknown" and out["journal"][0]["check"]["basis"] == "mac"
+
+
+def test_windows_count_only_earnings_owned_by_this_mac():
+    c = db()
+    done_row(c)
+    earn_as(c, T0 + 100, 40, model="m2", owner=MID)
+    earn_as(c, T0 + 110, 9_000, model="m2", owner="mac-b", source=MID)   # uploaded here, owned by another Mac
+    earn_as(c, T0 + 120, 3, model="m2", owner=None, source=MID)   # owner not worked out, uploaded here
+    earn(c, T0 + 7 * H, 1, model="m3")
+    w = J.view(c, T0 + 7 * H, [MID], {})["journal"][0]["check"]["windows"]["6h"]
+    assert w["after_micro"] == 43

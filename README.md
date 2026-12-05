@@ -70,7 +70,7 @@ Adding a brand-new Mac from a fresh box (power settings, Darkbloom install, mach
 
 ## Pages
 
-Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Autopilot (what Darkbloom's Autopilot loaded or unloaded on each enrolled Mac, and whether the change earned anything; estimates, `GET /v1/autopilot/journal`) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
+Home (earnings, power, cost per day) - Status (is every Mac reporting, with a fix for each problem) - Autopilot (what Darkbloom's Autopilot loaded or unloaded on each enrolled Mac, and whether the change earned anything; estimates only, `GET /v1/autopilot/journal`. A verdict is "unknown" when the change time is uncertain, the earnings archive does not reach the end of the window, or earnings have no owner worked out; a window is "pending" until the clock and the archive have both passed its end) - Day log - Tax - Settings (add or revoke a Mac, phone alerts via Pushover, API keys) - Accounting and Depreciation settings. Light and dark follow your system; the Theme button overrides it.
 
 ## Troubleshooting
 
