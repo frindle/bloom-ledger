@@ -83,15 +83,34 @@ def test_sandbox_minute_goes_to_the_sandbox_bucket_with_sandbox_earnings():
     assert r["m4", "alpha"]["power_micro"] == 0 and r["m4", "alpha"]["earned_micro"] == 900 and r["m4", "alpha"]["minute_share"] == 0.0
 
 
-def test_idle_minute_and_a_serving_minute_with_no_job_go_to_idle_own_work_to_other():
+def test_idle_minute_goes_to_idle_own_work_to_other_and_a_serving_minute_with_no_payment_to_unattributed():
     db = make()
     minute(db, T0, wh=100.0)
     minute(db, T0 + 60, wh=200.0, tok=30)        # served tokens, but no payment landed in that minute
     minute(db, T0 + 120, wh=50.0, other=1)
     r = by(run(db))
-    assert r["m4", "idle"]["power_micro"] == 30000 and r["m4", "idle"]["wh"] == 300.0 and r["m4", "idle"]["earned_micro"] == 0
+    assert r["m4", "idle"]["power_micro"] == 10000 and r["m4", "idle"]["wh"] == 100.0 and r["m4", "idle"]["earned_micro"] == 0
     assert r["m4", "other"]["power_micro"] == 5000
-    assert r["m4", "idle"]["bucket"] == "idle" and r["m4", "idle"]["net_micro"] == -30000
+    assert r["m4", "idle"]["bucket"] == "idle" and r["m4", "idle"]["net_micro"] == -10000
+    u = r["m4", "unattributed"]
+    assert u["bucket"] == "unattributed" and u["wh"] == 200.0 and u["power_micro"] == 20000 and u["minutes"] == 1.0
+
+
+def test_a_serving_minute_without_a_payment_is_unattributed_not_idle_and_the_totals_reconcile():
+    db = make()
+    minute(db, T0, wh=100.0, tok=10)                    # paid in its own minute
+    earn(db, T0 + 5, 4000, "alpha", 10)
+    minute(db, T0 + 60, wh=200.0, tok=30)               # served, paid only in a later minute
+    minute(db, T0 + 120, wh=50.0)                       # idle
+    earn(db, T0 + 600, 3000, "alpha", 30)               # lands in a minute with no meter reading
+    db.commit()
+    out = run(db)
+    r = by(out)
+    assert r["m4", "idle"]["wh"] == 50.0 and r["m4", "unattributed"]["wh"] == 200.0 and r["m4", "unattributed"]["jobs"] == 0
+    assert r["m4", "alpha"]["wh"] == 100.0 and r["m4", "alpha"]["earned_micro"] == 7000
+    tot = RP.totals(RP.day_rows(db, "UTC", DAY, DAY, None, S))
+    assert out["totals"]["power_micro"] == tot["cost_micro"] == 35000 and out["totals"]["earned_micro"] == tot["earned_micro"] == 7000
+    assert out["totals"]["wh"] == pytest.approx(350.0)
 
 
 def test_base_rewards_have_no_power_and_unmetered_minutes_are_skipped():
@@ -268,3 +287,77 @@ def test_measured_is_per_mac_and_period_and_needs_rates():
 def test_the_literal_machine_expression_matches_the_index_constant():
     import inspect
     assert AX.EARN_MACHINE_SQL in inspect.getsource(MD)
+
+
+def test_a_partly_measured_period_is_mixed_and_uses_each_days_own_source():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    for d in (0, 1):                                      # two UTC days of the same period, the first one measured
+        minute(db, T0 + 86400 * d, wh=1000.0, tok=4)
+        earn(db, T0 + 86400 * d + 1, 5000, "alpha", 4)
+    request(db, "r1", T0 + 2, 7200.0)                     # 2 Wh on day one
+    out = MD.model_net(db, DAY, "2026-10-16", settings=S)
+    a = by(out)["m4", "alpha"]
+    assert a["basis"] == "mixed" and out["basis"] == "mixed"
+    assert a["wh"] == pytest.approx(2.0 + 1000.0) and a["power_micro"] == 200 + 100000     # day one measured, day two estimated
+    assert by(out)["m4", "idle"]["wh"] == pytest.approx(998.0)
+    assert out["totals"]["wh"] == pytest.approx(2000.0) and out["totals"]["power_micro"] == 200000
+    assert by(MD.model_net(db, DAY, DAY, settings=S))["m4", "alpha"]["basis"] == "measured"
+    assert by(MD.model_net(db, "2026-10-16", "2026-10-16", settings=S))["m4", "alpha"]["basis"] == "estimated"
+
+
+def test_a_measured_model_with_no_jobs_is_a_row_with_zero_earnings():
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=100.0)
+    request(db, "r1", T0 + 2, 3600.0, model="ghost")
+    r = by(run(db))["m4", "ghost"]
+    assert r["jobs"] == 0 and r["earned_micro"] == 0 and r["wh"] == pytest.approx(1.0) and r["power_micro"] == 100 and r["net_micro"] == -100
+
+
+def test_the_covering_index_exists_and_is_created_twice_without_error():
+    db = make()
+    AX.create_schema(db)
+    cols = [r[2] for r in db.execute("PRAGMA index_info(earnings_models)")]
+    assert cols == ["ts", "kind", "owner_machine", "source_machine", "model", "completion_tokens", "micro_usd"]
+    assert "COVERING INDEX earnings_models" in " ".join(str(r) for r in db.execute(
+        "EXPLAIN QUERY PLAN SELECT COALESCE(owner_machine, source_machine), ts / 60, model, COUNT(*), SUM(completion_tokens), SUM(micro_usd)"
+        " FROM earnings WHERE ts >= 0 AND ts < 9 AND COALESCE(kind, 'job') NOT IN ('sandbox', 'base') GROUP BY 1, 2, 3"))
+
+
+def test_null_kind_is_a_job_and_reconciles():
+    db = make()
+    minute(db, T0, wh=1000.0, tok=4)
+    earn(db, T0 + 1, 1000, "alpha", 4, kind=None)
+    out = MD.model_net(db, DAY, DAY, settings=S)
+    assert out["totals"]["earned_micro"] == RP.totals(RP.day_rows(db, "UTC", DAY, DAY, None, S))["earned_micro"] == 1000
+
+
+def test_measured_energy_is_priced_at_its_own_minute():
+    sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}, {"start": "12:00", "end": "24:00", "rate": "0.30"}]}]
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, T0, wh=1000.0, tok=4)
+    earn(db, T0 + 1, 1000, "alpha", 4)
+    request(db, "r1", T0 + 2, 3600.0 * 10)   # 10 Wh at 12:00 -> 0.30/kWh -> 3000 micro
+    assert by(MD.model_net(db, DAY, DAY, settings=dict(S, rate_schedule=sched)))["m4", "alpha"]["power_micro"] == 3000
+
+
+def test_an_unpriced_measured_minute_makes_power_unknown():
+    sched = [{"months": [10], "periods": [{"start": "00:00", "end": "24:00", "rate": "0.10"}]}]
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, utc(2026, 10, 31, 12, 0), wh=1000.0, tok=4)
+    request(db, "r1", utc(2026, 11, 1, 1, 0), 3600.0)
+    assert MD.model_net(db, "2026-10-31", "2026-11-01", settings=dict(S, rate_schedule=sched))["power_known"] is False
+
+
+def test_an_unpriced_estimated_minute_stays_unknown_when_a_measured_request_replaces_its_day():
+    sched = [{"months": [10], "periods": [{"start": "00:00", "end": "12:00", "rate": "0.10"}]}]
+    db = make()
+    db.execute(REQUEST_ENERGY)
+    minute(db, utc(2026, 10, 15, 13, 0), wh=1000.0, tok=4)          # 13:00 is outside the entered schedule
+    earn(db, utc(2026, 10, 15, 13, 0) + 1, 1000, "alpha", 4)
+    request(db, "r1", utc(2026, 10, 15, 10, 0), 3600.0)             # priced
+    out = run(db, settings=dict(S, rate_schedule=sched))
+    assert by(out)["m4", "alpha"]["basis"] == "measured" and out["power_known"] is False and out["totals"]["power_micro"] is None

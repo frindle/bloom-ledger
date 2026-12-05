@@ -171,34 +171,54 @@ def energy_text(wh):
     return "%d Wh" % round(wh) if wh < 100 else kwh(wh) + " kWh"
 
 
-def model_lines(models, names=None):
-    """Lines for the models served: one per model and Mac (largest earners first, at most MAX_MODEL_LINES, then "+N
-    more"), with requests, energy used while running requests (idle, Sandbox and own-work minutes left out) and how many
-    times the earnings cover that power, then one flag line for any model not covering its power or under COVER_LOW.
-    Ratios, energy and counts only, never an amount. [] while the electricity rate is not set (nothing to compare)."""
-    if not models or not models.get("power_known"):
-        return []
-    names = names or {}
+def _model_rows(models):
+    """[(row, earned / power)] for the model rows with power and energy, largest earners first."""
     rows = []
     for r in models["rows"]:
-        if r["bucket"] is not None or not r["power_micro"] or r["wh"] <= 0 or r["earned_micro"] <= 0 and r["jobs"] == 0:
+        if r["bucket"] is not None or not r["power_micro"] or r["wh"] <= 0:
             continue
         rows.append((r, r["earned_micro"] / r["power_micro"]))
     rows.sort(key=lambda x: (-x[0]["earned_micro"], x[0]["machine_id"] or "", x[0]["model"]))
+    return rows
+
+
+def check_line(models, names=None):
+    """[the one "Check:" line] for models not covering their power or under COVER_LOW, else []."""
+    if not models or not models.get("power_known"):
+        return []
+    names = names or {}
+    low = [(r, x) for r, x in _model_rows(models) if x < COVER_LOW]
+    if not low:
+        return []
+    return ["Check: " + "; ".join("%s on %s %s" % (r["model"], names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac",
+                                                   "does not cover its power (%s)" % ratio_text(x) if x < 1 else "earns under 2x its power (%s)" % ratio_text(x))
+                                   for r, x in low)]
+
+
+def model_lines(models, names=None, room=MAX_LINES):
+    """Lines for the models served, at most `room` of them in all (the receiver refuses a digest of more than MAX_LINES
+    lines, so the caller passes what is left after its own lines). The flag line for any model not covering its power
+    or under COVER_LOW comes first in priority and is never dropped for a model line; then one line per model and Mac
+    (largest earners first, at most MAX_MODEL_LINES) with requests, energy used while running requests (idle,
+    unattributed, Sandbox and own-work minutes left out) and how many times the earnings cover that power; when they do
+    not all fit, the last slot is a "+N more models" line (it counts too). The flag line is placed last in the output.
+    Ratios, energy and counts only, never an amount. [] while the electricity rate is not set (nothing to compare)."""
+    if not models or not models.get("power_known") or room <= 0:
+        return []
+    names = names or {}
+    rows = _model_rows(models)
+    check = check_line(models, names)
+    avail = min(room - len(check), MAX_MODEL_LINES + 1)
     out = []
-    for r, ratio in rows[:MAX_MODEL_LINES]:
-        mac = names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac"
-        out.append("%s, %s: %s requests, %s running requests, earns %s its power (%s)" % (
-            mac, r["model"], compact(r["jobs"]), energy_text(r["wh"]), ratio_text(ratio),
-            "measured" if r["basis"] == "measured" else "estimated"))
-    if len(rows) > MAX_MODEL_LINES:
-        out.append("+%d more models" % (len(rows) - MAX_MODEL_LINES))
-    low = [(r, x) for r, x in rows if x < COVER_LOW]
-    if low:
-        out.append("Check: " + "; ".join("%s on %s %s" % (r["model"], names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac",
-                                                         "does not cover its power (%s)" % ratio_text(x) if x < 1 else "earns under 2x its power (%s)" % ratio_text(x))
-                                         for r, x in low))
-    return out
+    if avail > 0:
+        shown = len(rows) if len(rows) <= min(avail, MAX_MODEL_LINES) else avail - 1
+        for r, ratio in rows[:shown]:
+            mac = names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac"
+            out.append("%s, %s: %s requests, %s running requests, earns %s its power (%s)" % (
+                mac, r["model"], compact(r["jobs"]), energy_text(r["wh"]), ratio_text(ratio), r["basis"]))
+        if len(rows) > shown:
+            out.append("+%d more models" % (len(rows) - shown))
+    return out + check
 
 
 def lines(fig):
@@ -235,8 +255,12 @@ def lines(fig):
             needs.append("%s: %s (check AppleCare)" % (name, "; ".join(fig["ssd"][mid])))
     out = needs + out
     mnames = {mid: name for mid, name, _f in fig["machines"]}
-    out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:MAX_LINES]
-    extra = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in model_lines(fig.get("models"), mnames)]
+    # the Check line has the first claim on a slot, then the Mac lines, then the model lines take what is left
+    keep = MAX_LINES - len(check_line(fig.get("models"), mnames))
+    out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:keep]
+    out = [ln for ln in out if not PRIVATE_RE.search(ln)]
+    # the model lines (and the Check line) only get the slots left under the receiver's limit
+    extra = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in model_lines(fig.get("models"), mnames, MAX_LINES - len(out))]
     return [ln for ln in out + extra if not PRIVATE_RE.search(ln)], bool(needs)
 
 

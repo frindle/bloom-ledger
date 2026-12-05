@@ -9,9 +9,13 @@ import bloom_ingest as I
 import bloom_machine_profiles as MPR
 from test_accounting_models import REQUEST_ENERGY, SCHED
 
+
 TZ = "America/Los_Angeles"
 DAY = "2026-11-29"
 NOW = 1796000000
+
+
+ROW = dict(machine_id="m1", model="a", bucket=None, jobs=3, earned_micro=9000, power_micro=1000, wh=10.0, basis="estimated", display_name="A")
 
 
 def midnight(day):
@@ -72,8 +76,9 @@ def test_a_model_not_covering_its_power_is_flagged_and_idle_is_left_out(tmp_path
 def test_largest_earners_first_capped_with_a_more_line(tmp_path):
     db = ledger(tmp_path, {"m%d" % k: (1, 100000 + k * 1000, 10.0) for k in range(11)})
     part, body = model_part(db)
-    names = [ln.split(",")[1].split(":")[0].strip() for ln in part[:8]]
-    assert names == ["m%d" % k for k in range(10, 2, -1)] and part[8] == "+3 more models" and len(part) == 9
+    # the Mac line and the head line take 2 of the 10 slots, so 7 models and the "+N more" line (which counts too)
+    names = [ln.split(",")[1].split(":")[0].strip() for ln in part[:7]]
+    assert names == ["m%d" % k for k in range(10, 3, -1)] and part[7] == "+4 more models" and len(part) == 8 and len(body) == 10
     assert all(not DG.PRIVATE_RE.search(ln) and len(ln) <= DG.MAX_LINE for ln in body)
 
 
@@ -116,3 +121,67 @@ def test_the_day_is_the_digests_local_day_not_utc(tmp_path):
                " VALUES ('late',?,70000,'job','night',10,'m1')", (late + 1,))
     db.commit()
     assert model_part(db)[0] == ["Alpha, night: 1 requests, 20 Wh running requests, earns 35x its power (estimated)"]
+
+
+def test_a_busy_day_never_goes_over_the_receivers_ten_lines_and_keeps_check_and_mac_lines(tmp_path):
+    names = {"big%d" % k: (1, 100000 + k, 10.0) for k in range(12)}
+    names["loser"] = (3, 100, 20.0)
+    db = ledger(tmp_path, names)
+    for k in range(10):                                     # ten more Macs, each its own line, more than the limit alone
+        mid = "x%d" % k
+        db.execute("INSERT INTO power_minutes (machine_id, ts, wh, interval_s, power_ok, dbk_state, other_work, tokens_delta, sandbox_jobs)"
+                   " VALUES (?,?,5,60,1,'idle',0,0,0)", (mid, midnight(DAY) + 3600 * 9))
+        MPR.upsert_profile(db, mid, {"display_name": "Mac%d" % k}, NOW)
+    db.commit()
+    body = DG.lines(DG.figures(db, TZ, DAY))[0]
+    assert len(body) <= 10
+    assert body[-1].startswith("Check:") and body[0].startswith("All Macs: ") and len(body) == 10   # the Check line wins a slot over a Mac line
+    assert any(ln.startswith("Alpha: ") for ln in body[:-1])
+    assert all(not DG.PRIVATE_RE.search(ln) and len(ln) <= DG.MAX_LINE for ln in body)
+
+
+def test_model_lines_only_fill_the_room_they_are_given_and_the_more_line_counts():
+    rows = [dict(ROW, model="m%d" % k, earned_micro=9000 - k) for k in range(5)]
+    fig = {"power_known": True, "rows": rows}
+    for room in range(0, 8):
+        got = DG.model_lines(fig, None, room)
+        assert len(got) <= room
+        if 1 <= room < 5:
+            assert got[-1] == "+%d more models" % (5 - (room - 1)) and len(got) == room
+    assert len(DG.model_lines(fig, None, 5)) == 5 and not DG.model_lines(fig, None, 5)[-1].startswith("+")
+    low = [dict(ROW, model="low", earned_micro=100)] + rows
+    assert DG.model_lines({"power_known": True, "rows": low}, None, 3)[-1].startswith("Check: low")
+
+
+def test_the_basis_label_shows_mixed_for_a_partly_measured_row():
+    got = DG.model_lines({"power_known": True, "rows": [dict(ROW, basis="mixed"), dict(ROW, model="b", basis="measured", earned_micro=1)]})
+    assert got[0].endswith("(mixed)") and got[1].endswith("(measured)")
+
+
+def test_a_measured_model_with_no_jobs_still_gets_a_line_flagged_as_not_covering(tmp_path):
+    db = ledger(tmp_path, {"big": (2, 70000, 20.0)}, measured=True)
+    db.execute("INSERT INTO request_energy (machine_id, ref, model, start_ts, end_ts, energy_j) VALUES ('m1','g','ghost',?,?,7200.0)",
+               (midnight(DAY) + 5, midnight(DAY) + 15))
+    db.commit()
+    part, body = model_part(db)
+    assert any(ln.startswith("Alpha, ghost: 0 requests") and ln.endswith("earns 0.0x its power (measured)") for ln in part)
+    assert any(ln.startswith("Check:") and "ghost on Alpha does not cover" in ln for ln in part)
+
+
+def test_no_model_lines_unless_power_known():
+    assert DG.model_lines({"power_known": False, "rows": [dict(ROW)]}) == []
+    assert DG.model_lines({"power_known": True, "rows": [dict(ROW)]})
+
+
+def test_a_priced_row_without_energy_gets_no_line():
+    assert DG.model_lines({"power_known": True, "rows": [dict(ROW, wh=0.0)]}) == []
+
+
+def test_exactly_max_models_has_no_more_line():
+    rows = [dict(ROW, model="m%d" % k) for k in range(DG.MAX_MODEL_LINES)]
+    assert not any(ln.startswith("+") for ln in DG.model_lines({"power_known": True, "rows": rows}))
+
+
+def test_a_model_name_that_trips_the_receiver_rule_is_dropped(tmp_path):
+    part, body = model_part(ledger(tmp_path, {"qwen-20250514": (3, 70000, 20.0)}))
+    assert all(not DG.PRIVATE_RE.search(ln) for ln in body)

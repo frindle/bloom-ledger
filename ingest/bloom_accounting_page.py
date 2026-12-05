@@ -795,7 +795,7 @@ def script_js():
     const several = Object.keys(names).length > 1 && !m.machine;
     const wrap = el("div", null, "scroll");
     const tb = el("table", null, "inner");
-    tb.appendChild(el("caption", "Earned minus metered power per model, best net first. Each minute's power is shared among the jobs paid in it by tokens; idle, Sandbox, own-work minutes and base rewards are listed last."));
+    tb.appendChild(el("caption", "Earned minus metered power per model, best net first. Each minute's power is shared among the jobs paid in it by tokens; minutes that served tokens with no payment in that minute (serving, unattributed), idle, Sandbox and own-work minutes and base rewards are listed last."));
     const hr = el("tr");
     [["Model", false], ["Jobs", true], ["Earned", true], ["Power", true], ["Net", true], ["$ per kWh", true]].forEach((h) => {
       const th = el("th", h[0], h[1] ? "num" : null);
@@ -808,7 +808,7 @@ def script_js():
     const body = el("tbody");
     for (const r of m.rows) {
       const tr = el("tr");
-      const th = el("th", (r.bucket ? "(" + r.bucket + ")" : r.model) + (several && r.machine_id ? " on " + names[r.machine_id] : ""));
+      const th = el("th", (r.bucket ? "(" + (r.bucket === "unattributed" ? r.model : r.bucket) + ")" : r.model) + (several && r.machine_id ? " on " + names[r.machine_id] : ""));
       th.setAttribute("scope", "row");
       tr.appendChild(th);
       tr.appendChild(cell(r.jobs));
@@ -822,6 +822,7 @@ def script_js():
     wrap.appendChild(tb);
     return wrap;
   }
+  let modelsKey = null;
   async function loadModels(period, machine) {
     const box = $("models-table");
     if (!box) return;
@@ -829,12 +830,13 @@ def script_js():
     if (machine) url += "&machine=" + encodeURIComponent(machine);
     try {
       const r = await fetch(url, { cache: "no-store" });
-      if (!r.ok) { box.replaceChildren(); return; }
+      if (!r.ok) { modelsKey = null; box.replaceChildren(); return; }
       const m = await r.json();
       const lead = $("models-lead");
-      if (lead) lead.textContent = m.power_known ? "Power per model is " + (m.basis === "measured" ? "measured per request" : m.basis === "mixed" ? "measured for some Macs, estimated for the rest" : "estimated from tokens") + "." : (m.power_reason || "Power is not known.");
+      if (lead) lead.textContent = m.power_known ? "Power per model is " + (m.basis === "measured" ? "measured per request" : m.basis === "mixed" ? "measured for some days and Macs, estimated for the rest" : "estimated from tokens") + "." : (m.power_reason || "Power is not known.");
       if (m.rows.length) box.replaceChildren(modelsTable(m)); else box.replaceChildren();
     } catch (e) {
+      modelsKey = null;
       box.replaceChildren();
     }
   }
@@ -1175,7 +1177,8 @@ def script_js():
       if (r.ok) {
         render(await r.json());
         $("banner").hidden = true;
-        loadModels(period, machine ? machine.value : "");
+        const mkey = period + "|" + (machine ? machine.value : "");
+        if (mkey !== modelsKey) { modelsKey = mkey; loadModels(period, machine ? machine.value : ""); }   // only on first load and when a filter changes
       } else {
         $("banner").hidden = false;
       }

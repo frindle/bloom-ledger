@@ -39,6 +39,8 @@ _DDL = (
     "CREATE INDEX IF NOT EXISTS earnings_provider ON earnings (provider_id)",
     "CREATE INDEX IF NOT EXISTS earnings_ts ON earnings (ts)",
     "CREATE INDEX IF NOT EXISTS earnings_job ON earnings (job_id)",
+    # covers the by-model query (bloom_accounting_models) so it reads the index, not the table rows
+    "CREATE INDEX IF NOT EXISTS earnings_models ON earnings (ts, kind, owner_machine, source_machine, model, completion_tokens, micro_usd)",
     # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
     "CREATE TABLE IF NOT EXISTS dbk_machines (dbk_id TEXT PRIMARY KEY, machine_id TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS account_totals (at TEXT PRIMARY KEY, count INTEGER, total_micro_usd INTEGER,"
