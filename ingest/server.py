@@ -52,6 +52,7 @@ import bloom_api_spend as SPD
 import bloom_now_store as NOW
 import bloom_network as NET
 import bloom_shadow as SH
+import bloom_fans_store as FANS
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
@@ -739,6 +740,13 @@ class Handler(BaseHTTPRequestHandler):
                             IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid)))
                     except Exception as e:  # noqa: BLE001
                         log(f"ssd sample skipped {type(e).__name__}")
+                    try:   # the fan speeds ride on the status post too; a bad or missing part never fails it
+                        t = time.time()
+                        got = FANS.record(self.server.db, mid, json.loads(body).get("fans"), t)
+                        if got:
+                            IFX.queue_lines(self.server.db, FANS.influx_lines(IFX.tag_name(self.server.db, mid), got, int(t)))
+                    except Exception as e:  # noqa: BLE001
+                        log(f"fan sample skipped {type(e).__name__}")
             self.reply(code, obj)
         elif self.path == "/v1/client/report":
             try:

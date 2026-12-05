@@ -122,6 +122,7 @@
     if (a.alert === "runaway-process") return `${a.level === "alert" ? "ALERT" : "Note"}: ${who}: ${a.text}`;
     if (a.alert === "settings-restore-failed" || a.alert === "sandbox-watch" || a.alert === "provider-recover-failed") return a.text;
     if (String(a.alert).indexOf("ssd-") === 0) return a.text;
+    if (String(a.alert).indexOf("fan") === 0) return a.text;
     if (a.alert === "settings-drift") return a.text + (a.fix ? ` To put it back, run: ${a.fix}` : "");
     return `${who}: ${a.alert}`;
   }
