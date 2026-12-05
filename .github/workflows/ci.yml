@@ -8,7 +8,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
+    container: python:3.12
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -18,9 +19,9 @@ jobs:
       - run: PYTHONPATH=lib python -m pytest ingest -q
       - run: PYTHONPATH=lib python -m pytest lib -q
       - run: bash tests/update_sh_test.sh
-      - run: sudo apt-get install -y shellcheck && shellcheck -S warning client/install.sh deploy/mac/*.sh update.sh tests/e2e/*.sh
+      - run: apt-get update && apt-get install -y shellcheck && shellcheck -S warning client/install.sh deploy/mac/*.sh update.sh tests/e2e/*.sh
   image:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     needs: test
     steps:
       - uses: actions/checkout@v4
@@ -42,20 +43,21 @@ jobs:
 
   browser:
     name: browser new-user path (compose)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install playwright && playwright install --with-deps chromium
       - name: start the compose stack
         run: |
           docker compose up -d --build
           for i in $(seq 1 40); do curl -fsS http://127.0.0.1:8787/healthz && break; sleep 2; done
       - name: walk the new-user path in a browser
         run: |
-          python tests/e2e/browser_newuser.py http://127.0.0.1:8787 shots
+          mkdir -p shots
+          docker run --rm --network host -v "$PWD:/w" -w /w python:3.12 bash -c \
+            'pip install playwright && playwright install --with-deps chromium && python tests/e2e/browser_newuser.py http://127.0.0.1:8787 shots'
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -68,7 +70,7 @@ jobs:
 
   upgrade:
     name: upgrade keeps data (old update.sh install)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","unraid"]') || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
