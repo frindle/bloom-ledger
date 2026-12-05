@@ -361,9 +361,10 @@ def test_autopilot_on_is_recorded_as_the_reason_and_the_mac_is_left_alone(tmp_pa
     assert (w["hours"], w["agree_pct"], w["ledger_switches"], w["served_switches"], w["diff_micro"]) == (0.03, 100.0, 0, 0, 0)
     assert db.execute("SELECT COUNT(*) FROM shadow_switch").fetchone()[0] == 0
     dom = run_home(tmp_path, d)                                       # the page says why
-    assert [li["text"] for li in find(dom, "shadow-now")["children"]] == [
-        "Studio One: both are on Model-A (median $864.00 a day). The ledger's pick: Model-B (median $1,728.00 a day across 50 Macs"
-        " with this chip, fits in memory, on this Mac's disk). The ledger would leave this Mac's model alone: Darkbloom autopilot on."]
+    [li] = find(dom, "shadow-now")["children"]
+    assert li["text"] == "Studio One: prefers Model-B ($1,728.00 vs $864.00/day); left alone: Darkbloom autopilot on."
+    assert li["attrs"]["title"] == ("Ledger's pick Model-B: median $1,728.00 a day across 50 Macs with this chip, fits in memory,"
+                                    " on this Mac's disk")
     basis = find(dom, "shadow-basis")["text"]
     assert "has Darkbloom's own autopilot on" in basis and "serves more than one model" in basis and "older than 8 days" in basis
     # paused: the ledger chooses again, and switches one post later
@@ -529,8 +530,9 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     assert html.index('id="mach-h"') < html.index('id="shadow-h"') < html.index('id="period"')
     dom = run_home(tmp_path, d)
     heads = [c["text"] for c in find(dom, "shadow-head")["children"][0]["children"]]
-    assert heads == ["Mac", "Same model (hours compared)", "Switches: ledger / as served", "Inference earned", "As served (est.)",
-                     "Ledger's picks (est.)", "Difference (est.)"]
+    assert heads == ["Mac", "Same model", "Switches", "Earned", "Served (est.)", "Ledger (est.)", "Difference"]
+    tips = [c["attrs"].get("title", "") for c in find(dom, "shadow-head")["children"][0]["children"]]
+    assert tips[0] == "" and all(tips[1:]) and "~ = matched to a Mac" in tips[3]
     one, two, three, total = table_rows(dom)
     assert one == ["Studio One", "16.7% (0.1 h)", "1 / 1", "~$1.00", "$3.00", "$6.20", "+$3.20 (+106.7%)"]
     assert two == ["mac2", "100% (0.02 h)", "0 / 0", "$0.00", "$1.20", "$1.20", "$0.00 (0%)"]
@@ -538,13 +540,11 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     assert total == ["Total", "28.6% (0.12 h)", "1 / 1", "$1.00", "$4.20", "$7.40", "+$3.20 (+76.2%)"]
     assert find(dom, "shadow-rows")["children"][-1]["class"] == "total"
     now_lines = [li["text"] for li in find(dom, "shadow-now")["children"]]
-    assert now_lines[0] == ("Studio One: the ledger would be serving Model-B (median $1,728.00 a day); the Mac is serving Model-C"
-                            " (median $432.00 a day). The ledger's pick: Model-B (median $1,728.00 a day across 50 Macs with this"
-                            " chip, fits in memory, on this Mac's disk).")
-    assert now_lines[1].startswith("mac2: both are on Model-B") and now_lines[2] == "mac3: no status yet."
-    assert find(dom, "shadow-cap")["text"] == "Shadow has run since 2027-01-15 08:00 UTC. Showing the last 24 hours."
+    assert now_lines[0] == "Studio One: ledger would serve Model-B ($1,728.00/day), Mac serves Model-C ($432.00/day)."
+    assert now_lines[-1] == "mac3: no status yet." and not any(t.startswith("mac2:") for t in now_lines)   # mac2 agrees: no line
+    assert find(dom, "shadow-cap")["text"] == "Running since 2027-01-15 08:00 UTC."
     basis = find(dom, "shadow-basis")["text"]
-    assert "estimates" in basis and "60 seconds where it has no measurement" in basis and "once every 30 minutes" in basis
+    assert "Estimates" in basis and "60 seconds where it has no measurement" in basis and "once every 30 minutes" in basis
     assert find(dom, "shadow-note")["text"] == ""
     later = SH.summary(db, NOW + 3 * 86400, ["mac1"])                      # the period buttons redraw from the same answer
     dom = run_home(tmp_path, later)
@@ -552,7 +552,7 @@ def test_home_page_shows_the_comparison_per_mac_and_in_total(tmp_path):
     assert find(dom, "shadow-note")["text"] == "Darkbloom's network numbers are more than two hours old."
     dom = run_home(tmp_path, later, [{"do": "click", "id": "shadow-all"}])
     assert [find(dom, "shadow-" + w)["attrs"]["aria-pressed"] for w in ("24h", "7d", "all")] == ["false", "false", "true"]
-    assert table_rows(dom)[0] == ["mac1"] + one[1:] and "Showing the whole time shadow has run." in find(dom, "shadow-cap")["text"]
+    assert table_rows(dom)[0] == ["mac1"] + one[1:] and find(dom, "shadow-cap")["text"].startswith("Running since ")
     empty = SH.summary(sqlite3.connect(":memory:"), NOW, ["mac1"])
     dom = run_home(tmp_path, empty)
     assert find(dom, "shadow-note")["text"] == "Nothing to compare yet. It starts with each Mac's next status report."
