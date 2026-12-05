@@ -14,6 +14,8 @@
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
   GET  /v1/now/sandbox  each Mac's live Sandbox jobs, slots, mode and age only (small, no DB_LOCK; the pages poll it every ~5 s)
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
+  GET  /v1/autopilot/journal?mac=&days=   what Darkbloom's Autopilot changed on each Mac (newest first), with an earnings check per
+                           change and a per-Mac summary; GET /autopilot is the page for it
   GET  /v1/fleet/shadow    shadow mode: what automatic switching would have done on each Mac against what it served, per Mac
                            and in total over 24 h, 7 days and since shadow started (estimates; it never switches anything)
   GET  /v1/settings/pins   each Mac's reported settings next to the values the owner pinned, plus "panel": the per-Mac control
@@ -52,6 +54,8 @@ import bloom_api_spend as SPD
 import bloom_now_store as NOW
 import bloom_network as NET
 import bloom_shadow as SH
+import bloom_autopilot_journal as APJ
+import bloom_autopilot_page as APP
 import bloom_fans_store as FANS
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
@@ -572,6 +576,30 @@ class Handler(BaseHTTPRequestHandler):
                 today = ACF.utc_today()
                 self.reply(200, NOW.view(self.server.db, now, ids, MPR.list_profiles(self.server.db), today,
                                          ACF.effective_settings(self.server.db, today)["values"]))
+        elif self.path.split("?", 1)[0] == "/v1/autopilot/journal":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                days = int((q.get("days") or ["30"])[0])
+                if not 1 <= days <= 400:
+                    raise ValueError
+            except ValueError:
+                self.reply(400, {"error": "days must be 1 to 400"})
+                return
+            mac = (q.get("mac") or [None])[0]
+            with DB_LOCK:
+                ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+                if mac is not None and mac not in ids:
+                    self.reply(404, {"error": "unknown machine"})
+                    return
+                AX.create_schema(self.server.db)
+                APJ.ready(self.server.db)
+                self.server.db.commit()
+                names = MPR.names(self.server.db)
+            with books_reader(self.server.db) as rdb:   # the earnings reads can take seconds: not under DB_LOCK
+                out = APJ.view(rdb, time.time(), ids, names, mac, days)
+            self.reply(200, out)
+        elif self.path == "/autopilot":
+            self.send_html(APP.page())
         elif self.path == "/v1/fleet/shadow":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
