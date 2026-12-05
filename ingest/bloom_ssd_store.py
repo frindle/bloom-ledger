@@ -13,8 +13,11 @@ import datetime as dt
 
 HEALTH = ("percentage_used", "available_spare", "available_spare_threshold", "critical_warning", "media_errors",
           "unsafe_shutdowns", "bytes_written_life", "bytes_read_life", "capacity_bytes")
+ATTR_INT = ("dbk_written", "user_written", "swapout_bytes")   # bytes since the previous client sample, by who wrote them
+ATTR = ATTR_INT + ("top_writers",)                            # top_writers: "name=bytes,name=bytes" (3 at most)
 SCHEMA = ("CREATE TABLE IF NOT EXISTS ssd_samples (machine_id TEXT NOT NULL, sampled_at REAL NOT NULL, boot INTEGER NOT NULL,"
-          " bytes_written INTEGER NOT NULL, " + ", ".join(h + " INTEGER" for h in HEALTH) + ", PRIMARY KEY (machine_id, sampled_at))")
+          " bytes_written INTEGER NOT NULL, " + ", ".join(h + " INTEGER" for h in HEALTH) + ", "
+          + ", ".join(a + " INTEGER" for a in ATTR_INT) + ", top_writers TEXT, PRIMARY KEY (machine_id, sampled_at))")
 LIMITS = {"percentage_used": 255, "available_spare": 100, "available_spare_threshold": 100, "critical_warning": 255, "capacity_bytes": 10 ** 15}
 
 
@@ -25,6 +28,9 @@ def ensure(db):
     for h in HEALTH:
         if h not in have:
             db.execute("ALTER TABLE ssd_samples ADD COLUMN %s INTEGER" % h)
+    for a in ATTR:
+        if a not in have:
+            db.execute("ALTER TABLE ssd_samples ADD COLUMN %s %s" % (a, "TEXT" if a == "top_writers" else "INTEGER"))
 
 
 MIN_GAP_S = 240           # keep at most one sample per 4 minutes per Mac (the Mac posts every minute)
@@ -39,6 +45,22 @@ def _int(v, lo=0, hi=MAX_COUNTER):
     return v if isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi else None
 
 
+MAX_ATTR = 10 ** 13          # 10 TB between two samples is not a believable figure
+_NAME_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ")
+
+
+def clean_writers(v):
+    """The top_writers string re-built from its valid "name=bytes" parts (3 at most, a safe basename each), or None."""
+    if not isinstance(v, str):
+        return None
+    out = []
+    for part in v[:400].split(",")[:3]:
+        name, eq, n = part.rpartition("=")
+        if eq and name and len(name) <= 40 and all(c in _NAME_OK for c in name) and n.isdigit() and len(n) <= 14:
+            out.append("%s=%d" % (name, int(n)))
+    return ",".join(out) or None
+
+
 def clean(ssd, now):
     """{"boot", "bytes_written", <health fields>} from a snapshot's "ssd" part (a health field that is not believable becomes
     None), or None when the counter or the boot time is missing or not believable."""
@@ -50,6 +72,9 @@ def clean(ssd, now):
     out = {"boot": boot, "bytes_written": written}
     for k in HEALTH:
         out[k] = _int(ssd.get(k), 0, LIMITS.get(k, MAX_COUNTER))
+    for k in ATTR_INT:   # absent from an older client: None
+        out[k] = _int(ssd.get(k), 0, MAX_ATTR)
+    out["top_writers"] = clean_writers(ssd.get("top_writers"))
     return out
 
 
@@ -64,9 +89,9 @@ def record(db, machine_id, ssd, now):
                       (machine_id,)).fetchone()
     if last and now - last[0] < MIN_GAP_S:
         return None
-    cols = ("machine_id", "sampled_at", "boot", "bytes_written") + HEALTH
+    cols = ("machine_id", "sampled_at", "boot", "bytes_written") + HEALTH + ATTR
     db.execute("INSERT OR REPLACE INTO ssd_samples (%s) VALUES (%s)" % (", ".join(cols), ",".join("?" * len(cols))),
-               (machine_id, now, c["boot"], c["bytes_written"]) + tuple(c[k] for k in HEALTH))
+               (machine_id, now, c["boot"], c["bytes_written"]) + tuple(c[k] for k in HEALTH + ATTR))
     db.execute("DELETE FROM ssd_samples WHERE machine_id = ? AND sampled_at < ?", (machine_id, now - KEEP_DAYS * DAY))
     db.commit()
     if not last:
@@ -146,16 +171,22 @@ def summary(s):
 def view(db, ids, now, days=30):
     """GET /v1/ssd: {"machines": [{"machine_id", "days", "summary", ...}]} for every machine in `ids`."""
     import bloom_ssd_health as H
+    import bloom_ssd_watch as W
     days = max(1, min(int(days), 365))
     out = []
     for mid in ids:
         s = series(db, mid, now, days)
-        out.append({"machine_id": mid, "series": s, "summary": H.overview(db, mid, now) if s else None})
+        out.append({"machine_id": mid, "series": s, "summary": H.overview(db, mid, now) if s else None,
+                    "attribution": W.attribution_view(db, mid, now) if s else None})
     return {"at": now, "machines": out}
 
 
-def influx_line(machine_id, written_since_last, counter, ts, name=None):
+def influx_line(machine_id, written_since_last, counter, ts, name=None, attr=None):
+    """The per-sample point; `attr` (a `clean` result) adds the attribution fields it has."""
     import bloom_influx as IFX
-    return IFX.line("bloom_ssd", {"machine": name or machine_id},
-                    {"written_bytes": (written_since_last, "i"), "counter_bytes": (counter, "i")}, ts)
+    fields = {"written_bytes": (written_since_last, "i"), "counter_bytes": (counter, "i")}
+    fields.update({k: (attr[k], "i") for k in ATTR_INT if attr and attr.get(k) is not None})
+    if attr and attr.get("top_writers"):
+        fields["top_writers"] = attr["top_writers"]
+    return IFX.line("bloom_ssd", {"machine": name or machine_id}, fields, ts)
 

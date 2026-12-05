@@ -28,6 +28,7 @@ import bloom_accounting_index as IX
 import bloom_accounting_report as RP
 import bloom_machine_profiles as MPR
 import bloom_ssd_health as SSDH
+import bloom_ssd_watch as SSDW
 
 APP = "bloom"
 ROUTE = "/api/digest-lines"
@@ -151,7 +152,19 @@ def figures(db, tz, day):
             o = None
         if o and o["warnings"]:
             ssd[mid] = o["warnings"]
-    return {"fleet": fleet, "machines": machines, "counts": _counts(db, dlo, dhi), "ssd": ssd}
+    ssd_use = []
+    for mid, name, _f in machines:   # one line per Mac: yesterday's internal writes, the 7-day average, who wrote them, wear
+        try:
+            day_b = SSDH.written_between(db, mid, dlo, dhi)
+            if day_b is None:
+                continue
+            week_b = SSDH.written_between(db, mid, dhi - 7 * 86400, dhi) or 0
+            _first, latest = SSDH.first_and_latest(db, mid)
+            ssd_use.append(SSDW.digest_line(name, day_b, week_b, SSDW.split(db, mid, dlo, dhi),
+                                            latest["percentage_used"] if latest else None))
+        except sqlite3.OperationalError:
+            continue
+    return {"fleet": fleet, "machines": machines, "counts": _counts(db, dlo, dhi), "ssd": ssd, "ssd_use": ssd_use}
 
 
 def lines(fig):
@@ -183,6 +196,7 @@ def lines(fig):
                 name, hours(d["minutes"]), hours(usual)))
         elif d["minutes"] >= LOW_SHARE * f["day_minutes"] and d["paid_minutes"] == 0 and (f["base_earned"] or 0) > 0:
             needs.append("%s logged %s h but did no paid work: check Darkbloom is serving" % (name, hours(d["minutes"])))
+    out.extend(fig.get("ssd_use") or [])
     for mid, name, _f in fig["machines"]:
         if mid in (fig.get("ssd") or {}):
             needs.append("%s: %s (check AppleCare)" % (name, "; ".join(fig["ssd"][mid])))
