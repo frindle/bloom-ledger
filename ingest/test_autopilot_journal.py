@@ -41,8 +41,9 @@ def op(**k):
     return d
 
 
-def rows(c, **where):
-    return [J._row(r) for r in c.execute("SELECT " + ",".join(J.COLS) + " FROM autopilot_journal ORDER BY id")]
+def rows(c):
+    return [J._row(r) for r in c.execute("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models,"
+                                                  " to_models, loaded, unloaded, result, started_at, finished_at FROM autopilot_journal ORDER BY id")]
 
 
 def earn(c, ts, micro, model="m2", mac=MID, kind="inference", n=[0]):

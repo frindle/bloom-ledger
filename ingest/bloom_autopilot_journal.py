@@ -17,7 +17,6 @@ import datetime as dt
 import json
 import sqlite3
 
-import bloom_accounting_index as IX
 import bloom_advice as ADV
 import bloom_network as NET
 
@@ -198,22 +197,23 @@ def change_of(row):
 
 def _window(db, mid, lo, hi):
     """Inference earnings of one Mac in [lo, hi). Base and Sandbox pay do not depend on the model, so they are left out."""
-    return db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE " + IX.EARN_MACHINE_SQL + " = ? AND ts >= ? AND ts < ?"
-                      " AND COALESCE(kind, '') NOT IN ('base', 'sandbox')", (mid, lo, hi)).fetchone()[0]
+    return db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
+                      " AND ts >= ? AND ts < ? AND COALESCE(kind, '') NOT IN ('base', 'sandbox')", (mid, lo, hi)).fetchone()[0]
 
 
 def _model_earned(db, mid, models, lo, hi):
-    if not models or hi <= lo:
+    """What `models` earned on this Mac in [lo, hi): one query per model (a Mac holds a handful)."""
+    if hi <= lo:
         return 0
-    return db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE " + IX.EARN_MACHINE_SQL + " = ? AND ts >= ? AND ts < ?"
-                      " AND model IN (%s)" % ",".join("?" * len(models)), (mid, lo, hi, *models)).fetchone()[0]
+    return sum(db.execute("SELECT COALESCE(SUM(micro_usd), 0) FROM earnings WHERE COALESCE(earnings.owner_machine, earnings.source_machine) = ?"
+                          " AND ts >= ? AND ts < ? AND model = ?", (mid, lo, hi, m)).fetchone()[0] for m in models)
 
 
 def _data(db):
     """(latest earnings ts, {Macs that have any earnings row}); (None, set()) when the earnings table does not exist yet."""
     try:
         through = db.execute("SELECT MAX(ts) FROM earnings").fetchone()[0]
-        macs = {r[0] for r in db.execute("SELECT DISTINCT " + IX.EARN_MACHINE_SQL + " FROM earnings")}
+        macs = {r[0] for r in db.execute("SELECT DISTINCT COALESCE(earnings.owner_machine, earnings.source_machine) FROM earnings")}
     except sqlite3.OperationalError:
         return None, set()
     return through, macs
@@ -344,7 +344,8 @@ def view(db, now, ids, names=None, mac=None, days=30):
     machines, journal = [], []
     for mid in sorted(set(ids)) if mac is None else [mac]:
         at, snap = snaps.get(mid, (None, None))
-        rows = [_row(r) for r in db.execute("SELECT " + ",".join(COLS) + " FROM autopilot_journal WHERE machine_id = ? AND at >= ?"
+        rows = [_row(r) for r in db.execute("SELECT id, machine_id, at, kind, op_key, op_kind, reason, phase_from, phase_to, from_models, to_models, loaded, unloaded,"
+                                            " result, started_at, finished_at FROM autopilot_journal WHERE machine_id = ? AND at >= ?"
                                             " ORDER BY at DESC, id DESC LIMIT ?",
                                             (mid, now - max(days, 30) * DAY_S, MAX_ROWS))]
         chip = ADV.chip_of(snap, ADV.described_for(db, mid))
