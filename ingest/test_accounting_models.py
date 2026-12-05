@@ -834,8 +834,8 @@ def test_both_plans_of_the_payment_match_return_the_same_rows():
     for k in range(6):
         request(db, "r%d" % k, T0 + 60 * k, 3600.0, model=("a", "b", None)[k % 3], machine=("m4", "m5")[k % 2], job="J%d" % k)
         earn(db, T0 + 86400 + 60 * k, 900, ("a", "b", "")[k % 3], 4, machine=("m4", "m5")[k % 3 % 2], job="J%d" % k)
-    for mac in (None, "m4"):
-        args = (mac, mac, T0, T0 + 3 * 86400)
+    for mac in ("m4", "m5"):
+        args = (mac, T0, T0 + 3 * 86400, mac)
         one = sorted(db.execute(MD._PAID_BY_REQUEST_SQL, args), key=repr)
         assert one and one == sorted(db.execute(MD._PAID_BY_PAYMENT_SQL, args), key=repr)
 
@@ -925,6 +925,39 @@ def test_a_partial_request_is_left_out_like_a_contended_one():
     assert by(run(db))["m4", "alpha"]["basis"] == "estimated"
 
 
+def test_a_request_counts_for_a_payment_only_when_their_models_are_the_same():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)
+    minute(db, T0 + 60, wh=100.0, tok=4)
+    request(db, "r1", T0 + 2, 3600.0 * 30, model=None, job="J1")      # the request row has no model
+    earn(db, T0 + 65, 900, "alpha", 4, job="J1")                      # the payment is alpha's: not tied
+    out = run(db)
+    no_negative(out)
+    r = by(out)
+    assert r["m4", "alpha"]["basis"] == "estimated" and r["m4", "alpha"]["wh"] == pytest.approx(100.0)
+    assert r["m4", "unknown"]["wh"] == pytest.approx(30.0) and r["m4", "idle"]["wh"] == pytest.approx(70.0)
+    assert out["totals"]["wh"] == pytest.approx(200.0)
+    db.execute("UPDATE request_energy SET model = 'alpha'")           # the same model: tied, so measured
+    r = by(run(db))
+    assert r["m4", "alpha"]["basis"] == "measured" and r["m4", "alpha"]["wh"] == pytest.approx(30.0)
+
+
+def test_a_sandbox_flagged_request_is_left_out_so_it_cannot_crowd_out_a_clean_one():
+    db = make()
+    minute(db, T0, wh=100.0, tok=4)                                   # a plain minute
+    minute(db, T0 + 60, wh=300.0, tok=4, sbx=1)                       # the Sandbox VM ran here
+    minute(db, T0 + 120, wh=10.0, tok=4)
+    earn(db, T0 + 125, 900, "alpha", 4, job="J1")
+    earn(db, T0 + 126, 900, "beta", 4, job="J2")
+    request(db, "r1", T0, 3600.0 * 300, dur=120.0, flags="sandbox", job="J1")   # the VM's load is in its 300 Wh
+    request(db, "r2", T0 + 10, 3600.0 * 50, model="beta", job="J2")             # clean: 50 Wh, all in the plain minute
+    out = run(db)
+    no_negative(out)
+    r = by(out)
+    assert r["m4", "beta"]["wh"] == pytest.approx(50.0) and r["m4", "beta"]["basis"] == "measured"
+    assert r["m4", "alpha"]["basis"] == "estimated"
+
+
 def test_estimated_models_get_their_own_cost_and_the_free_part_gets_the_rest():
     db = make()
     minute(db, T0, wh=100.0, tok=4)
@@ -951,6 +984,117 @@ def test_two_payments_of_no_model_and_unknown_cannot_claim_the_same_freed_weight
     r = case()
     assert r["m4", "unknown"]["wh"] == 0.0 and r["m4", "unknown"]["basis"] == "measured"
     assert r["m4", "unattributed"]["wh"] == pytest.approx(100.0)
+
+
+def test_an_unrequested_payment_in_the_utc_day_before_the_local_day_keeps_the_day_estimated():
+    """A Los Angeles day starts in the middle of a UTC day: the payment with no request row, in the early hours of that UTC
+    day, is outside the report's period but inside the UTC day, so the model's day is estimated whichever way it is cut."""
+    for model in ("alpha", ""):                           # "" is a payment and a request with no model
+        db = make()
+        early = utc(2026, 10, 15, 2, 0)                   # 19:00 the day before in Los Angeles, the same UTC day
+        minute(db, early, wh=100.0, tok=4)
+        earn(db, early + 5, 500, model, 4, job="X1")      # no request row
+        t = utc(2026, 10, 15, 10, 0)
+        minute(db, t, wh=100.0, tok=4)
+        request(db, "r1", t + 2, 3600.0 * 10, model=model, job="J1")
+        earn(db, t + 30, 900, model or None, 4, job="J1")
+        label = model or "unknown"
+        day = by(MD.model_net(db, DAY, DAY, settings=S, tz="America/Los_Angeles"))
+        assert day["m4", label]["basis"] == "estimated" and day["m4", label]["wh"] == pytest.approx(100.0)
+        parts = [MD.model_net(db, d, d, settings=S, tz="America/Los_Angeles") for d in ("2026-10-14", DAY)]
+        check_sum(parts, MD.model_net(db, "2026-10-14", DAY, settings=S, tz="America/Los_Angeles"), model)
+
+
+def test_a_day_outside_the_period_is_settled_through_a_tie_to_a_third_day():
+    db = make()
+    for d, job in ((14, "JA"), (15, "JB")):
+        t = utc(2026, 10, d, 23, 59)
+        minute(db, t, wh=100.0, tok=4)
+        minute(db, t + 60, wh=100.0, tok=4)
+        request(db, "r" + job, t + 2, 3600.0 * 10, job=job)
+        earn(db, t + 90, 900, "alpha", 4, job=job)         # paid just after UTC midnight, on the next day
+    parts = [MD.model_net(db, d, d, settings=S) for d in ("2026-10-15", "2026-10-16")]
+    check_sum(parts, MD.model_net(db, "2026-10-15", "2026-10-16", settings=S), "third day")
+
+
+def check_sum(parts, whole, ctx):
+    """The reports of the parts add up, row by row, to the report of the whole."""
+    acc = {}
+    for out in parts:
+        for k, r in by(out).items():
+            for f in ("wh", "power_micro", "earned_micro", "jobs"):
+                acc[(k, f)] = acc.get((k, f), 0) + r[f]
+    w = by(whole)
+    for lab in {k for k, _f in acc} | set(w):
+        for f in ("wh", "power_micro", "earned_micro", "jobs"):
+            assert acc.get((lab, f), 0) == pytest.approx(w[lab][f] if lab in w else 0, abs=1e-4), (ctx, lab, f)
+
+
+def fleet(rnd):
+    """Two Macs over 30 hours from 20:00 on 30 October: gaps, Sandbox minutes, requests of 3 s to 5 min (with another
+    model or none, flagged, with a duplicate row for the job or on the other Mac) tied to payments that land from a second to
+    eight hours later, some paid on the other Mac or under another model, and payments with no request."""
+    db = make()
+    n = 0
+    base = utc(2026, 10, 30, 20, 0)
+    for mac, other in (("m4", "m5"), ("m5", "m4")):
+        for k in range(0, 60 * 30, 7):
+            ts = base + 60 * k
+            kind = rnd.choice(("gpu", "gpu", "gpu", "idle", "other", "sbx", "gap"))
+            minute(db, ts, wh=rnd.choice((0.0, 10.0, 100.0)), tok=4 if kind in ("gpu", "sbx") else 0, other=int(kind == "other"),
+                   sbx=int(kind == "sbx"), ok=int(kind != "gap"), machine=mac)
+            for j in range(1, 7):                          # neighbours, so a long request can be clean
+                minute(db, ts + 60 * j, wh=rnd.choice((5.0, 50.0)), tok=rnd.choice((0, 4)), machine=mac)
+            if rnd.random() < 0.6:
+                n += 1
+                st = ts + rnd.randint(0, 50)
+                dur = rnd.choice((3.0, 30.0, 100.0, 330.0))
+                model = rnd.choice(("a", "a", "b", None))
+                request(db, "r%d" % n, st, rnd.choice((0.0, 3600.0 * 5, 3600.0 * 80)), model=model, dur=dur,
+                        flags=rnd.choice((None, None, None, None, "partial", "contended", "short", "estimated", "sandbox")),
+                        machine=mac, job="J%d" % n)
+                if rnd.random() < 0.15:
+                    request(db, "d%d" % n, st + 1, 3600.0 * 3, model=model, dur=10.0, machine=rnd.choice((mac, other)), job="J%d" % n)
+                if rnd.random() < 0.85:
+                    late = rnd.choice((1, 20, 90, 4000, 30000))
+                    earn(db, int(st + dur + late), 1000, model if rnd.random() < 0.9 else rnd.choice(("a", "b", "", None)),
+                         rnd.choice((0, 4, 40)), machine=mac if rnd.random() < 0.85 else other,
+                         owner=rnd.choice((None, None, mac, other)), job="J%d" % n)
+            if rnd.random() < 0.12:
+                earn(db, ts + rnd.randint(0, 59), 500, rnd.choice(("a", "b", None, "unknown")), 4, machine=mac)
+            if rnd.random() < 0.04:
+                earn(db, ts + 3, 70, None, 0, kind=rnd.choice(("sandbox", "base")), machine=mac)
+    return db
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_local_days_and_months_add_up_to_their_range_and_a_mac_filter_agrees_on_random_fleets(seed):
+    db = fleet(random.Random(1000 + seed))
+    days = ["2026-10-30", "2026-10-31", "2026-11-01", "2026-11-02"]
+    for tz in ("UTC", "America/Los_Angeles", "Asia/Kolkata"):
+        parts = [MD.model_net(db, d, d, settings=S, tz=tz) for d in days]
+        whole = MD.model_net(db, days[0], days[-1], settings=S, tz=tz)
+        for o in parts + [whole]:
+            no_negative(o)
+        check_sum(parts, whole, (seed, tz))
+        check_sum([MD.model_net(db, days[0], days[1], settings=S, tz=tz), MD.model_net(db, days[2], days[3], settings=S, tz=tz)],
+                  whole, (seed, tz, "months"))
+        for mac in ("m4", "m5"):
+            one = by(MD.model_net(db, days[0], days[-1], machine=mac, settings=S, tz=tz))
+            mine = {k: r for k, r in by(whole).items() if k[0] == mac}
+            assert {k: (round(r["wh"], 5), r["power_micro"], r["earned_micro"], r["jobs"], r["basis"]) for k, r in one.items()} == \
+                {k: (round(r["wh"], 5), r["power_micro"], r["earned_micro"], r["jobs"], r["basis"]) for k, r in mine.items()}, (seed, tz, mac)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_both_plans_give_the_same_report_on_random_fleets(seed, monkeypatch):
+    db = fleet(random.Random(1000 + seed))
+    ref = MD.model_net(db, "2026-10-30", "2026-11-02", settings=S)
+    monkeypatch.setattr(MD, "_PAID_BY_REQUEST_SQL", MD._PAID_BY_PAYMENT_SQL)
+    assert MD.model_net(db, "2026-10-30", "2026-11-02", settings=S) == ref
+    monkeypatch.undo()
+    monkeypatch.setattr(MD, "_PAID_BY_PAYMENT_SQL", MD._PAID_BY_REQUEST_SQL)
+    assert MD.model_net(db, "2026-10-30", "2026-11-02", settings=S) == ref
 
 
 PROP_EARLY = utc(2026, 10, 30, 18, 0)
@@ -981,7 +1125,7 @@ def prop_db(rnd, template):
                 dur = rnd.choice((4.0, 30.0, 61.0, 150.0, 300.0))
                 model = rnd.choice(("a", "a", "b", "c", None))
                 request(db, "r%d" % n, st, rnd.choice((None, 0.0, 3600.0 * 10, 3600.0 * 60, 3600.0 * 400)), model=model, dur=dur,
-                        flags=rnd.choice((None, None, None, None, None, "contended", "short,contended", "partial", "estimated,partial")),
+                        flags=rnd.choice((None, None, None, None, None, "contended", "short,contended", "partial", "estimated,partial", "sandbox")),
                         machine=mac, job="J%d" % n)
                 if rnd.random() < 0.8:
                     late = rnd.choice((1, 30, 200, 700)) if ts >= PROP_T else 30 * 3600 + rnd.randint(0, 600)
@@ -1008,7 +1152,7 @@ def prop_oracle(db):
             "SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j, flags, job_id FROM request_energy"):
         first = int(st // 60)
         last = max(first, math.ceil(en / 60) - 1)
-        left_out = (bool({"contended", "partial"} & set((flags or "").split(","))) or joules is None or joules < 0
+        left_out = (bool({"contended", "partial", "sandbox"} & set((flags or "").split(","))) or joules is None or joules < 0
                     or first // 1440 != last // 1440 or any((m, k) not in good for k in range(first, last + 1)))
         for d in range(first // 1440, last // 1440 + 1):
             status[(m, model, d)] = not left_out and status.get((m, model, d), True)
@@ -1022,9 +1166,9 @@ def prop_oracle(db):
     for m, model, ts, job in pays:
         k = (m, model, ts // 86400)
         total[k] = total.get(k, 0) + 1
-        covered[k] = covered.get(k, 0) + any(r in clean for r in tied.get((m, job), ()))
+        covered[k] = covered.get(k, 0) + any(r in clean and r[1] == model for r in tied.get((m, job), ()))
     measured = {k for k in clean if covered.get(k, 0) == total.get(k, 0)}
-    freed = {(m, model, ts // 86400) for m, model, ts, job in pays if any(r in measured for r in tied.get((m, job), ()))}
+    freed = {(m, model, ts // 86400) for m, model, ts, job in pays if any(r in measured and r[1] == model for r in tied.get((m, job), ()))}
     return measured, req_wh, freed
 
 

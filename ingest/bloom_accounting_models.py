@@ -5,7 +5,7 @@ summary uses) and its Wh is shared out once, in this order:
   1. A Sandbox minute goes whole to the "sandbox" bucket, and an own-work minute with no job payment in it whole to
      "other". Measured requests get nothing from them.
   2. Estimates: each Darkbloom job payment that lands in the minute takes its share of the minute, weighted by its
-     completion tokens (at least 1 per job), unless its own request (same job id, same Mac) was measured, on any day.
+     completion tokens (at least 1 per job), unless its own request (same job id, same Mac, same model) was measured, on any day.
      The share such a payment would have taken is free.
   3. Measured requests take their measured Wh from the free part. A request's energy is split over the minutes it ran
      by seconds of overlap; when the requests in a minute want more than is free, they are all scaled down together.
@@ -16,15 +16,16 @@ measurement and the estimate disagree, the cap decides. A minute without a good 
 base rewards are a "base" bucket with no power.
 
 Measured energy comes from the request_energy table (measured whole-system energy per request, owned by the energy
-branch). A request is left out when it is contended or partial, has no energy, crosses a UTC midnight, or touches a
+branch). A request is left out when it is contended, partial or sandbox, has no energy, crosses a UTC midnight, or touches a
 minute without a good reading. A (Mac, model, UTC day) is measured only when it has a request that is not left out, none
 that is (a left-out request counts on every day it touches), and every job payment of that Mac and model that day is
-tied by job id to a request that counts; otherwise the whole key keeps its estimate, so no payment's energy is dropped
+tied by job id to a request that counts (same Mac, same model); otherwise the whole key keeps its estimate, so no payment's energy is dropped
 for lack of a request. Whether a day is measured depends on that day's data alone, so daily reports add up to the report
 of their range.
 
 The buckets and models of a period add up to the summary's earnings and metered power cost for the same period and
 Mac. Bookkeeping estimates, not tax advice."""
+import itertools
 import math
 
 import bloom_accounting_config as CF
@@ -41,13 +42,12 @@ DAY_S = 86400
 DAY_MIN = 1440
 _NO_DAYS = frozenset()
 
-# Every request that overlaps [first, end) of the window: (Mac, model, start, end, joules, flagged), flagged being
-# contended (your own work ran during it) or partial (its energy is known to miss part of the request).
-_REQUESTS_SQL = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j,"
-                 " COALESCE(',' || flags || ',', '') LIKE '%,contended,%' OR COALESCE(',' || flags || ',', '') LIKE '%,partial,%'"
-                 " FROM request_energy WHERE start_ts < ? AND end_ts >= ?")
+# Every request of one Mac that overlaps [first, end) of the window: (Mac, model, start, end, joules, flagged), flagged being
+# contended (your own work ran during it), partial (its energy is known to miss part of the request) or sandbox (the
+# Sandbox VM's load is in its energy).
 _REQUESTS_MAC_SQL = ("SELECT machine_id, COALESCE(NULLIF(model, ''), 'unknown'), start_ts, end_ts, energy_j,"
                      " COALESCE(',' || flags || ',', '') LIKE '%,contended,%' OR COALESCE(',' || flags || ',', '') LIKE '%,partial,%'"
+                 " OR COALESCE(',' || flags || ',', '') LIKE '%,sandbox,%'"
                      " FROM request_energy WHERE start_ts < ? AND end_ts >= ? AND machine_id = ?")
 # How many job payments each (Mac, model, UTC day) has (whole days: lo and hi are UTC midnights).
 _PAY_COUNT_SQL = ("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), ts / 86400, COUNT(*)"
@@ -55,21 +55,23 @@ _PAY_COUNT_SQL = ("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULL
 _PAY_COUNT_MAC_SQL = ("SELECT COALESCE(owner_machine, source_machine), COALESCE(NULLIF(model, ''), 'unknown'), ts / 86400, COUNT(*)"
                       " FROM earnings WHERE ts >= ? AND ts < ? AND COALESCE(kind, 'job') NOT IN ('sandbox', 'base')"
                       " AND COALESCE(owner_machine, source_machine) = ? GROUP BY 1, 2, 3")
-# Job payments in [lo, hi) tied by job id to a request of the same Mac (the request's Mac, model and start, then the
-# payment's row id, time, model and weight). Two plans with the same parameters: walk the requests or walk the
-# payments, whichever table has fewer rows to walk.
-_PAID_BY_REQUEST_SQL = ("SELECT r.machine_id, COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
-                        " COALESCE(NULLIF(e.model, ''), 'unknown'), MAX(COALESCE(e.completion_tokens, 0), 1)"
-                        " FROM request_energy AS r CROSS JOIN earnings AS e ON e.job_id = r.job_id"
-                        " WHERE r.job_id IS NOT NULL AND (? IS NULL OR r.machine_id = ?) AND e.ts >= ? AND e.ts < ?"
-                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
-                        " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)")
-_PAID_BY_PAYMENT_SQL = ("SELECT r.machine_id, COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
+# Job payments in [lo, hi) of one Mac tied by job id to a request of that Mac and of the payment's model (the request's
+# model, start, then the payment's row id, time, model and weight). Two plans with the same parameters (Mac, Mac, lo, hi,
+# Mac): walk the Mac's payments in the period, or walk its requests, whichever has fewer rows. Both are bounded to
+# the one Mac; the payment walk is covered by earnings_tie and request_energy_job2, so no table row is read. The unary
+# plus keeps the request walk from picking earnings_tie, which would rescan the Mac's payments for every request.
+_PAID_BY_PAYMENT_SQL = ("SELECT COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
                         " COALESCE(NULLIF(e.model, ''), 'unknown'), MAX(COALESCE(e.completion_tokens, 0), 1)"
                         " FROM earnings AS e CROSS JOIN request_energy AS r ON r.job_id = e.job_id"
-                        " WHERE e.job_id IS NOT NULL AND (? IS NULL OR r.machine_id = ?) AND e.ts >= ? AND e.ts < ?"
-                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base')"
-                        " AND r.machine_id = COALESCE(e.owner_machine, e.source_machine)")
+                        " WHERE COALESCE(e.owner_machine, e.source_machine) = ? AND e.ts >= ? AND e.ts < ? AND e.job_id IS NOT NULL"
+                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base') AND r.machine_id = ?"
+                        " AND COALESCE(NULLIF(r.model, ''), 'unknown') = COALESCE(NULLIF(e.model, ''), 'unknown')")
+_PAID_BY_REQUEST_SQL = ("SELECT COALESCE(NULLIF(r.model, ''), 'unknown'), r.start_ts, e.rowid, e.ts,"
+                        " COALESCE(NULLIF(e.model, ''), 'unknown'), MAX(COALESCE(e.completion_tokens, 0), 1)"
+                        " FROM request_energy AS r CROSS JOIN earnings AS e ON e.job_id = r.job_id"
+                        " WHERE r.machine_id = ? AND +e.ts >= ? AND +e.ts < ? AND r.job_id IS NOT NULL"
+                        " AND COALESCE(e.kind, 'job') NOT IN ('sandbox', 'base') AND +COALESCE(e.owner_machine, e.source_machine) = ?"
+                        " AND COALESCE(NULLIF(r.model, ''), 'unknown') = COALESCE(NULLIF(e.model, ''), 'unknown')")
 
 
 def split_micro(total, weights):
@@ -95,24 +97,20 @@ def _acc(accs, machine, label, bucket):
     return a
 
 
-def _span(start, end):
-    """The first and last minute (ts // 60) a request touches; an end exactly on a minute boundary stays in the minute
-    before it."""
-    first = int(start // 60)
-    return first, max(first, math.ceil(end / 60.0) - 1)
-
-
 def _requests(rows, good, d_lo, d_hi):
-    """(ok, measured) for request rows (Mac, model, start, end, joules, contended), looking at UTC days d_lo..d_hi.
+    """(ok, measured) for request rows (Mac, model, start, end, joules, flagged), looking at UTC days d_lo..d_hi.
 
-    good is {Mac: {minute with a good reading}} covering those days. A request is left out when it is contended or
-    partial, has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
+    good is {Mac: {minute with a good reading}} covering those days. A request is left out when it is contended,
+    partial or sandbox (the Sandbox VM's load is in its energy), has no (or negative) energy, crosses a UTC midnight, or touches a minute without a good reading; it makes
     its model unmeasured on every day it touches. ok lists the others: (Mac, model, day, start, end, first minute, last
     minute, Wh); measured is the set of (Mac, model, day) with at least one ok request and none left out (judged by the
     requests alone: _settle also asks for the payments)."""
     ok, bad, seen = [], set(), set()
     for m, label, st, en, joules, contended in rows:
-        first, last = _span(st, en)
+        first = int(st // 60)   # the minutes it touches; an end exactly on a minute boundary stays in the minute before
+        last = math.ceil(en / 60.0) - 1
+        if last < first:
+            last = first
         d0, d1 = first // DAY_MIN, last // DAY_MIN
         g = good.get(m, _NO_DAYS)
         if contended or joules is None or joules < 0 or d0 != d1 or first not in g or (
@@ -152,18 +150,24 @@ def _settle(db, machine, keys, lo, hi, cache, want_links=True, counts=None):
     otherwise the payments with no measured request would lose their energy to idle, so the whole key keeps its
     estimate. links lists every such tie: ((Mac, model, day) of the request, payment row id, ts, model, weight), unless
     want_links is False. counts is {(Mac, model, day): job payments} for those days when the caller already has it."""
-    n_req = db.execute("SELECT COUNT(*) FROM request_energy WHERE job_id IS NOT NULL").fetchone()[0]
-    if not keys and (not want_links or not n_req):
+    if not keys and not want_links:
         return set(), []
     d_lo, d_hi = lo // DAY_S, hi // DAY_S - 1
     if counts is None:
         counts = _pay_counts(db, machine, lo, hi, {})
     total = {k: counts.get(k, 0) for k in keys}
-    n_win = sum(counts.values())
     links, covered, seen = [], {}, set()
-    if n_req and n_win:
-        sql = _PAID_BY_REQUEST_SQL if n_req <= n_win else _PAID_BY_PAYMENT_SQL
-        for m, label, st, rowid, ts, plabel, weight in db.execute(sql, (machine, machine, lo, hi)):
+    macs = [machine] if machine else sorted({k[0] for k in counts if k[0] is not None})
+    for m in macs:
+        n_win = sum(n for k, n in counts.items() if k[0] == m)
+        if not n_win:
+            continue
+        # the Mac's request rows, counted from the index alone (rows with no job id are few; the count only picks a plan)
+        n_req = db.execute("SELECT COUNT(*) FROM request_energy WHERE machine_id = ?", (m,)).fetchone()[0]
+        if not n_req:
+            continue
+        sql = _PAID_BY_REQUEST_SQL if n_req * 3 < n_win else _PAID_BY_PAYMENT_SQL
+        for label, st, rowid, ts, plabel, weight in db.execute(sql, (m, lo, hi, m)):
             day = int(st // DAY_S)
             rk = (m, label, day)
             links.append((rk, rowid, ts, plabel, weight))
@@ -245,10 +249,8 @@ def model_net(db, start, end, machine=None, settings=None, cost=None, tz=None):
             if g is None:
                 g = good[row[0]] = set()
             g.add(row[1] // 60)
-        if machine:
-            reqs = db.execute(_REQUESTS_MAC_SQL, (whi, wlo, machine))
-        else:
-            reqs = db.execute(_REQUESTS_SQL, (whi, wlo))
+        # one Mac at a time (the index leads with it); a Mac with no good reading in the window has nothing to measure
+        reqs = itertools.chain.from_iterable(db.execute(_REQUESTS_MAC_SQL, (whi, wlo, m)) for m in good)
         ok, keys = _requests(reqs, good, wlo // DAY_S, whi // DAY_S - 1)
     accs = {}
     # Job payments, one SQL group per Mac, minute and model. A job's weight is its completion tokens, at least 1.

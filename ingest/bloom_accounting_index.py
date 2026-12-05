@@ -39,6 +39,10 @@ _DDL = (
     " flags TEXT, job_id TEXT, match_note TEXT, PRIMARY KEY (machine_id, ref, start_ts))",
     "CREATE INDEX IF NOT EXISTS request_energy_end ON request_energy (machine_id, end_ts)",
     "CREATE INDEX IF NOT EXISTS request_energy_job ON request_energy (job_id)",
+    # a day's or a period's requests by overlap (bloom_accounting_models), read from the index alone, no table row
+    "CREATE INDEX IF NOT EXISTS request_energy_span ON request_energy (machine_id, end_ts, start_ts, model, energy_j, flags)",
+    # covers the by-model tie of a payment to its request (bloom_accounting_models): job id, then the request's Mac, model and start
+    "CREATE INDEX IF NOT EXISTS request_energy_job2 ON request_energy (job_id, machine_id, model, start_ts)",
     "CREATE INDEX IF NOT EXISTS request_energy_open ON request_energy (end_ts) WHERE job_id IS NULL AND match_note IS NULL",
     "CREATE INDEX IF NOT EXISTS request_energy_gaveup ON request_energy (end_ts) WHERE job_id IS NULL AND match_note IS NOT NULL",
     "CREATE TABLE IF NOT EXISTS earnings (ledger_id TEXT PRIMARY KEY, ts INTEGER NOT NULL, micro_usd INTEGER NOT NULL,"
@@ -53,6 +57,8 @@ _DDL = (
     # The Autopilot journal's per-Mac reads (owner, else uploader): covering, so a Mac's windows are summed from the index alone
     "CREATE INDEX IF NOT EXISTS earnings_mac_ts ON earnings (COALESCE(owner_machine, source_machine), ts, kind, micro_usd)",
     "CREATE INDEX IF NOT EXISTS earnings_job ON earnings (job_id)",
+    # covers the walk over one Mac's job payments by time that finds each payment's request (bloom_accounting_models)
+    "CREATE INDEX IF NOT EXISTS earnings_tie ON earnings (COALESCE(owner_machine, source_machine), ts, job_id, kind, model, completion_tokens)",
     # covers the by-model query (bloom_accounting_models) so it reads the index, not the table rows
     "CREATE INDEX IF NOT EXISTS earnings_models ON earnings (ts, kind, owner_machine, source_machine, model, completion_tokens, micro_usd)",
     # Each Mac's Darkbloom machine id (power CSV column machine_id), for base rewards keyed "machine:<id>"
