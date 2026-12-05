@@ -35,6 +35,22 @@ CFG = {"enabled": True, "server": "libmac", "share": "Models", "mount_point": "~
 DL = {"on": True, "max_storage_gb": 200, "max_models": 3}
 
 
+def status_json(enrolled, dl):
+    """`darkbloom autopilot status --json` as Darkbloom 0.10.21 prints it (key names and types; fake values). An absent limit is no limit."""
+    downloads = {"enabled": dl["on"]}
+    if dl["max_storage_gb"] is not None:
+        downloads["max_storage_gb"] = dl["max_storage_gb"]
+    if dl["max_models"] is not None:
+        downloads["max_models"] = dl["max_models"]
+    return {"phase": "waiting",
+            "configured": {"enabled": enrolled, "paused": False, "consent_recorded": True, "selected_models": ["org/model-a"],
+                           "pinned_models": [], "min_dwell_seconds": 600, "min_idle_seconds": 300, "revision": "r1"},
+            "downloads": downloads,
+            "download_usage": {"used_bytes": 1024, "used_models": 1},
+            "live": {"active": True, "paused": False, "enabled": enrolled, "resident_models": [],
+                     "download_storage": {"limit_bytes": 1000, "used_bytes": 10}}}
+
+
 class Fake:
     """A fake Mac and library Mac: the mount table, the resolver, routes, the probe, NetFS, umount and the darkbloom CLI."""
     def __init__(self, tmp, cfg=None, enrolled=True, paused=False):
@@ -58,6 +74,7 @@ class Fake:
         self.rc = {}
         self.items = {ETH, TB}                        # servers with a saved Keychain item
         self.hang_mount = False
+        self.status_text = None                       # a raw replacement for the `autopilot status --json` output
 
     # -- the things step() runs
     def run(self, argv, timeout):
@@ -98,7 +115,7 @@ class Fake:
             return self.umount_rc, ""
         if a == BIN:
             if argv[1:] == ["autopilot", "status", "--json"]:
-                return 0, json.dumps({"autopilot": {"enabled": self.enrolled}, "downloads": {"enabled": self.dl["on"], "max_storage_gb": self.dl["max_storage_gb"], "max_models": self.dl["max_models"]}})
+                return (0, self.status_text) if self.status_text is not None else (0, json.dumps(status_json(self.enrolled, self.dl)))
             if argv[1:] == ["models", "location"]:
                 return 0, "Models location\n  Effective location: %s\n" % (self.location or "/nowhere")
             if argv[1:3] == ["autopilot", "downloads"]:
@@ -500,17 +517,35 @@ def reads(mac):
     return [c for c in mac.calls if c[0] == "/usr/bin/security" and "-w" in c]
 
 
-def test_keychain_timeout_backs_off_and_never_retries_inside_the_window(mac):
+def test_keychain_timeout_holds_every_secret_read_until_the_owner_resets(mac):
     mac.kc_rc = None                                                         # the read hangs: an access prompt nobody answers
     blk = mac.step(0)
     assert blk["state"] == "keychain_denied" and blk["why"] == "timeout" and mac.marker()["owner"] == "bl-share"
     assert len(reads(mac)) == 1 and not mounts(mac)                          # no second address tried after a hang
-    for t in (30, 120, 600, M.AUTH_RETRY_S - 1):
+    for t in (30, 120, 600, M.AUTH_RETRY_S + 1, 10 * M.AUTH_RETRY_S):
         assert mac.step(t)["state"] == "keychain_denied"
-    assert len(reads(mac)) == 1                                              # not retried inside the window
+    assert len(reads(mac)) == 1 and M.load_state(mac.home)["kc_hold"] is True           # never again, a dialog may be on the screen
     mac.kc_rc = 0
-    assert mac.step(M.AUTH_RETRY_S + 1)["state"] == "up"
+    assert mac.step(20 * M.AUTH_RETRY_S)["state"] == "keychain_denied" and len(reads(mac)) == 1
+    st = M.load_state(mac.home)
+    st.pop("kc_hold")
+    st.pop("next_try", None)
+    M.save_state(mac.home, st)                                               # what --reset-keychain-hold does to the state
+    assert mac.step(20 * M.AUTH_RETRY_S + 30)["state"] == "up"
     assert M.KEYCHAIN_TIMEOUT_S <= 30 and M.MOUNT_TIMEOUT_S <= 30
+
+
+def test_the_reset_flag_clears_the_keychain_hold(mac, monkeypatch):
+    import bloom_ledger as LG
+    monkeypatch.setattr(LG, "home_dir", lambda: mac.home)
+    mac.kc_rc = None
+    mac.step(0)
+    assert M.load_state(mac.home)["kc_hold"] is True
+    assert M.main(["--reset-keychain-hold"]) == 0
+    st = M.load_state(mac.home)
+    assert "kc_hold" not in st and "next_try" not in st
+    mac.kc_rc = 0
+    assert mac.step(30)["state"] == "up"
 
 
 @pytest.mark.parametrize("rc,state,why", [(44, "needs_password", None), (36, "keychain_denied", "locked"), (51, "keychain_denied", "locked"),
@@ -714,12 +749,12 @@ def test_the_mount_point_is_created_0555_and_kept_so_only_while_unmounted(mac):
     mac.mounted, mac.up = False, set()
     mac.step(0)
     assert stat.S_IMODE(os.stat(mac.mp).st_mode) == 0o555
-    os.chmod(mac.mp, 0o755)
+    os.chmod(mac.mp, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     mac.step(30)
     assert stat.S_IMODE(os.stat(mac.mp).st_mode) == 0o555                   # put back
     mac.up = {ETH, TB}
     assert mac.step(60)["state"] == "up"                                      # mounting on a 0555 folder works
-    os.chmod(mac.mp, 0o700)
+    os.chmod(mac.mp, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     mac.step(90)
     mac.step(120)
     assert stat.S_IMODE(os.stat(mac.mp).st_mode) == 0o700                   # mounted: never chmodded
@@ -728,13 +763,13 @@ def test_the_mount_point_is_created_0555_and_kept_so_only_while_unmounted(mac):
 def test_the_mount_point_is_never_chmodded_through_a_symlink_or_a_foreign_mount(mac, tmp_path):
     target = tmp_path / "elsewhere"
     target.mkdir()
-    os.chmod(target, 0o755)
+    os.chmod(target, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     os.symlink(target, mac.mp)
     mac.mounted, mac.up = False, set()
     mac.step(0)
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o755 and os.path.islink(mac.mp)
     mac2 = Fake(tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path)
-    os.mkdir(mac2.mp, 0o755)
+    os.mkdir(mac2.mp, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
     mac2.run0 = mac2.run
     mac2.run = lambda argv, t: ((0, "//u@other/Photos on %s (smbfs, nodev)\n" % mac2.mp) if argv[0] == "/sbin/mount" else mac2.run0(argv, t))
     mac2.step(0)
@@ -1069,3 +1104,319 @@ def test_the_status_post_and_the_server_carry_only_the_new_enums():
     assert [a["key"] for a in SHA.open_alerts(db, NOW)] == ["denied"]
     db = _db_with({"state": "keychain_denied", "why": "timeout"})
     assert "/usr/bin/security" in SHA.open_alerts(db, NOW)[0]["text"] and "python3" not in SHA.open_alerts(db, NOW)[0]["text"]
+
+
+# ================================================================ fix round 2
+# ---------------------------------------------------------------- Autopilot downloads: the exact status shape
+REAL = status_json(True, {"on": True, "max_storage_gb": 1000, "max_models": None})
+
+
+def test_the_real_status_shape_parses_exactly():
+    assert M.parse_downloads(json.dumps(REAL)) == {"on": True, "max_storage_gb": 1000, "max_models": None}   # no max_models = no limit
+    assert M.parse_downloads(json.dumps(status_json(True, {"on": False, "max_storage_gb": None, "max_models": 2}))) == \
+        {"on": False, "max_storage_gb": None, "max_models": 2}
+    assert M.parse_downloads(json.dumps(status_json(True, {"on": True, "max_storage_gb": None, "max_models": None}))) == \
+        {"on": True, "max_storage_gb": None, "max_models": None}
+    zero = dict(REAL, downloads={"enabled": True, "max_storage_gb": 0})
+    assert M.parse_downloads(json.dumps(zero))["max_storage_gb"] == 0
+
+
+@pytest.mark.parametrize("bad", [
+    {k: v for k, v in REAL.items() if k != "downloads"},
+    dict(REAL, downloads=None), dict(REAL, downloads=[]), dict(REAL, downloads=True),
+    dict(REAL, downloads={"enabled": "true"}), dict(REAL, downloads={"enabled": 1}), dict(REAL, downloads={}),
+    dict(REAL, downloads={"on": True}),
+    dict(REAL, downloads={"enabled": True, "max_storage_gb": "1000"}), dict(REAL, downloads={"enabled": True, "max_storage_gb": 1.5}),
+    dict(REAL, downloads={"enabled": True, "max_storage_gb": True}), dict(REAL, downloads={"enabled": True, "max_storage_gb": -1}),
+    dict(REAL, downloads={"enabled": True, "max_storage_gb": None}), dict(REAL, downloads={"enabled": True, "max_models": "3"}),
+    dict(REAL, downloads={"enabled": True, "max_models": False}),
+    {"autopilot": {"downloads": {"enabled": True}}},                                     # nested: not looked for
+    {"phase": "waiting", "download": {"enabled": True}},                                 # differently named
+    {"configured": {"downloads": {"enabled": True}}}, [], "x", 5])
+def test_any_other_shape_is_unknown(bad):
+    assert M.parse_downloads(json.dumps(bad)) is None
+    assert M.parse_downloads("not json") is None
+
+
+@pytest.mark.parametrize("raw", [json.dumps({"phase": "x"}), "garbage", json.dumps(dict(REAL, downloads={"enabled": "yes"}))])
+def test_an_unreadable_status_does_not_disable_and_is_reported_once_per_episode(mac, raw):
+    settle(mac)
+    mac.status_text = raw
+    blk = go_down(mac)
+    assert not mac.cmds("autopilot", "downloads") and mac.dl["on"] is True
+    assert blk["downloads"] == "unknown" and blk["downloads_off"] is False
+    mac.step(90)
+    assert not mac.cmds("autopilot", "downloads")
+    keys = [a["key"] for a in SHA.open_alerts(_db_with(blk), NOW)]
+    assert keys == ["downloads_unknown"]                                                  # one alert for the episode
+    assert SHA.clean(blk)["downloads"] == "unknown"
+    mac.status_text = None                                                               # readable again: the next run disables
+    blk = mac.step(120)
+    assert mac.cmds("autopilot", "downloads") == [[BIN, "autopilot", "downloads", "disable"]] and "downloads" not in blk
+    mac.up = {ETH, TB}
+    mac.step(150)
+    assert mac.dl == {"on": True, "max_storage_gb": 200, "max_models": 3}
+
+
+def test_a_status_unreadable_on_return_still_enables_with_the_recorded_limits(mac):
+    settle(mac)
+    go_down(mac)
+    assert mac.dl["on"] is False
+    mac.status_text = "garbage"
+    mac.up = {ETH, TB}
+    blk = mac.step(120)
+    assert blk["state"] == "up" and blk["downloads_off"] is False
+    assert mac.cmds("autopilot", "downloads")[-1] == [BIN, "autopilot", "downloads", "enable", "--max-storage-gb", "200", "--max-models", "3"]
+
+
+def test_downloads_we_did_not_record_as_on_are_never_enabled_after_an_unreadable_start(mac):
+    settle(mac)
+    mac.status_text = "garbage"
+    go_down(mac)
+    mac.up = {ETH, TB}
+    mac.step(120)
+    assert not mac.cmds("autopilot", "downloads")
+
+
+def test_a_crash_after_the_disable_then_a_still_down_tick_keeps_the_record(mac):
+    settle(mac)
+    real_save = M.save_state
+
+    def crashing_save(home, st):
+        real_save(home, st)
+        if st.get("dl_pending"):
+            mac.dl["on"] = False                                                         # the command ran, then the process died
+            raise RuntimeError("killed")
+    M.save_state = crashing_save
+    try:
+        with pytest.raises(RuntimeError):
+            go_down(mac)
+    finally:
+        M.save_state = real_save
+    mac.up = set()
+    blk = mac.step(90)                                                                   # still down: the pending disable is recognised as ours
+    st = M.load_state(mac.home)
+    assert blk["downloads_off"] is True and st.get("dl_by_us") and not st.get("dl_off_before") and not st.get("dl_pending")
+    assert len(mac.cmds("autopilot", "downloads")) == 0
+    mac.up = {ETH, TB}
+    mac.step(120)
+    assert mac.dl == {"on": True, "max_storage_gb": 200, "max_models": 3}
+
+
+def test_a_pending_disable_that_never_ran_is_dropped_on_a_still_down_tick(mac):
+    settle(mac)
+    st = M.load_state(mac.home)
+    st.update({"dl_pending": True, "dl_limits": {"max_storage_gb": 5, "max_models": None}, "down_since": NOW + 40})
+    M.save_state(mac.home, st)
+    mac.up = set()
+    mac.mounted = False
+    mac.step(60)                                                                         # downloads still on: the disable never happened
+    assert mac.cmds("autopilot", "downloads") == [[BIN, "autopilot", "downloads", "disable"]]
+    assert M.load_state(mac.home)["dl_limits"]["max_storage_gb"] == 200                  # recorded afresh from the real status
+
+
+# ---------------------------------------------------------------- mount point: never chmod under a mount
+@pytest.mark.parametrize("umount_rc,mode", [(1, 0o755), (0, 0o555)])
+def test_a_failed_unmount_of_a_wrong_volume_leaves_the_folder_alone(mac, umount_rc, mode):
+    mac.probe_kind = "wrong"
+    mac.umount_rc = umount_rc
+    real = mac.run
+
+    def run(argv, t):
+        out = real(argv, t)
+        if argv[0] == "/sbin/mount_smbfs":
+            os.chmod(mac.mp, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+        return out                                                                       # the mounted volume's root looks like this
+    mac.run = run
+    os.mkdir(mac.mp)
+    mac.step(0)
+    assert stat.S_IMODE(os.stat(mac.mp).st_mode) == mode                                 # no chmod while the unmount failed
+
+
+def test_the_mount_point_behind_a_symlinked_parent_is_seen_as_ours(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "link").symlink_to(real)
+    f = Fake(tmp_path)
+    cfgd = dict(CFG, mount_point=str(tmp_path / "link" / "share"))
+    (f.here / "control.json").write_text(json.dumps({"models_share": cfgd}))
+    f.mp = M.config(f.here)["mount_point"]
+    assert f.mp == os.path.join(os.path.realpath(str(real)), "share")                    # the mount table shows the real path
+    f.step(0)
+    assert f.step(30)["state"] == "up" and f.step(60)["state"] == "up"
+    assert len(mounts(f)) == 1                                                           # not mounted again on every run
+
+
+def test_the_guard_refuses_a_folder_on_another_device_or_owner(tmp_path, monkeypatch):
+    d = tmp_path / "mp"
+    os.mkdir(d)
+    os.chmod(d, 0o755)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+    monkeypatch.setattr(M, "_parent_dev", lambda p: -1)                                  # the folder is a mount point of its own
+    M.guard_mount_point(str(d))
+    assert stat.S_IMODE(os.stat(d).st_mode) == 0o755
+    monkeypatch.undo()
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(d).st_uid + 1)                     # not ours
+    M.guard_mount_point(str(d))
+    assert stat.S_IMODE(os.stat(d).st_mode) == 0o755
+    monkeypatch.undo()
+    M.guard_mount_point(str(d))
+    assert stat.S_IMODE(os.stat(d).st_mode) == 0o555
+
+
+# ---------------------------------------------------------------- a hung mount_smbfs
+def test_a_mount_timeout_is_transient_stops_the_run_and_backs_off(mac):
+    mac.hang_mount = True
+    blk = mac.step(0)
+    assert blk["state"] == "remounting" and len(mounts(mac)) == 1                        # not "denied", and no second address tried
+    for t in (30, 100, M.TIMEOUT_RETRY_S - 1):
+        assert mac.step(t)["state"] == "remounting"
+    assert len(mounts(mac)) == 1                                                         # backed off
+    mac.hang_mount = False
+    assert mac.step(M.TIMEOUT_RETRY_S + 1)["state"] == "up"
+    assert M.mount_once(M.config(mac.here), TB, lambda a, t: (0, PW + "\n") if "-w" in a else (None, "")) == ("failed", "timeout")
+    assert M.TIMEOUT_RETRY_S < M.AUTH_RETRY_S
+
+
+# ---------------------------------------------------------------- TCC predicate
+def test_the_log_predicate_also_fetches_result_lines_that_carry_no_app_id(mac):
+    argv = M.prompt_argv()
+    assert argv[argv.index("--predicate") + 1] == ('process == "tccd" AND (eventMessage CONTAINS "io.darkbloom.provider" '
+                                                   'OR eventMessage CONTAINS "AUTHREQ_RESULT")')
+    only_ids = ("2026-12-04 10:00:20.000 Df tccd[345] AUTHREQ_RESULT: msgID=345.17, authValue=2\n")        # no app id on the line
+    assert M.prompt_pending(PROMPT + only_ids) is False
+    assert M.prompt_pending(PROMPT + only_ids.replace("345.17", "345.99")) is True
+
+
+# ---------------------------------------------------------------- uninstall order
+def test_uninstall_winds_the_share_down_before_deleting_its_state():
+    sh = (HERE.parent / "client" / "install.sh").read_text()
+    body = sh[sh.index('if [ "$UNINSTALL" = 1 ]; then'):]
+    wind = body.index("--wind-down")
+    assert wind < body.index('rm -f "$DBK/ledger-share.json"') and wind < body.index('rm -rf "${APP:?}/client"') and wind < body.index("sandbox-maintenance.json")
+    assert "$APP/client/bloom_models_share.py" in body[:wind + 100] and "-lt 90" in body[:wind + 400]      # bounded
+    assert "going on" in body[wind:wind + 900]                                                          # continues if it fails
+
+
+# ---------------------------------------------------------------- restart and the tick deadline
+def test_a_restart_past_the_tick_deadline_is_not_claimed_or_recorded(mac):
+    settle(mac)
+    go_down(mac)
+    mac.started, mac.loaded, mac.up = "2026-12-02T00:00:00Z", [], {ETH, TB}
+    mac.rc["autopilot resume"] = 0
+    flag = {"late": False}
+    real = mac.run
+
+    def run(argv, t):
+        out = real(argv, t)
+        if argv[:4] == [BIN, "autopilot", "downloads", "enable"]:
+            flag["late"] = True                                                          # the deadline passes right after the last step
+        return out
+    mac.run = run
+
+    def clock():
+        return NOW + 90 + (500 if flag["late"] else 0.0)
+    mac.step(90, clock=clock)
+    assert not mac.cmds("restart")
+    assert M.recent_restart(mac.home, NOW + 91) is False                                  # nothing was recorded
+    assert M.load_state(mac.home).get("restart_pending")
+    mac.step(120)
+    assert mac.cmds("restart") == [[BIN, "restart"]] and M.recent_restart(mac.home, NOW + 130)
+
+
+def test_the_restart_runs_unguarded_once_it_is_recorded(mac, monkeypatch):
+    settle(mac)
+    go_down(mac)
+    mac.started, mac.loaded, mac.up = "2026-12-02T00:00:00Z", [], {ETH, TB}
+    deadline_hit = {"on": False}
+    real = M.record_restart
+
+    def rec(home, now):
+        real(home, now)
+        deadline_hit["on"] = True                                                        # time runs out right after the record
+    monkeypatch.setattr(M, "record_restart", rec)
+    t = {"n": 0}
+
+    def clock():
+        t["n"] += 1
+        return NOW + 90 + (500 if deadline_hit["on"] else 0.01 * t["n"])
+    mac.step(90, clock=clock)
+    assert mac.cmds("restart") == [[BIN, "restart"]]                                     # recorded means it ran
+
+
+# ---------------------------------------------------------------- our pause: an unreadable snapshot is not "not paused"
+def test_an_unreadable_snapshot_keeps_our_pause_record_and_retries(mac):
+    settle(mac)
+    go_down(mac)
+    assert mac.paused
+    mac.up = {ETH, TB}
+    ok_snap, mac.snap = mac.snap, lambda: (_ for _ in ()).throw(RuntimeError("no state"))
+    for i in range(M.RESUME_TRIES - 1):
+        mac.step(120 + 30 * i)
+        assert M.load_state(mac.home)["paused_by_us"] is True and mac.paused and not mac.cmds("autopilot", "resume")
+    mac.snap = ok_snap
+    assert mac.step(400)["paused_autopilot"] is False and not mac.paused
+    assert mac.cmds("autopilot", "resume") == [[BIN, "autopilot", "resume"]]
+
+
+def test_turning_the_feature_off_with_an_unreadable_snapshot_resumes_only_a_pending_pause(mac):
+    settle(mac)
+    go_down(mac)
+    st = M.load_state(mac.home)
+    (mac.here / "control.json").write_text("{}")
+    mac.snap = lambda: (_ for _ in ()).throw(RuntimeError("no state"))
+    mac.step(90)
+    assert mac.paused and not mac.cmds("autopilot", "resume")                            # recorded as ours, but nothing says it is paused
+    st.update({"paused_by_us": False, "pause_pending": True})
+    M.save_state(mac.home, st)
+    mac.step(120)
+    assert not mac.paused and mac.cmds("autopilot", "resume") == [[BIN, "autopilot", "resume"]]
+
+
+# ---------------------------------------------------------------- the tick deadline and the hold renewal
+def test_a_slow_run_does_far_less_than_a_normal_one(tmp_path):
+    def run_cycle(slow):
+        f = Fake(tmp_path / ("s" if slow else "n"))
+        f.mounted, f.up = False, set()
+        t = [NOW + 100]
+
+        def clock():
+            t[0] += 40 if slow else 0.001
+            return t[0]
+        f.step(100, clock=clock)
+        return f
+    (tmp_path / "s").mkdir()
+    (tmp_path / "n").mkdir()
+    fast, slow = run_cycle(False), run_cycle(True)
+    assert len(slow.calls) < len(fast.calls)                                              # it stopped starting commands
+    assert M.load_state(slow.home)["updated"] == NOW + 100                                # and still saved its state
+
+
+def test_the_hold_is_renewed_before_any_command_runs(mac):
+    settle(mac)
+    go_down(mac)
+    seen = []
+    real = mac.run
+
+    def run(argv, t):
+        if not seen:
+            seen.append(mac.marker()["until"])
+        return real(argv, t)
+    mac.run = run
+    t0 = NOW + 5000
+    mac.step(5000, clock=lambda: t0)
+    assert seen and seen[0] >= t0 + M.HOLD_S - 1                                         # renewed first, with the current time
+
+
+# ---------------------------------------------------------------- numbers in the text come from the constants
+def test_the_documented_numbers_are_the_constants():
+    for name in ("README.md", "CHANGELOG.md"):
+        text = (HERE.parent / name).read_text()
+        if name == "CHANGELOG.md":
+            i = text.index("- Models share (opt-in")
+            part = text[i:text.index("\n", i)]
+        else:
+            part = text[text.index("## Optional: models share"):]
+            part = part[:part.index("\n## ", 5)]
+        assert "%d minutes" % (M.AUTH_RETRY_S // 60) in part and "%d minutes" % (M.TIMEOUT_RETRY_S // 60) in part
+        assert "5 minutes" not in part.replace("%d minutes" % (M.TIMEOUT_RETRY_S // 60), "")
+        assert "every %d s" % M.JOB_INTERVAL_S in part

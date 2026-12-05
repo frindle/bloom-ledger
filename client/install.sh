@@ -130,6 +130,29 @@ unload() {
 }
 
 if [ "$UNINSTALL" = 1 ]; then
+  # Models share: stop the job, then let the module undo its Autopilot pause / downloads switch-off / hold once, BEFORE the state
+  # file, the marker and the client are deleted. Bounded (90 s); the uninstall goes on if it fails or times out.
+  if [ -f "$AGENTS/$PREFIX.share.plist" ] && [ -f "$APP/client/bloom_models_share.py" ]; then
+    unload "$PREFIX.share"
+    _wpy=""
+    for _c in "$APP/python/bin/python3" /usr/bin/python3 python3; do
+      if command -v "$_c" >/dev/null 2>&1; then _wpy="$_c"; break; fi
+    done
+    if [ -n "$_wpy" ]; then
+      "$_wpy" "$APP/client/bloom_models_share.py" --wind-down >/dev/null 2>&1 &
+      _wp=$!
+      _w=0
+      while kill -0 "$_wp" 2>/dev/null && [ "$_w" -lt 90 ]; do _w=$((_w + 1)); sleep 1; done
+      if kill -0 "$_wp" 2>/dev/null; then
+        kill "$_wp" 2>/dev/null || true
+        say "models share wind-down did not finish in 90 s; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
+      elif ! wait "$_wp" 2>/dev/null; then
+        say "models share wind-down did not complete; going on. Check Autopilot and its downloads by hand (darkbloom autopilot status)."
+      fi
+    else
+      say "no Python found for the models share wind-down; going on. Check Autopilot and its downloads by hand."
+    fi
+  fi
   for j in $JOBS; do unload "$PREFIX.$j"; rm -f "$AGENTS/$PREFIX.$j.plist"; done
   OLD_MID=$(sed -n 's/.*"machine_id": *"\([A-Za-z0-9._-]*\)".*/\1/p' "$DBK/ledger.json" 2>/dev/null | head -n 1)
   if [ -n "$OLD_MID" ]; then /usr/bin/security delete-generic-password -s bloom-ledger-ingest -a "$OLD_MID" >/dev/null 2>&1 || true; fi

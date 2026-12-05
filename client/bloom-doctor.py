@@ -130,7 +130,13 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
                          "wrong_marker": "The mounted share is not the library volume. Check --share-server, --share-name and --share-marker, and that the library Mac shares the right volume.",
                          "down": "The library Mac is not answering. It is remounted on its own when it is back (File Sharing on, same network or Thunderbolt link).",
                          "remounting": "The library Mac answers but the mount has not worked yet; it is tried again every 30 s."}
-                add("WARN", "Models share", state, fixes.get(state, ""))
+                fix = fixes.get(state, "")
+                if state == "keychain_denied" and blk.get("why") == "timeout":
+                    fix = ("The Keychain read hung, so no further read is tried. Fix the item's access list (setup command: README, Models share, "
+                           "Keychain item), then run: python3 %s --reset-keychain-hold" % (here / "bloom_models_share.py"))
+                add("WARN", "Models share", state, fix)
+            if blk.get("downloads") == "unknown":
+                add("WARN", "Models share downloads", "unknown", "`darkbloom autopilot status --json` was not in the expected shape, so Autopilot downloads were not turned off while the share is down.")
             if blk.get("privacy_prompt"):
                 add("WARN", "Darkbloom privacy prompt", "waiting", MS.PROMPT_TEXT + ". Nothing here answers it.")
             try:   # Darkbloom's effective weights location, read-only (`darkbloom models location` with no argument only prints status)

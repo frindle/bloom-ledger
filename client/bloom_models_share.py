@@ -89,6 +89,7 @@ CONNECT_TIMEOUT_S = 2
 HOLD_S = TICK_BUDGET_S + CMD_TIMEOUT_S + 2 * JOB_INTERVAL_S
 DEAD_UNMOUNT_S = 180            # a dead mount of ours stays dead this long, then it is unmounted
 AUTH_RETRY_S = 900
+TIMEOUT_RETRY_S = 300           # after a mount_smbfs that timed out: no mount attempt for this long
 WRONG_MARKER_RETRY_S = 300
 RESUME_TRIES = 5
 RESTART_PENDING_S = 1800
@@ -158,6 +159,7 @@ def clean_config(raw):
     mount = os.path.normpath(os.path.expanduser(mount))
     if not os.path.isabs(mount) or mount == "/" or ".." in mount.split("/") or "\x00" in mount:
         return None
+    mount = os.path.join(os.path.realpath(os.path.dirname(mount)), os.path.basename(mount))   # the mount table shows the real path
     host = server[:-6] if server.lower().endswith(".local") else server
     return {"server": host, "share": share, "mount_point": mount, "weights_subdir": sub, "marker_id": mid, "user": user,
             "read_only": ro, "addresses": clean_addrs}
@@ -295,6 +297,10 @@ def read_mounts(run):
 
 
 # ---------------------------------------------------------------- the mount point folder (kept 0555 while nothing is mounted)
+def _parent_dev(path):
+    return os.stat(os.path.dirname(path)).st_dev
+
+
 def guard_mount_point(path):
     """Create the mount point folder with mode 0555 when it is missing; chmod an existing one to 0555 only when it is a real folder
     (not a symlink) that this user owns. The caller calls this only while nothing is mounted there. While unmounted, the folder
@@ -316,7 +322,9 @@ def guard_mount_point(path):
         return
     try:
         st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) != 0o555:
+        # a different device than the parent's means something is mounted here: never chmod it
+        if (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_dev == _parent_dev(path)
+                and stat.S_IMODE(st.st_mode) != 0o555):
             os.fchmod(fd, 0o555)
     except OSError:
         pass
@@ -452,8 +460,8 @@ def mount_options(cfg):
 
 def mount_once(cfg, host, run):
     """Read the share password from the Keychain (only for this host), mount with mount_smbfs, drop the password. Returns
-    (class, why): class is "mounted", "failed" (transient), "denied" (refused), "auth" (no item) or "keychain"; why is
-    timeout|locked|error for "keychain". No exception, output or argv of this function can carry the password out: the one command
+    (class, why): class is "mounted", "failed" (transient; why "timeout" when mount_smbfs itself hung), "denied" (refused), "auth"
+    (no item) or "keychain"; why is timeout|locked|error for "keychain". No exception, output or argv of this function can carry the password out: the one command
     that holds it is mount_smbfs itself."""
     pw = url = argv = None
     try:
@@ -474,7 +482,9 @@ def mount_once(cfg, host, run):
         rc, _ = run(argv, MOUNT_TIMEOUT_S)
         if rc == 0:
             return "mounted", None
-        if rc is None or rc in TRANSIENT_RCS:
+        if rc is None:
+            return "failed", "timeout"          # a hung mount_smbfs: the caller stops mounting and backs off
+        if rc in TRANSIENT_RCS:
             return "failed", None
         return "denied", None
     except Exception:  # noqa: BLE001 - nothing from here may reach a traceback: argv holds the password
@@ -503,6 +513,8 @@ def try_mount(cfg, run, connect=_connect):
             return "mounted", kind, None
         if cls == "keychain" and w == "timeout":
             return "keychain", None, "timeout"
+        if cls == "failed" and w == "timeout":
+            return "failed", None, "timeout"       # no second address after a hung mount: it may still be stuck in the kernel
         if cls == "keychain":
             why = why or w
         seen.append(cls)
@@ -540,45 +552,33 @@ def autopilot_cmd(binary, action):
     return [binary, "autopilot", action]
 
 
-def _find_key(obj, test, depth=0):
-    """First value in a nested JSON object whose key passes `test`, or None."""
-    if depth > 6:
-        return None
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            if test(str(k).lower()):
-                return v
-        for v in obj.values():
-            got = _find_key(v, test, depth + 1)
-            if got is not None:
-                return got
-    return None
-
-
-def _limit(v):
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 and v == v and v < 10 ** 9 else None
+def _limit(d, key):
+    """(ok, value): a limit absent from the downloads object means unlimited (None); present, it must be a non-negative int (a bool is
+    not one). Anything else makes the whole status unreadable."""
+    if key not in d:
+        return True, None
+    v = d[key]
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return True, v
+    return False, None
 
 
 def parse_downloads(text):
     """{"on": bool, "max_storage_gb": int|None, "max_models": int|None} from `darkbloom autopilot status --json`, or None when the
-    downloads setting cannot be found. Limits are None for unlimited (null, 0, missing)."""
+    shape is not exactly what Darkbloom 0.10 prints: top level `downloads` is an object, `enabled` a real bool, and `max_storage_gb`
+    / `max_models` each absent (no limit) or a non-negative int. No searching for look-alike keys."""
     try:
         d = json.loads(text)
     except ValueError:
         return None
-    node = _find_key(d, lambda k: "download" in k)
-    if isinstance(node, bool):
-        on, scope = node, d
-    elif isinstance(node, dict):
-        en = node.get("enabled", node.get("on"))
-        if not isinstance(en, bool):
-            return None
-        on, scope = en, node
-    else:
+    node = d.get("downloads") if isinstance(d, dict) else None
+    if not isinstance(node, dict) or not isinstance(node.get("enabled"), bool):
         return None
-    store = _find_key(scope, lambda k: k in ("max_storage_gb", "max-storage-gb", "max_storage"))
-    models = _find_key(scope, lambda k: k in ("max_models", "max-models"))
-    return {"on": on, "max_storage_gb": _limit(store), "max_models": _limit(models)}
+    ok1, store = _limit(node, "max_storage_gb")
+    ok2, models = _limit(node, "max_models")
+    if not (ok1 and ok2):
+        return None
+    return {"on": node["enabled"], "max_storage_gb": store, "max_models": models}
 
 
 def read_downloads(run, bin_):
@@ -589,9 +589,9 @@ def read_downloads(run, bin_):
 def downloads_cmd(bin_, action, limits=None):
     argv = [bin_, "autopilot", "downloads", action]
     if action == "enable" and limits:
-        if limits.get("max_storage_gb"):
+        if limits.get("max_storage_gb") is not None:
             argv += ["--max-storage-gb", str(int(limits["max_storage_gb"]))]
-        if limits.get("max_models"):
+        if limits.get("max_models") is not None:
             argv += ["--max-models", str(int(limits["max_models"]))]
     return argv
 
@@ -627,8 +627,12 @@ def _quiet(snap, home, now):
 
 
 # ---------------------------------------------------------------- the macOS privacy prompt (read-only detection)
+# AUTHREQ_RESULT lines carry only the msgID and the answer, not the app id, so they are fetched too and matched to prompts by msgID
+PROMPT_PREDICATE = ('process == "tccd" AND (eventMessage CONTAINS "io.darkbloom.provider" OR eventMessage CONTAINS "AUTHREQ_RESULT")')
+
+
 def prompt_argv():
-    return [LOG_BIN, "show", "--last", "15m", "--predicate", 'process == "tccd" AND eventMessage CONTAINS "io.darkbloom.provider"',
+    return [LOG_BIN, "show", "--last", "15m", "--predicate", PROMPT_PREDICATE,
             "--style", "compact"]
 
 
@@ -699,6 +703,9 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
             raise TickOver()
         return run(argv, timeout)
 
+    guarded.raw = run
+    guarded.check = lambda: _over(cur, deadline)
+
     def guarded_connect(ip):
         if cur() > deadline:
             raise TickOver()
@@ -711,6 +718,11 @@ def step(home, client_dir, now=None, run=_run, connect=_connect, binary=None, sn
         st["updated"] = now
     save_state(home, st)
     return status_block(home, client_dir, now)
+
+
+def _over(cur, deadline):
+    if cur() > deadline:
+        raise TickOver()
 
 
 def _tick(home, cfg, st, now, cur, run, connect, binary, snap_fn):
@@ -737,7 +749,10 @@ def _tick(home, cfg, st, now, cur, run, connect, binary, snap_fn):
     result = health                          # ok | wrong_marker | dead | foreign | missing
     if where == "none":
         guard_mount_point(cfg["mount_point"])    # nothing is mounted here: keep the folder unwritable
-    if where == "none" and now >= st.get("next_try", 0):
+    if where == "none" and st.get("kc_hold"):
+        result = "keychain_denied"           # a Keychain read hung: no -w read again (a dialog may be on the screen) until reset
+        st["why"] = "timeout"
+    elif where == "none" and now >= st.get("next_try", 0):
         outcome, kind, why = try_mount(cfg, run, connect)
         if outcome == "mounted":
             mounted_now = True
@@ -749,8 +764,8 @@ def _tick(home, cfg, st, now, cur, run, connect, binary, snap_fn):
                 st.pop("next_try", None)
                 st.pop("why", None)
             else:
-                unmount(cfg, run)            # our own mount just made: leave nothing wrong mounted
-                guard_mount_point(cfg["mount_point"])
+                if unmount(cfg, run):        # our own mount just made: leave nothing wrong mounted
+                    guard_mount_point(cfg["mount_point"])      # only when it is really gone: never chmod under a mount
                 result = "wrong_marker" if health == "wrong_marker" else "dead"
                 st["next_try"] = now + WRONG_MARKER_RETRY_S
         elif outcome == "auth":
@@ -760,20 +775,26 @@ def _tick(home, cfg, st, now, cur, run, connect, binary, snap_fn):
             result = "keychain_denied"
             st["why"] = why
             st["next_try"] = now + AUTH_RETRY_S
+            if why == "timeout":
+                st["kc_hold"] = True
         elif outcome == "denied":
             result = "denied"
             st["next_try"] = now + AUTH_RETRY_S
         elif outcome == "failed":
             result = "remounting"
+            if why == "timeout":
+                st["next_try"] = now + TIMEOUT_RETRY_S      # a hung mount_smbfs: stop mounting for a few minutes
         else:
             result = "missing"
-    elif where == "none" and st.get("state") in ("no_saved_item", "keychain_denied", "denied", "wrong_marker"):
+    elif where == "none" and st.get("state") in ("no_saved_item", "keychain_denied", "denied", "wrong_marker",
+                                                                      "remounting"):
         result = st["state"]                 # waiting for the next try: keep saying why
     if result == "ok" and not mounted_now:
         _note(st, "up", now, st.get("path"))
     st["updated"] = now
 
     if result == "ok":
+        st.pop("kc_hold", None)
         st["last_up"] = now
         _up(home, st, now, cur, run, binary, snap_fn)
         _prompt_watch(st, now, run, snap_fn)
@@ -848,6 +869,7 @@ def _down_downloads(home, st, run, bin_):
     if st.get("dl_by_us") or st.get("dl_off_before"):
         return
     dl = read_downloads(run, bin_)
+    st["dl_unknown"] = dl is None            # reported as downloads: unknown (the status shape was not the expected one)
     if st.get("dl_pending"):                 # a crash between the disable and the state save
         if dl is None:
             return
@@ -889,30 +911,45 @@ def _ours_pending(st):
 
 
 def _resume_pause(st, run, bin_, snap_fn, once=False):
-    """Resume Autopilot only if the pause is ours. True when nothing is left to do."""
+    """Resume Autopilot only if the pause is ours. True when nothing is left to do. An unreadable snapshot is not "not paused": our
+    record stays and the next run tries again (up to RESUME_TRIES). On the one-shot paths (the feature turned off) an unreadable
+    snapshot only allows resuming a pause whose command may have run (pending)."""
+    pending = bool(st.get("pause_pending")) and not st.get("paused_by_us")
     if not (st.get("paused_by_us") or st.get("pause_pending")):
         return True
-    paused_now = True
     try:
         paused_now = autopilot_view(snap_fn())[1]
     except Exception:  # noqa: BLE001
-        pass
-    if st.get("pause_pending") and not st.get("paused_by_us"):
+        paused_now = None
+    if paused_now is None:
+        if once:
+            if not pending:
+                return True
+        else:
+            st["resume_fail"] = st.get("resume_fail", 0) + 1
+            if st["resume_fail"] >= RESUME_TRIES:
+                st.pop("pause_pending", None)
+                st["paused_by_us"] = False
+                return True
+            return False
+    elif pending:
         st.pop("pause_pending", None)
         if not paused_now:
             return True                      # the pause never happened
         st["paused_by_us"] = True
-    if not paused_now:
+    if paused_now is False:
         st["paused_by_us"] = False           # the owner already resumed it
         return True
     if not bin_:
         return False
     rc, _ = run(autopilot_cmd(bin_, "resume"), CMD_TIMEOUT_S)
     if rc == 0:
+        st.pop("pause_pending", None)
         st["paused_by_us"] = False
         return True
     st["resume_fail"] = st.get("resume_fail", 0) + 1
     if once or st["resume_fail"] >= RESUME_TRIES:      # give up after a few runs; the owner can resume it
+        st.pop("pause_pending", None)
         st["paused_by_us"] = False
         return True
     return False
@@ -949,7 +986,7 @@ def _restore_downloads(st, run, bin_, once=False):
 
 
 def _clear_down_state(st):
-    for k in ("down_since", "restart_checked", "resume_fail", "dl_fail", "owner_pause", "dl_off_before", "hold", "dl_limits"):
+    for k in ("down_since", "restart_checked", "resume_fail", "dl_fail", "owner_pause", "dl_off_before", "hold", "dl_limits", "dl_unknown"):
         st.pop(k, None)
 
 
@@ -981,10 +1018,11 @@ def _up(home, st, now, cur, run, binary, snap_fn):
             except Exception:  # noqa: BLE001
                 ok = False
             if ok:
+                getattr(run, "check", lambda: None)()       # past the tick deadline: do nothing now, retry next run (no claim, no record)
                 claimed = W.claim_marker(_paths(home), W.RESTART_MARKER_S, "models share restart", OWNER, cur())
                 if ok and claimed:
                     record_restart(home, now)
-                    run([bin_] + RB.RESTART_ARGV, RESTART_TIMEOUT_S)
+                    getattr(run, "raw", run)([bin_] + RB.RESTART_ARGV, RESTART_TIMEOUT_S)    # recorded, so it runs
                     st.pop("restart_pending", None)
                 else:
                     st["hold"] = "other"     # another owner holds the marker: no restart from us this run
@@ -1006,7 +1044,7 @@ def wind_down(home, now, run, binary, snap_fn):
     _resume_pause(st, run, bin_, snap_fn, once=True)
     _restore_downloads(st, run, bin_, once=True)
     release(home)
-    for k in ("paused_by_us", "pause_pending", "dl_by_us", "dl_pending", "restart_pending", "next_try", "privacy_prompt"):
+    for k in ("paused_by_us", "pause_pending", "dl_by_us", "dl_pending", "restart_pending", "next_try", "privacy_prompt", "kc_hold"):
         st.pop(k, None)
     _clear_down_state(st)
     st["state"], st["updated"] = "disabled", now
@@ -1027,6 +1065,8 @@ def status_block(home, client_dir, now=None):
     out = {"state": state, "path": st.get("path") if st.get("path") in PATHS else None,
            "mounts_24h": len([t for t in st["mounts"] if now - t < DAY_S]),
            "paused_autopilot": bool(st.get("paused_by_us")), "downloads_off": bool(st.get("dl_by_us"))}
+    if st.get("dl_unknown") is True and st.get("down_since") is not None:
+        out["downloads"] = "unknown"
     if state == "keychain_denied" and st.get("why") in WHYS:
         out["why"] = st["why"]
     if st.get("privacy_prompt") is True:
@@ -1093,6 +1133,13 @@ def main(argv=None):
     home = LG.home_dir()
     if argv[:1] == ["--wind-down"]:
         wind_down(home, time.time(), _run, None, lambda: _snap(home, time.time()))
+        return 0
+    if argv[:1] == ["--reset-keychain-hold"]:
+        st = load_state(home)
+        for k in ("kc_hold", "next_try", "why"):
+            st.pop(k, None)
+        save_state(home, st)
+        print("keychain hold cleared; the next run reads the Keychain again")
         return 0
     block = step(home, HERE)
     if "--print" in argv:

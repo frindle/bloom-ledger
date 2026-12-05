@@ -15,6 +15,7 @@ TEXT = {
     "wrong_marker": "the models share is mounted but is not the library volume (its marker does not match).",
     "down": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
     "remounting": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
+    "downloads_unknown": "Autopilot downloads could not be read from `darkbloom autopilot status --json` (an unexpected shape), so they were NOT turned off while the share is down; check the Darkbloom version and the client.",
     "privacy_prompt": "Darkbloom is waiting on a macOS privacy prompt (network volume access): open Screen Sharing and click Allow once.",
 }
 KEYED = ("needs_password", "keychain_denied", "denied", "wrong_marker")
@@ -41,6 +42,8 @@ def clean(v):
     for k in ("since", "last_up"):
         if _ts(v.get(k)):
             out[k] = v[k][:25]
+    if v.get("downloads") == "unknown":
+        out["downloads"] = "unknown"
     for k in ("paused_autopilot", "downloads_off", "privacy_prompt"):
         if isinstance(v.get(k), bool):
             out[k] = v[k]
@@ -70,9 +73,14 @@ def open_alerts(db, now, names=None):
         if state in KEYED or (state in ("down", "remounting") and down_s >= DOWN_ALERT_S):
             text = TEXT[state] % (down_s // 60) if "%d" in TEXT[state] else TEXT[state]
             if state == "keychain_denied" and blk.get("why") == "timeout":
-                text = "the Keychain read hung (an access prompt nobody can answer): the item's access list lacks /usr/bin/security; see the README, Models share, Keychain item."
+                text = ("the Keychain read hung (an access prompt nobody can answer): the item's access list lacks /usr/bin/security; "
+                        "fix it with the setup command in the README, Models share, Keychain item, then run `bloom_models_share.py --reset-keychain-hold` "
+                        "(no Keychain read is tried again until then).")
             out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": state if state in KEYED else "down",
                         "text": "%s: %s" % (who, text)})
+        if isinstance(blk, dict) and blk.get("downloads") == "unknown":
+            out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": "downloads_unknown",
+                        "text": "%s: %s" % (who, TEXT["downloads_unknown"])})
         if isinstance(blk, dict) and blk.get("privacy_prompt") is True:
             out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": "privacy_prompt",
                         "text": "%s: %s" % (who, TEXT["privacy_prompt"])})
