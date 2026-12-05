@@ -14,7 +14,7 @@ def line(**kw):
 def test_job_row_fields():
     r = A.parse_earnings_line(line())
     assert r == {"ledger_id": "L1", "ts": 1792499400, "micro_usd": 1500, "kind": "job", "model": "m-small",
-                 "job_id": "j1", "completion_tokens": 42, "provider_id": None, "provider_key": None}
+                 "job_id": "j1", "completion_tokens": 42, "prompt_tokens": None, "provider_id": None, "provider_key": None}
 
 
 def test_base_rows_and_id_fallback():
