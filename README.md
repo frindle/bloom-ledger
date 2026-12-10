@@ -173,6 +173,8 @@ Alerts (each opens once per episode, per fan where it names a fan, and clears wh
 
 When something other than Darkbloom keeps a Mac busy (your own model runs, a local-endpoint client), the sampler flags those minutes as local work. The home page shows "Local work running" with the kinds of process while it happens, and how many hours of it ran today (UTC). The Tax page's "Machine time" section splits each Mac's measured minutes, per month and for the year, into paid Darkbloom, Sandbox, local work (business, personal, unclassified) and idle, and suggests a business-use percent: (paid Darkbloom + Sandbox + business local work) / measured minutes, shown as the Darkbloom part plus the other-business part. The Depreciation page has a button per year that fills the suggestion into the Business use by year box; nothing is saved until you save. The other-business share of depreciation belongs on that business's return, not the Darkbloom return; confirm with your CPA.
 
+Own requests are found by their connection to Darkbloom's local API. Its address is read from `~/.darkbloom/local.json` (`base_url`), else 127.0.0.1:8000; set `BLOOM_DBK_LOCAL_PORT` in the client's environment to force the port. When that API is bound to the Mac's LAN address, any established inbound connection from a non-loopback peer (your job queue on another machine) counts as own work, recorded as `local-endpoint-client:lan-peer`; the peer's address is never stored. `BLOOM_QUEUE_LANES` (comma list, default `darkbloom`) names the queue lanes in your `BLOOM_QUEUE_STATE` file that run on this Mac.
+
 To say what local work was for, set `BLOOM_LOCAL_WORK_LOG` in the client's environment to a JSONL file you append to, one interval per line (epoch seconds, UTC):
 
 ```json

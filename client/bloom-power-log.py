@@ -271,7 +271,7 @@ def probe_other_work(sandbox_vms=0):
     rows = [r for r in rows if r[0] != mine]
     if rows:
         _PS["cmds"] = {r[0]: r[2] for r in rows}
-    clients = L.parse_lsof_clients(_run(["lsof", "-nP", f"-iTCP:{L.DBK_LOCAL_PORT}", "-sTCP:ESTABLISHED"]))
+    clients = L.parse_lsof_clients(_run(["lsof", "-nP", f"-iTCP:{L.dbk_local_port()}", "-sTCP:ESTABLISHED"]))
     return L.detect_other_work(rows, clients, sandbox_vms=sandbox_vms)
 
 
