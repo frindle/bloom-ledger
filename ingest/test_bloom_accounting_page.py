@@ -121,3 +121,5 @@ def test_summary_values_never_wrap():
     rule = [r for r in css.split("}") if "dl.sum dd {" in r]
     assert rule and "white-space: nowrap" in rule[0] and "flex: none" in rule[0]
     assert "white-space: normal" not in rule[0]
+    line = [r for r in css.split("}") if "dl.sum .line {" in r]
+    assert line and "flex-wrap: wrap" in line[0]   # a long value drops below its label instead of scrolling sideways on a phone
