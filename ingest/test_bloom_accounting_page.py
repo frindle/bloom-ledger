@@ -114,3 +114,12 @@ def test_one_mac_picked_has_no_table_and_names_the_mac(tmp_path):
                          env={k: v for k, v in os.environ.items() if k != "NODE_V8_COVERAGE"})
     dom = json.loads(res.stdout)["dom"]
     assert find(dom, "sum-h")["text"] == "Net after costs: Mac A" and not tags(find(dom, "summary"), "table") and not tags(find(dom, "mac-table"), "table")
+
+
+def test_summary_values_never_wrap():
+    css = PG.render_page().split("<style>", 1)[1].split("</style>", 1)[0]
+    rule = [r for r in css.split("}") if "dl.sum dd {" in r]
+    assert rule and "white-space: nowrap" in rule[0] and "flex: none" in rule[0]
+    assert "white-space: normal" not in rule[0]
+    line = [r for r in css.split("}") if "dl.sum .line {" in r]
+    assert line and "flex-wrap: wrap" in line[0]   # a long value drops below its label instead of scrolling sideways on a phone
