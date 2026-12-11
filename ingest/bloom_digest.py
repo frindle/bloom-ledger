@@ -24,7 +24,6 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 import bloom_accounting_config as ACF
-import bloom_accounting_index as IX
 import bloom_accounting_models as MD
 import bloom_accounting_report as RP
 import bloom_machine_profiles as MPR
