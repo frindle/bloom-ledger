@@ -1211,7 +1211,7 @@ def load_own_windows(month, metrics_path=None, queue_path=None):
                     continue
                 try:
                     d = json.loads(ln)
-                    if f":{port}" not in str(d.get("host", "")):
+                    if not re.search(r":%d(?![0-9])" % port, str(d.get("host", ""))):   # ":80" must not match ":8000"
                         continue
                     end = parse_iso(d["timestamp"])
                     wall = float(d.get("wall_time_s") or 0)

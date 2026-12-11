@@ -81,3 +81,16 @@ def test_windows_port_and_lanes(tmp_path, monkeypatch):
     monkeypatch.setenv("BLOOM_QUEUE_LANES", "studio, other")
     assert [w["source"] for w in L.load_own_windows(month, m, q)] == ["queue", "metrics"] or \
         sorted(w["source"] for w in L.load_own_windows(month, m, q)) == ["metrics", "queue"]
+
+
+def test_metrics_port_is_matched_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(L, "DBK_LOCAL_JSON", tmp_path / "none.json")
+    monkeypatch.delenv("BLOOM_QUEUE_LANES", raising=False)
+    now = dt.datetime.now(dt.timezone.utc)
+    m = tmp_path / "m.jsonl"
+    m.write_text("".join(json.dumps({"timestamp": now.isoformat(), "host": h, "wall_time_s": 60}) + "\n"
+                         for h in ("192.0.2.10:8000", "192.0.2.10:12345", "http://192.0.2.10:80/v1", "192.0.2.10:80")))
+    monkeypatch.setenv("BLOOM_DBK_LOCAL_PORT", "80")
+    assert len(L.load_own_windows(now.strftime("%Y-%m"), m, tmp_path / "none-q.json")) == 2
+    monkeypatch.setenv("BLOOM_DBK_LOCAL_PORT", "1234")
+    assert L.load_own_windows(now.strftime("%Y-%m"), m, tmp_path / "none-q.json") == []
