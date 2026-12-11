@@ -124,6 +124,39 @@ OTHER_WORK_PATTERNS = [
 HEAVY_CPU_PCT = 150.0          # a non-Darkbloom process this busy also counts as "other work"
 IGNORE_HEAVY = ("darkbloom", "macmon", "kernel_task", "WindowServer", "bloom-power")
 DBK_LOCAL_PORT = 8000
+DBK_LOCAL_JSON = Path.home() / ".darkbloom" / "local.json"
+LAN_PEER_NAME = "lan-peer"
+
+
+def dbk_local_endpoint(path=None):
+    """Darkbloom's local API (host, port): base_url of ~/.darkbloom/local.json, else 127.0.0.1:8000.
+    BLOOM_DBK_LOCAL_PORT overrides the port. Never raises."""
+    host, port = "127.0.0.1", DBK_LOCAL_PORT
+    try:
+        from urllib.parse import urlsplit
+        u = urlsplit(str(json.loads(Path(path or DBK_LOCAL_JSON).read_text()).get("base_url") or ""))
+        h, p = u.hostname, u.port
+        if h and p and 0 < p < 65536:
+            host, port = h, p
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    try:
+        v = int(os.environ.get("BLOOM_DBK_LOCAL_PORT", "").strip() or 0)
+        if 0 < v < 65536:
+            port = v
+    except ValueError:
+        pass
+    return host, port
+
+
+def dbk_local_port():
+    return dbk_local_endpoint()[1]
+
+
+def queue_lanes():
+    """Queue lanes that are this Mac's own (BLOOM_QUEUE_LANES, comma list; default darkbloom)."""
+    lanes = [x.strip() for x in os.environ.get("BLOOM_QUEUE_LANES", "").split(",") if x.strip()]
+    return lanes or ["darkbloom"]
 # macOS's own processes never count as the owner's work, however busy they get (indexing, iCloud sync, photo analysis).
 SYSTEM_PATH_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/usr/bin/", "/Library/Apple/")
 SYSTEM_MAX_UID = 500           # macOS system accounts (root 0, _spotlight 89, ...) sit below the first human user (501)
@@ -705,8 +738,24 @@ def detect_other_work(ps_rows, local_clients, patterns=None, sandbox_vms=0):
     return sorted(names)
 
 
-def parse_lsof_clients(text, port=DBK_LOCAL_PORT):
-    """Parse `lsof -nP -iTCP:<port> -sTCP:ESTABLISHED` -> non-darkbloom client (name, pid) list."""
+def _is_loopback_host(h):
+    h = h.strip("[]")
+    try:
+        ip = ipaddress.ip_address(h.split("%", 1)[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback
+
+
+def parse_lsof_clients(text, port=None):
+    """Parse `lsof -nP -iTCP:<port> -sTCP:ESTABLISHED` -> own-use client (name, pid) list.
+    Counts a non-darkbloom client end `->127.0.0.1:<port>` / `->[::1]:<port>`, and one `lan-peer` for any
+    server end (local side :<port>) whose remote side is not loopback (the operator's job on another machine;
+    paid network jobs never connect inbound). The remote address is never kept."""
+    if port is None:
+        port = dbk_local_port()
     out, seen = [], set()
     for ln in text.splitlines()[1:]:
         parts = ln.split()
@@ -714,12 +763,20 @@ def parse_lsof_clients(text, port=DBK_LOCAL_PORT):
             continue
         name, pid = parts[0], parts[1]
         if name.lower().startswith("darkbloom"):
+            name = None
+        elif f"->127.0.0.1:{port}" in ln or f"->[::1]:{port}" in ln:
+            if (name, pid) not in seen:
+                seen.add((name, pid))
+                out.append((name, pid))
             continue
-        if f"->127.0.0.1:{port}" not in ln and f"->[::1]:{port}" not in ln:
-            continue          # only the client end of a connection TO the endpoint
-        if (name, pid) not in seen:
-            seen.add((name, pid))
-            out.append((name, pid))
+        conn = next((t for t in parts[8:] if "->" in t), "")
+        local, _, remote = conn.partition("->")
+        lhost, _, lport = local.rpartition(":")
+        rhost, _, _rport = remote.rpartition(":")
+        if lport == str(port) and lhost and rhost and not _is_loopback_host(rhost):
+            if (LAN_PEER_NAME, "") not in seen:
+                seen.add((LAN_PEER_NAME, ""))
+                out.append((LAN_PEER_NAME, ""))
     return out
 
 
@@ -1140,6 +1197,8 @@ def load_own_windows(month, metrics_path=None, queue_path=None):
     """Windows in which the operator's own jobs used Darkbloom's local endpoint. [{start,end,tokens,model,source}]
     (datetimes UTC; tokens = completion tokens or None). Missing/corrupt files give [] (never raises)."""
     out = []
+    port = dbk_local_port()
+    lanes = queue_lanes()
     mp = Path(metrics_path) if metrics_path else worker_metrics_path()
     try:
         fh = open(mp) if mp else None
@@ -1152,7 +1211,7 @@ def load_own_windows(month, metrics_path=None, queue_path=None):
                     continue
                 try:
                     d = json.loads(ln)
-                    if f":{DBK_LOCAL_PORT}" not in str(d.get("host", "")):
+                    if not re.search(r":%d(?![0-9])" % port, str(d.get("host", ""))):   # ":80" must not match ":8000"
                         continue
                     end = parse_iso(d["timestamp"])
                     wall = float(d.get("wall_time_s") or 0)
@@ -1168,7 +1227,7 @@ def load_own_windows(month, metrics_path=None, queue_path=None):
         jobs = []
     for j in jobs:
         try:
-            if j.get("status") != "done" or "darkbloom" not in (j.get("lane"), j.get("host_pref")):
+            if j.get("status") != "done" or not any(x in lanes for x in (j.get("lane"), j.get("host_pref"))):
                 continue
             lp = j.get("log_path") or j.get("live_log_path")
             st = parse_iso(j["launched_at"])
