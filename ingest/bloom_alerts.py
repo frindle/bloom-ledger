@@ -6,6 +6,7 @@ import bloom_accounting_localwork as LW
 import bloom_restorable as RB
 import bloom_settings_pins as SP
 import bloom_ssd_health as SSDH
+import bloom_ssd_watch as SSDW
 
 SILENT_S = 30 * 60
 RING_S = 12 * 3600
@@ -70,6 +71,12 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
         pass
     try:   # SSD trouble: far more written in the last 24 h than the limit (something writing nonstop), or the drive's flags
         for a in SSDH.alerts(db, now):
+            who = names.get(a["machine_id"], a["machine_id"])
+            alerts.append(dict(a, name=who, text="%s: %s" % (who, a["text"])))
+    except Exception:   # noqa: BLE001 - no SSD table yet
+        pass
+    try:   # an SSD write surge (2 heavy hours in a row, or a heavy day), with where the writes came from
+        for a in SSDW.alerts(db, now):
             who = names.get(a["machine_id"], a["machine_id"])
             alerts.append(dict(a, name=who, text="%s: %s" % (who, a["text"])))
     except Exception:   # noqa: BLE001 - no SSD table yet

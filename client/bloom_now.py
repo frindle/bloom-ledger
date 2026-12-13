@@ -853,9 +853,15 @@ def local_models_part(home, now, run=_run, serving=(), fresh=False):
             for r in models]
 
 
-def _ssd_part(ssd):
+ATTR_GAP_S = 200   # the ledger keeps one SSD sample per 240 s; the attribution baseline moves on a little sooner than that
+
+
+def _ssd_part(ssd, home=None):
     try:
-        return ssd(app_bin=str(Path(__file__).resolve().parent.parent / "bin")) if ssd is SSD.sample else ssd()
+        if ssd is not SSD.sample:
+            return ssd()
+        return ssd(app_bin=str(Path(__file__).resolve().parent.parent / "bin"),
+                   state_file=str(Path(home) / SSD.STATE_FILE) if home else None, min_gap=ATTR_GAP_S)
     except Exception:  # noqa: BLE001 - the SSD counter must never stop the status post
         return None
 
@@ -874,7 +880,7 @@ def build(home, now=None, run=_run, ssd=SSD.sample, fans=FANS.sample):
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
             "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
             "local_models": local_models_part(home, now, run, serving=dbk.get("serving") or dbk.get("advertised") or []),
-            "ssd": _ssd_part(ssd), "fans": _fans_part(fans)}
+            "ssd": _ssd_part(ssd, home), "fans": _fans_part(fans)}
 
 
 def _encode(snap):
