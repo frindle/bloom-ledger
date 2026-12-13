@@ -1,9 +1,11 @@
-"""Alerts for the bloom-ledger ingest (stdlib only): a Mac went silent, or a Mac stopped snapshotting the usage ring
-(it rolls off after ~40 h)."""
+"""Alerts for the bloom-ledger ingest (stdlib only): a Mac went silent, a Mac stopped snapshotting the usage ring
+(it rolls off after ~40 h), a runaway process, a pinned setting that drifted, or SSD trouble (far too much written in a day,
+or the drive's own health flags: bloom_ssd_health.alerts), or fan trouble (bloom_fans_store.alerts)."""
 
 import bloom_accounting_localwork as LW
 import bloom_restorable as RB
 import bloom_settings_pins as SP
+import bloom_ssd_health as SSDH
 
 SILENT_S = 30 * 60
 RING_S = 12 * 3600
@@ -66,7 +68,61 @@ def evaluate_alerts(db, now, silent_s=SILENT_S, ring_s=RING_S):
                                        % (who, d["key"]) + (" Run it on the Mac: " + d["fix"] if d["fix"] else " Change it on the Mac.")})
     except Exception:   # noqa: BLE001 - no pins or snapshot table yet
         pass
+    try:   # SSD trouble: far more written in the last 24 h than the limit (something writing nonstop), or the drive's flags
+        for a in SSDH.alerts(db, now):
+            who = names.get(a["machine_id"], a["machine_id"])
+            alerts.append(dict(a, name=who, text="%s: %s" % (who, a["text"])))
+    except Exception:   # noqa: BLE001 - no SSD table yet
+        pass
+    try:   # fans: one well under the floor you set, a stalled one, or a Mac whose fan sampler stopped (bloom_fans_store)
+        import bloom_fans_store as FS
+        import bloom_machine_profiles as MPR
+        alerts.extend(FS.alerts(db, now, MPR.fan_floors(db), names))
+    except Exception:   # noqa: BLE001 - no fan table yet
+        pass
+    try:   # what the Sandbox watch on a Mac reports (only Macs that opted in with control.json sandbox_heal)
+        import bloom_sandbox_alerts as SWA
+        alerts.extend(SWA.open_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
+    try:   # a Mac's models share that needs the owner (password, wrong volume) or has stayed down
+        import bloom_share_alerts as SHA
+        alerts.extend(SHA.open_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
+    try:   # a Mac whose own provider recovery (control.json auto_recover) tried twice and the provider is still down
+        alerts.extend(recover_alerts(db, now, names))
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        pass
     return alerts
+
+
+RECOVER_STALE_S = 180
+RECOVER_ALERT_AFTER = 2
+
+
+def recover_alerts(db, now, names):
+    """One `provider-recover-failed` alert per Mac whose fresh snapshot says auto-recover has failed twice and still sees the
+    provider broken. Counts and enums only: the text names the Mac and the condition, never anything else."""
+    import json
+    out = []
+    for mid, got_at, raw in db.execute("SELECT machine_id, received_at, snapshot FROM machine_now ORDER BY machine_id"):
+        if now - got_at > RECOVER_STALE_S:
+            continue
+        try:
+            rc = json.loads(raw).get("recover") or {}
+        except ValueError:
+            continue
+        failed = rc.get("failed_tries")
+        if rc.get("state") != "failing" or not isinstance(failed, (int, float)) or failed < RECOVER_ALERT_AFTER:
+            continue
+        who = names.get(mid, mid)
+        cond = rc.get("condition") if isinstance(rc.get("condition"), str) else "a problem"
+        out.append({"alert": "provider-recover-failed", "machine_id": mid, "name": who, "tries": rc.get("tries"),
+                    "failed_tries": int(failed), "condition": cond,
+                    "text": "%s: restarting Darkbloom did not fix it (%s), %d tries failed. It keeps trying with longer waits; "
+                            "check the Mac." % (who, cond, int(failed))})
+    return out
 
 
 def alert_key(a):

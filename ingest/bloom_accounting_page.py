@@ -43,6 +43,7 @@ def body_html():
         '    <p id="data-note" class="meta"></p>\n'
         '  </section>\n'
         '  <section aria-labelledby="sum-h"><h2 id="sum-h">Net after costs: all Macs</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p><p id="whole-days-note" class="meta">Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day\'s cost.</p><div id="mac-table"></div></section>\n'
+        '  <section aria-labelledby="models-h"><h2 id="models-h">By model</h2><p id="models-lead" class="meta"></p><div id="models-table"></div></section>\n'
         '  <section aria-labelledby="days-h"><h2 id="days-h">Days</h2>\n'
         '    <div class="scroll"><table class="days"><caption>Newest first. Open a day to see its minutes and every payment.</caption>\n'
         '      <thead><tr><th scope="col">Date</th><th scope="col" class="num">GPU</th><th scope="col" class="num">Sandbox</th><th scope="col" class="num">Power</th><th scope="col" class="num">Energy (kWh)</th><th scope="col" class="num">Paid h</th><th scope="col" class="num">Hours</th><th scope="col" class="num">Tokens</th></tr></thead>\n'
@@ -104,7 +105,7 @@ def render_page():
 
 
 def now_js():
-    """The rack: one row per Mac from GET /v1/status/now, refreshed every 15 s. A row puts the model the Mac is on next
+    """The rack: one row per Mac from GET /v1/status/now, refreshed every 15 s (the Sandbox cells every 5 s). A row puts the model the Mac is on next
     to the one the ledger recommends, then how busy the Mac was over the last day on Darkbloom and on Sandbox, what it
     earned today, and its automatic-switching switch (POST /v1/fleet/control). When the two models differ, a band under
     the row says when that corrects itself and why. A row is a button that opens that Mac's details. Every figure in a
@@ -226,6 +227,35 @@ def now_js():
     m.append(track, el("span", "mnum", pct(frac)));
     return m;
   }
+  // The live Sandbox state: a pill with the running jobs (or Idle), and the mode when the Mac is not accepting work.
+  function sandboxNow(sn, jobs) {
+    if (jobs == null) return sub("No figures yet");
+    const wrap = el("span", "sbx-now");
+    wrap.appendChild(el("span", "spill" + (jobs > 0 ? " on" : ""), jobs > 0 ? jobs + " running" : "Idle"));
+    if (sn.mode && sn.mode !== "accepting") wrap.appendChild(el("span", "spill warn", sn.mode));
+    return wrap;
+  }
+  function slotLine(sn) {
+    const part = (name, used, tot) => used == null || tot == null ? null : name + " " + used + "/" + tot;
+    const parts = [part("Linux", sn.linux_used, sn.linux_total), part("macOS", sn.macos_used, sn.macos_total)].filter(Boolean);
+    return parts.length ? parts.join(" \u00b7 ") + " in use" : "";
+  }
+  // The live part of the Sandbox cell (jobs pill, mode, slots): rebuilt on its own by the 5 s poll of /v1/now/sandbox.
+  const sbxLive = new Map();
+  function sbxKids(sn, jobs) { return [sandboxNow(sn, jobs), sub(slotLine(sn))].filter(Boolean); }
+  async function liveSbx() {
+    if (document.hidden) return;
+    let d;
+    try {
+      const r = await fetch("/v1/now/sandbox", { cache: "no-store" });
+      if (!r.ok) return;
+      d = await r.json();
+    } catch (e) { return; }
+    for (const sn of d.machines || []) {
+      const w = sbxLive.get(sn.machine_id);
+      if (w && sn.jobs != null) w.replaceChildren(...sbxKids(sn, sn.jobs));
+    }
+  }
   function cell(cls, name, kids) {
     const c = el("span", "c " + cls);
     c.appendChild(el("span", "lab", name));
@@ -342,12 +372,16 @@ def now_js():
       line(dl, "Darkbloom", (dbk.version || "unknown version") + ", running for " + span(dbk.uptime_s));
       const sb = st.sandbox;
       if (sb) {
-        const sl = sb.slots || {}, slotText = k => sl[k] && sl[k].total != null ? (sl[k].free == null ? "?" : sl[k].free) + " of " + sl[k].total + " free" : "unknown";
-        line(dl, "Sandbox", sb.state === "on" ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
-          plural(sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
-          : sb.state === "off" ? "agent not reporting (last status " + span(sb.status_age_s) + " ago)"
-          : sb.state === "missing" ? "installed but no status file" : "status unreadable", sb.state !== "on" || sb.session !== "connected");
-        if (sb.state === "on") {
+        // One freshness rule with the /status Sandbox card: the server's sandbox_now.fresh (reading at most 180 s old).
+        const live = m.sandbox_now && m.sandbox_now.age_s != null ? m.sandbox_now : null;
+        const fresh = sb.state === "on" && (live ? live.fresh === true : sb.status_age_s != null && sb.status_age_s + (m.age_s || 0) <= 180);
+        const sl = sb.slots || {}, count = v => typeof v === "number" && v >= 0;
+        const slotText = k => sl[k] && count(sl[k].total) && count(sl[k].free) ? sl[k].free + " of " + sl[k].total + " free" : "n/a";
+        line(dl, "Sandbox", fresh ? (sb.mode || "unknown mode") + ", " + (sb.session || "unknown session") + ", " +
+          plural(m.sandbox_now && m.sandbox_now.jobs != null ? m.sandbox_now.jobs : sb.jobs_running || 0, "job", "jobs") + " running" + (sb.updating ? ", updating" : "")
+          : sb.state === "off" || sb.state === "on" ? "agent not reporting (last status " + span(live ? live.age_s : sb.status_age_s + (m.age_s || 0)) + " ago)"
+          : sb.state === "missing" ? "installed but no status file" : "status unreadable", !fresh || sb.session !== "connected");
+        if (fresh) {
           line(dl, "Sandbox slots", "Linux " + slotText("linux") + ", macOS " + slotText("macos"));
           line(dl, "Sandbox agent", (sb.version || "unknown version") + (sb.disks_online === false ? ", image disk offline" : ""), sb.disks_online === false);
         }
@@ -431,13 +465,16 @@ def now_js():
     const rec = a ? modelNames(a, a.recommended) : "";
     const recName = el("span", "umodel" + (rec && mis ? "" : " quiet"), rec || "None yet");
     const recSub = !rec ? "" : !mis ? "Matches" : a.gain_micro_per_day > 0 ? "About " + money(a.gain_micro_per_day) + " a day more" : "Not on it";
-    const jobs = u ? u.sandbox_jobs_now || 0 : null, famLine = u ? familyLine(u, fam) : "";
+    const jobs = m.sandbox_now ? m.sandbox_now.jobs : null, famLine = u ? familyLine(u, fam) : "";
+    const sbxWrap = el("span", "sbx-live");
+    sbxWrap.replaceChildren(...sbxKids(m.sandbox_now || {}, jobs));
+    sbxLive.set(m.machine_id, sbxWrap);
     btn.append(who,
       cell("c-now", HEADS[1], [el("span", "umodel", cur || (st ? "No model loaded" : "Not known yet")), doing, localBadge(m), localToday(m), notices(m), clientLine(m)]),
       cell("c-rec", HEADS[2], [recName, sub(recSub)]),
       cell("c-use", HEADS[3], u ? [meter(u.busy_frac, "db"), sub(famLine), sub(peerLine(u, !!famLine))] : [sub("No figures yet")]),
       cell("c-sbx", HEADS[4], [u ? meter(u.sandbox_frac, "sbx") : null,
-        sub(jobs == null ? "No figures yet" : jobs ? plural(jobs, "job", "jobs") + " now" : "No jobs now"), sub(t ? money(t.sandbox_micro) + " today" : "")]),
+        sbxWrap, sub(t ? money(t.sandbox_micro) + " today" : "")]),
       cell("c-earn", HEADS[5], [el("span", "uearn-n" + (t ? "" : " quiet"), t ? money(t.earned_micro) : "n/a"),
         sub(t ? (t.net_micro == null ? "No power price set" : money(t.net_micro) + " after power") : "")]));
     const ctl = el("div", "uctl");
@@ -543,6 +580,8 @@ def now_js():
   }
   tick();
   setInterval(tick, 15000);
+  setInterval(liveSbx, 5000);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) liveSbx(); });
 })();
 """.strip() + '\n'
 
@@ -744,6 +783,62 @@ def script_js():
     tb.appendChild(body);
     wrap.appendChild(tb);
     return wrap;
+  }
+  function modelsTable(m) {
+    const cell = (v) => {
+      const td = el("td", null, "num");
+      if (v === null || v === undefined) td.appendChild(notSet()); else td.textContent = v;
+      return td;
+    };
+    const names = {};
+    for (const r of m.rows) if (r.machine_id) names[r.machine_id] = r.display_name || r.machine_id;
+    const several = Object.keys(names).length > 1 && !m.machine;
+    const wrap = el("div", null, "scroll");
+    const tb = el("table", null, "inner");
+    tb.appendChild(el("caption", "Earned minus metered power per model, best net first. Each minute's power is shared among the jobs paid in it by tokens; minutes that served tokens with no payment in that minute (serving, unattributed), idle, Sandbox and own-work minutes and base rewards are listed last."));
+    const hr = el("tr");
+    [["Model", false], ["Jobs", true], ["Earned", true], ["Power", true], ["Net", true], ["$ per kWh", true]].forEach((h) => {
+      const th = el("th", h[0], h[1] ? "num" : null);
+      th.setAttribute("scope", "col");
+      hr.appendChild(th);
+    });
+    const thead = el("thead");
+    thead.appendChild(hr);
+    tb.appendChild(thead);
+    const body = el("tbody");
+    for (const r of m.rows) {
+      const tr = el("tr");
+      const th = el("th", (r.bucket ? "(" + (r.bucket === "unattributed" ? r.model : r.bucket) + ")" : r.model) + (several && r.machine_id ? " on " + names[r.machine_id] : ""));
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(cell(r.jobs));
+      tr.appendChild(cell(usdFine(r.earned_micro)));
+      tr.appendChild(cell(r.power_micro === null ? null : usdFine(r.power_micro)));
+      tr.appendChild(cell(r.net_micro === null ? null : usdFine(r.net_micro)));
+      tr.appendChild(cell(r.micro_per_kwh === null ? null : usd(r.micro_per_kwh)));
+      body.appendChild(tr);
+    }
+    tb.appendChild(body);
+    wrap.appendChild(tb);
+    return wrap;
+  }
+  let modelsKey = null;
+  async function loadModels(period, machine) {
+    const box = $("models-table");
+    if (!box) return;
+    let url = "/v1/accounting/models?period=" + encodeURIComponent(period);
+    if (machine) url += "&machine=" + encodeURIComponent(machine);
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) { modelsKey = null; box.replaceChildren(); return; }
+      const m = await r.json();
+      const lead = $("models-lead");
+      if (lead) lead.textContent = m.power_known ? "Power per model is " + (m.basis === "measured" ? "measured per request" : m.basis === "mixed" ? "measured for some days and Macs, estimated for the rest" : "estimated from tokens") + "." : (m.power_reason || "Power is not known.");
+      if (m.rows.length) box.replaceChildren(modelsTable(m)); else box.replaceChildren();
+    } catch (e) {
+      modelsKey = null;
+      box.replaceChildren();
+    }
   }
   function render(s) {
     last = s;
@@ -1082,6 +1177,8 @@ def script_js():
       if (r.ok) {
         render(await r.json());
         $("banner").hidden = true;
+        const mkey = period + "|" + (machine ? machine.value : "");
+        if (mkey !== modelsKey) { modelsKey = mkey; loadModels(period, machine ? machine.value : ""); }   // only on first load and when a filter changes
       } else {
         $("banner").hidden = false;
       }
@@ -1106,7 +1203,8 @@ def script_js():
           if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
           else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
           else if (a.alert === "runaway-process") txt = (a.level === "alert" ? "ALERT: " : "Note: ") + (a.name || a.machine_id) + ": " + a.text;
-          else if (a.alert === "settings-restore-failed") txt = a.text;
+          else if (a.alert === "provider-recover-failed" || a.alert === "sandbox-watch" || a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0) txt = a.text;
+          else if (String(a.alert).indexOf("fan") === 0) txt = a.text
           else if (a.alert === "settings-drift") txt = a.text + (a.fix ? " To put it back, run: " + a.fix : "");
           else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
@@ -1206,11 +1304,12 @@ def style_block():
         '  dl.bytes dt { color: var(--muted); } dl.bytes dd { margin: 0; font-size: 1.75rem; line-height: 1.25; font-weight: 600; font-variant-numeric: tabular-nums; }\n'
         '  .stream h3 { color: var(--gpu); } .stream.s-sandbox h3 { color: var(--sandbox); }\n'
         '  dl.sum { margin: 0; font-variant-numeric: tabular-nums; }\n'
-        '  dl.sum .line { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .2rem 0; }\n'
-        '  dl.sum dt { color: var(--muted); } dl.sum dd { margin: 0; font-size: 1.15rem; text-align: right; white-space: normal; }\n'
+        '  dl.sum .line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 1rem; padding: .2rem 0; }\n'
+        '  dl.sum dt { color: var(--muted); } dl.sum dd { margin: 0; font-size: 1.15rem; text-align: right; white-space: nowrap; flex: none; margin-left: auto; }\n'
+        '  dl.sum dt { min-width: 0; overflow-wrap: anywhere; }\n'
         '  dl.sum .total { margin-top: .35rem; padding-top: .45rem; border-top: 1px solid var(--ink); }\n'
         '  dl.sum .total dt { color: var(--ink); }\n'
-        '  dl.sum .total dd { font-size: 2rem; line-height: 1.1; font-weight: 600; border-bottom: 4px double var(--ink); padding-bottom: .1rem; }\n'
+        '  dl.sum .total dd { font-size: clamp(1.4rem, 7vw, 2rem); line-height: 1.1; font-weight: 600; border-bottom: 4px double var(--ink); padding-bottom: .1rem; }\n'
         '  dl.figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10.5rem, 100%), 1fr)); gap: .75rem; margin: 0; }\n'
         '  dl.figures div { background: var(--card); padding: .6rem .9rem; border-top: 3px solid var(--ink); }\n'
         '  dl.figures dt { color: var(--muted); font-size: .85rem; } dl.figures dd { margin: 0; font-size: 1.3rem; font-variant-numeric: tabular-nums; }\n'
@@ -1280,6 +1379,10 @@ def style_block():
         '  .umeter { display: flex; align-items: center; gap: .5rem; min-height: 1.4rem; } .mnum { min-width: 2.4rem; text-align: right; font-weight: 650; }\n'
         '  .mtrack { flex: 1 1 auto; max-width: 8rem; height: .5rem; border-radius: 2px; background: var(--idle); overflow: hidden; } .mfill { display: block; height: 100%; }\n'
         '  .m-db { background: var(--gpu); } .m-sbx { background: var(--sandbox); }\n'
+        '  .sbx-live { display: contents; }\n'
+        '  .sbx-now { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; min-height: 1.4rem; }\n'
+        '  .spill { display: inline-block; padding: .05rem .5rem; border-radius: 999px; font-size: var(--small); font-weight: 600; border: 1px solid currentColor; color: var(--muted); }\n'
+        '  .spill.on { color: var(--sandbox); background: color-mix(in srgb, var(--sandbox) 12%, transparent); } .spill.warn { color: var(--waiting); }\n'
         '  .uearn-n { display: block; font-size: 1.25rem; line-height: 1.12; font-weight: 650; } .uearn-n.quiet { font-size: 1rem; line-height: 1.4; font-weight: 400; color: var(--muted); }\n'
         '  .uctl { padding: .25rem var(--pad) .5rem 0; } .uctl .unoctl { padding-top: .55rem; }\n'
         '  .rack .usw { display: inline-flex; align-items: center; gap: .5rem; min-height: 2.75rem; padding: 0; font: inherit; font-weight: 400; color: var(--ink); background: none; border: 0; border-radius: 6px; cursor: pointer; }\n'

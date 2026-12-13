@@ -736,6 +736,12 @@
         rp.appendChild(button(on ? "Turn off" : "Turn on", "", () => pinAction("/v1/settings/restore", { id: m.id, mode: on ? "off" : "on" })));
       } else rp.textContent = "Automatic restore is not set up on this Mac. To allow it, run the installer on this Mac again with --auto-restore.";
       det.appendChild(rp);
+      const sh = m.sandbox_heal || {};
+      const hp = document.createElement("p"); hp.className = "note";
+      hp.textContent = "Sandbox self-heal (re-enroll, slot recovery) is " + (sh.enabled ? "on" : "off") + " for this Mac."
+        + (sh.enabled ? "" : " It is switched on this Mac only: run the installer there again with --sandbox-heal (control.json \"sandbox_heal\": true).")
+        + (sh.enabled && sh.last_fix ? " Last fix: " + sh.last_fix.what + ", " + sh.last_fix.outcome + (sh.last_fix.at ? " at " + sh.last_fix.at : "") + "." : "");
+      det.appendChild(hp);
       if (rs.last) {
         const lp = document.createElement("p"); lp.className = "note";
         lp.textContent = "Last restore: " + rs.last.key + ", " + rs.last.outcome + (rs.last.at ? " at " + rs.last.at : "") + (rs.last.seconds != null ? " (" + rs.last.seconds + " s)" : "") + ".";
@@ -841,6 +847,21 @@
         } catch (e) { showError(csErr, "Can't reach the ledger."); }
       });
       box.append(document.createElement("br"), csLabel, cs, csSave, csErr);
+      const fp = field(m.fan_min_pct == null ? "" : String(m.fan_min_pct), "Fan alert floor for " + m.id, "text", "fanmin-" + m.id);
+      fp.placeholder = "0-100";
+      const fpErr = document.createElement("div"); fpErr.className = "error"; fpErr.hidden = true;
+      const fpLabel = document.createElement("span"); fpLabel.className = "note"; fpLabel.textContent = " Alert when a fan runs below this percent of its maximum (optional, empty = off): ";
+      const fpSave = button("Save fan floor", "", async () => {
+        showError(fpErr, "");
+        const t = fp.value.trim();
+        const v = t === "" ? null : Number(t);
+        if (v !== null && !(isFinite(v) && v >= 0 && v <= 100)) { showError(fpErr, "Enter a number from 0 to 100, or leave it empty."); return; }
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, fan_min_pct: v });
+          if (res.ok) fetchPins(); else showError(fpErr, explain(res) || "Couldn't save that percent.");
+        } catch (e) { showError(fpErr, "Can't reach the ledger."); }
+      });
+      box.append(document.createElement("br"), fpLabel, fp, fpSave, fpErr);
       renderActions(box, m, data.actions || [], data.how || "");
       panelBox.appendChild(box);
     }
