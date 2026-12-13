@@ -44,6 +44,9 @@ def web(tmp_path, monkeypatch):
         return out
 
     call.db = srv.db
+    call.srv = srv
+    srv.resp_cache = SV.ResponseCache()
+    srv.resp_cache.TTL = 0.0   # tests write the DB directly; test_response_cache turns it on
     call.port = srv.server_address[1]
     call.last_headers = {}
     call.admin_file = tmp_path / "bloom_admin"
