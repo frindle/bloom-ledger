@@ -30,8 +30,7 @@ def build(db, today, period, machine=None):
     not_set.extend(k for k in RATE_KEYS if settings.get(k) is None)
     leased = machine is None or machine == settings.get("m5_machine_id")
     lease = FX.lease_cents(settings, start, end) if leased else 0
-    owned = machine is None or machine != settings.get("m5_machine_id")
-    depr = FX.owned_depreciation_cents(settings, AE.current_entries(db), start, end, machine) if owned else 0
+    depr = depreciation_cents(db, settings, start, end, machine)
     rules = WO.rules(settings)
     bp = WO.share_bp(rules, t["business_bp"])
     depr_biz = depr if not depr else (None if bp is None else DP.business_cents(depr, bp))
@@ -61,6 +60,17 @@ def build(db, today, period, machine=None):
     if by_machine is not None:
         out["by_machine"] = by_machine
     return out
+
+
+def depreciation_cents(db, settings, start, end, machine=None):
+    """Gross depreciation (cents) for one Mac, or for all of them when machine is None (the sum of the per-Mac figures plus
+    hardware no Mac can be named for). None when no cost or in-service date is set for that Mac (for all: for any Mac)."""
+    import bloom_machine_profiles as MPR
+    by = FX.depreciation_by_machine(settings, AE.current_entries(db), start, end, MPR.list_profiles(db))
+    if machine is not None:
+        return by.get(machine, 0 if machine == settings.get("m5_machine_id") else None)   # the legacy lease Mac owns nothing
+    vals = [v for v in by.values() if v is not None]
+    return sum(vals) if vals else None
 
 
 UNASSIGNED_NAME = "Not tied to one Mac"
@@ -104,6 +114,9 @@ def per_machine(db, today, period, settings, start, end, whole):
     rest = {}
     for k in LINE_KEYS:
         vals = [r[k] for r in rows]
+        if k == "depreciation_business_cents":   # a Mac with no cost set stays "not set"; the total counts only what is set
+            rest[k] = None if whole[k] is None else whole[k] - sum(v for v in vals if v is not None)
+            continue
         rest[k] = None if whole[k] is None or None in vals else whole[k] - sum(vals)
     if any(v != 0 for k, v in rest.items() if k != "power_micro" and v is not None):
         rows.append({"machine_id": None, "display_name": UNASSIGNED_NAME, **rest})
