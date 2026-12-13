@@ -44,7 +44,10 @@ def script_js():
                  ["Earned", "Paid inference the ledger recorded; ~ = matched to a Mac rather than reported for it"],
                  ["Served (est.)", "The models the Macs served, at Darkbloom's median a day for that chip"],
                  ["Ledger (est.)", "The ledger's picks, priced the same way"],
-                 ["Difference", "Ledger minus served (est.)"]];
+                 ["Real vs median", "Earned divided by Served (est.): how far real earnings sit from the median prices (n/a with nothing to compare)"],
+                 ["Served (scaled)", "Served (est.) times Real vs median, on the scale of Earned"],
+                 ["Ledger (scaled)", "Ledger (est.) times Real vs median, on the scale of Earned"],
+                 ["Difference", "Ledger minus served, at median prices"]];
   const SPANS = { "24h": "the last 24 hours", "7d": "the last 7 days", "all": "the whole time shadow has run" };
   let last = null, win = "24h";
   function cell(tag, text, cls, scope) {
@@ -54,6 +57,9 @@ def script_js():
     if (scope) c.scope = scope;
     return c;
   }
+  // Real earnings over the median-priced estimate of what the Mac served: how far above (or below) Darkbloom's median this Mac earns.
+  const ratio = w => w.actual_micro > 0 && w.served_est_micro > 0 ? w.actual_micro / w.served_est_micro : null;
+  const scaled = (v, r) => v == null || r == null ? "n/a" : usd(Math.round(v * r));
   const money = (v, mark) => v == null ? "n/a" : (mark ? "~" : "") + usd(v);
   function line(name, w, total) {
     const tr = document.createElement("tr");
@@ -69,6 +75,10 @@ def script_js():
     tr.append(cell("td", money(w.actual_micro, w.actual_estimated), "num"));
     tr.append(cell("td", money(w.served_est_micro), "num"));
     tr.append(cell("td", money(w.ledger_est_micro), "num"));
+    const r = ratio(w);
+    tr.append(cell("td", r == null ? "n/a" : r.toFixed(2) + "×", "num"));
+    tr.append(cell("td", scaled(w.served_est_micro, r), "num"));
+    tr.append(cell("td", scaled(w.ledger_est_micro, r), "num"));
     tr.append(cell("td", w.diff_micro == null ? "n/a" : sign(w.diff_micro) + usd(Math.abs(w.diff_micro))
       + (w.diff_pct == null ? "" : " (" + sign(w.diff_pct) + Math.abs(w.diff_pct) + "%)"), "num"));
     return tr;
@@ -126,11 +136,12 @@ def script_js():
     else if (!d.network.ok && d.network.error) note = d.network.error;
     $("shadow-note").textContent = note;
     $("shadow-basis").textContent = "Estimates price each model at Darkbloom's public median a day for that Mac's chip, so they "
-      + "compare model choices, not real earnings. A Mac serving several models counts as its best-paid one. Each switch costs "
-      + "the model's load time (measured on that Mac, or " + d.assumed_load_s + " seconds where it has no measurement). The ledger "
-      + "switches like automatic switching would: only for a clearly better-paid model, only while idle, at most once every "
-      + Math.round(d.min_gap_s / 60) + " minutes, and never on a Mac that serves more than one model or has Darkbloom's own "
-      + "autopilot on. Time a Mac was not reporting or serving, or had no published median, is left out."
+      + "compare model choices, not real earnings. Only Earned is real money; the scaled columns multiply the estimates by Real vs "
+      + "median so they sit on the same scale as Earned, while Difference stays at median prices. A Mac serving several models counts "
+      + "as its best-paid one. Each switch costs the model's load time (measured on that Mac, or " + d.assumed_load_s + " seconds where "
+      + "it has no measurement). The ledger switches like automatic switching would: only for a clearly better-paid model, only while "
+      + "idle, at most once every " + Math.round(d.min_gap_s / 60) + " minutes, and never on a Mac that serves more than one model or "
+      + "has Darkbloom's own autopilot on. Time a Mac was not reporting or serving, or had no published median, is left out."
       + (d.keep_s ? " Detail older than " + Math.round(d.keep_s / 86400) + " days is kept as totals only." : "");
   }
   async function load() {

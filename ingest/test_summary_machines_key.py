@@ -50,4 +50,4 @@ def test_configured_machines_are_listed_for_the_period():
     assert row["ownership"] == "owned" and row["lease_cents"] == 0
     want = SM.machine_breakdown({"machines": [OWNED]}, AE.current_entries(make()), "2026-10-01", "2026-10-31")[0]["depreciation_cents"]
     assert row["depreciation_cents"] == want and want > 0
-    assert s["depreciation_cents"] == 50000 * 31 // 1826
+    assert s["depreciation_cents"] == want   # one record per Mac: the total is the sum of the rows, not the legacy figure on top
