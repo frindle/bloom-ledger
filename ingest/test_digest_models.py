@@ -77,6 +77,14 @@ def test_a_ratio_between_half_and_one_still_does_not_cover(tmp_path):
     assert part == ["Check: close on Alpha does not cover its power (0.7x)"]
 
 
+def test_under_2x_on_a_few_jobs_is_not_flagged_but_on_a_real_days_work_it_is():
+    def models(wh):
+        return {"power_known": True, "rows": [dict(ROW, earned_micro=1100, power_micro=1000, wh=wh)]}
+    assert DG.check_line(models(DG.CHECK_MIN_WH - 1)) == []
+    assert DG.check_line(models(DG.CHECK_MIN_WH)) == ["Check: a on A earns under 2x its power (1.1x)"]
+    assert DG.check_line({"power_known": True, "rows": [dict(ROW, earned_micro=500, wh=2.0)]})[0].endswith("does not cover its power (0.5x)")
+
+
 def test_a_busy_day_never_goes_over_the_receivers_ten_lines_and_keeps_check_and_mac_lines(tmp_path):
     names = {"loser": (3, 100, 20.0)}
     db = ledger(tmp_path, names)

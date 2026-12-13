@@ -38,6 +38,7 @@ LOW_SHARE = 0.5                 # logged under half the day while it usually log
 MAX_LINES = 10
 MAX_LINE = 190                  # the receiver allows 200
 COVER_LOW = 2.0                 # a model whose earnings are under this many times its running power is flagged
+CHECK_MIN_WH = 100.0            # under 2x but covering its power: flagged only past this much energy (a few jobs say little)
 PRIVATE_RE = re.compile(r"[@$¢-¥€]|\d{6,}|\b\d+[.,]\d{2}\b|\b(?:usd|eur|gbp|dollars?)\b", re.I)
 
 
@@ -169,7 +170,7 @@ def check_line(models, names=None):
     if not models or not models.get("power_known"):
         return []
     names = names or {}
-    low = [(r, x) for r, x in _model_rows(models) if x < COVER_LOW]
+    low = [(r, x) for r, x in _model_rows(models) if x < 1 or (x < COVER_LOW and r["wh"] >= CHECK_MIN_WH)]
     if not low:
         return []
     return ["Check: " + "; ".join("%s on %s %s" % (r["model"], names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac",
