@@ -31,12 +31,17 @@ def build(db, root, now, machine_ids, version, auth_mode, timezone, export_api, 
     """`timezone` is the accounting-day zone (always UTC); `rate_timezone` is the zone chosen at setup, used only for time-of-use prices."""
     rows = BS.machine_rows(db, root, now, machine_ids)
     macs = []
+    try:
+        import bloom_sandbox_alerts as SWA
+        notes = SWA.machine_note(db, now)
+    except Exception:   # noqa: BLE001 - no snapshot table yet
+        notes = {}
     for r in rows:
         last = r.get("last_seen")
         age = None if last is None else max(0, int(now - last))
         name = (r.get("profile") or {}).get("display_name") or r["id"]
         macs.append({"id": r["id"], "name": name, "status": r["status"], "last_seen": last, "age_s": age, "age_text": age_text(age),
-                     "objects": r.get("objects", 0), "days_sealed": r.get("days_sealed", 0), "hint": HINTS.get(r["status"], "")})
+                     "objects": r.get("objects", 0), "days_sealed": r.get("days_sealed", 0), "hint": " ".join(x for x in (HINTS.get(r["status"], ""), notes.get(r["id"], "")) if x)})
     try:
         free = shutil.disk_usage(str(root)).free
     except OSError:

@@ -104,10 +104,13 @@ def status(root, env_token="", env_user=""):
     return {"configured": src is not None, "source": src, "saved_at": saved_at, "send_alerts": alerts_on(root)}
 
 
-def send(token, user, title, body, priority=None, opener=urllib.request.urlopen):
+def send(token, user, title, body, priority=None, opener=urllib.request.urlopen, url=None):
     fields = {"token": token, "user": user, "title": title, "message": body}
     if priority:
         fields["priority"] = int(priority)
+    if url:
+        fields["url"] = url
+        fields["url_title"] = "Open"
     opener(urllib.request.Request(URL, data=urllib.parse.urlencode(fields).encode(), method="POST"), timeout=15).close()
 
 
@@ -156,6 +159,30 @@ def push_new_alerts(root, prev_keys, alerts, env_token="", env_user="", now=None
     except Exception as e:  # noqa: BLE001
         log(f"alert push error {type(e).__name__}")
     return sent
+
+
+def push_one(root, title, body, url=None, env_token="", env_user="", now=None, sender=None, log=lambda m: None, budget=None):
+    """One push that counts against the shared per-hour cap, or against `budget` (a (times list, cap) pair owned by the caller)
+    instead of it. Returns "sent", "off" (alert pushes are off or Pushover is not
+    configured: nothing to retry), "capped" or "failed" (try again later). `url` is passed to the sender only when set."""
+    try:
+        if not alerts_on(root):
+            return "off"
+        token, user = resolve(root, env_token, env_user)
+        if not token:
+            return "off"
+        now = time.time() if now is None else now
+        times, cap = budget if budget else (_alert_times, ALERT_CAP)
+        with _lock:
+            if len(_recent(times, now)) >= cap:
+                log("alert push failed: cap of %d an hour reached, deferred" % cap)
+                return "capped"
+            times.append(now)
+        (sender or send)(token, user, title[:250], body[:1024], **({"url": url} if url else {}))
+        return "sent"
+    except Exception as e:  # noqa: BLE001
+        log(f"alert push failed {type(e).__name__}")
+        return "failed"
 
 
 def settings_post(root, path, raw, env_token="", env_user="", sender=None, now=None):
