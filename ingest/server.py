@@ -12,7 +12,10 @@
   GET  /v1/earnings/series   daily earnings with a running total and a month roll-up (the home page graph)
   GET  /v1/earnings/machines   daily earnings per Mac, last 90 days, with 7/30/90-day totals (exact vs estimated)
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
+  GET  /v1/now/sandbox  each Mac's live Sandbox jobs, slots, mode and age only (small, no DB_LOCK; the pages poll it every ~5 s)
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
+  GET  /v1/autopilot/journal?mac=&days=   what Darkbloom's Autopilot changed on each Mac (newest first), with an earnings check per
+                           change and a per-Mac summary; GET /autopilot is the page for it
   GET  /v1/fleet/shadow    shadow mode: what automatic switching would have done on each Mac against what it served, per Mac
                            and in total over 24 h, 7 days and since shadow started (estimates; it never switches anything)
   GET  /v1/settings/pins   each Mac's reported settings next to the values the owner pinned, plus "panel": the per-Mac control
@@ -51,6 +54,9 @@ import bloom_api_spend as SPD
 import bloom_now_store as NOW
 import bloom_network as NET
 import bloom_shadow as SH
+import bloom_autopilot_journal as APJ
+import bloom_autopilot_page as APP
+import bloom_fans_store as FANS
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
@@ -63,6 +69,7 @@ import bloom_accounting_entries as AE  # noqa: E402
 import bloom_accounting_page as PG  # noqa: E402
 import bloom_accounting_receipts as RC  # noqa: E402
 import bloom_accounting_report as RP  # noqa: E402
+import bloom_accounting_models as AMD  # noqa: E402
 import bloom_accounting_summary as AS  # noqa: E402
 import bloom_accounting_tax as AT  # noqa: E402
 import bloom_accounting_tally as TL  # noqa: E402
@@ -80,6 +87,7 @@ import bloom_migrate as MIG  # noqa: E402
 import bloom_auth as AU  # noqa: E402
 import bloom_api_keys as AK  # noqa: E402
 import bloom_pushover as PO  # noqa: E402
+import bloom_sandbox_alerts as SWA  # noqa: E402
 import bloom_web as WEB  # noqa: E402
 import bloom_status as ST  # noqa: E402
 import bloom_integrations as IG  # noqa: E402
@@ -138,6 +146,28 @@ def books_reader(db):
         yield conn
     finally:
         conn.close()   # never wrote: closing ends the read transaction
+
+
+@contextlib.contextmanager
+def light_reader(srv):
+    """A short-lived read connection of its own that never takes DB_LOCK, for the small polled routes (GET /v1/now/sandbox).
+    DB_LOCK is one lock over the shared connection and some routes hold it for many seconds (GET /v1/settings builds its
+    whole answer inside it), so a poll that queued on it would be late exactly when the pages are busy. WAL lets this read
+    while the shared connection writes. The file path is looked up once (main() does it at start-up, before any request); a
+    database with no file is read on the shared connection under the lock."""
+    path = getattr(srv, "db_path", None)
+    if path is None:
+        with DB_LOCK:
+            path = srv.db_path = srv.db.execute("PRAGMA database_list").fetchone()[2]
+    if not path:
+        with DB_LOCK:
+            yield srv.db
+        return
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def log(msg):
@@ -430,6 +460,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(200, AS.build(self.server.db, today, period, machine))
                 except ValueError:
                     self.reply(400, {"error": "bad period or date"})
+        elif self.path.split("?", 1)[0] == "/v1/accounting/models":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            period = (q.get("period") or ["month"])[0]
+            machine = (q.get("machine") or [None])[0] or None
+            with DB_LOCK:
+                today = (q.get("today") or [ACF.utc_today()])[0]
+                AX.create_schema(self.server.db)
+            try:
+                with books_reader(self.server.db) as rdb:   # a 30 day join of earnings and minutes: off the shared lock
+                    self.reply(200, AMD.build(rdb, today, period, machine))
+            except ValueError:
+                self.reply(400, {"error": "bad period or date"})
         elif self.path.split("?", 1)[0] == "/v1/accounting/day":
             q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
             date = (q.get("date") or [""])[0]
@@ -530,6 +572,15 @@ class Handler(BaseHTTPRequestHandler):
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
                 self.reply(200, SSD.view(self.server.db, ids, time.time(), days))
+        elif self.path == "/v1/now/sandbox":
+            ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+            try:
+                with light_reader(self.server) as rdb:
+                    body = NOW.sandbox_light(rdb, time.time(), ids)
+            except sqlite3.Error:   # locked or unreadable: say so (the pages ignore a non-200), never answer with blank figures
+                self.reply(503, {"error": "sandbox figures unavailable"})
+                return
+            self.reply(200, body)
         elif self.path == "/v1/status/now":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
@@ -538,6 +589,30 @@ class Handler(BaseHTTPRequestHandler):
                 today = ACF.utc_today()
                 self.reply(200, NOW.view(self.server.db, now, ids, MPR.list_profiles(self.server.db), today,
                                          ACF.effective_settings(self.server.db, today)["values"]))
+        elif self.path.split("?", 1)[0] == "/v1/autopilot/journal":
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try:
+                days = int((q.get("days") or ["30"])[0])
+                if not 1 <= days <= 400:
+                    raise ValueError
+            except ValueError:
+                self.reply(400, {"error": "days must be 1 to 400"})
+                return
+            mac = (q.get("mac") or [None])[0]
+            with DB_LOCK:
+                ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
+                if mac is not None and mac not in ids:
+                    self.reply(404, {"error": "unknown machine"})
+                    return
+                AX.create_schema(self.server.db)
+                APJ.ready(self.server.db)
+                self.server.db.commit()
+                names = MPR.names(self.server.db)
+            with books_reader(self.server.db) as rdb:   # the earnings reads can take seconds: not under DB_LOCK
+                out = APJ.view(rdb, time.time(), ids, names, mac, days)
+            self.reply(200, out)
+        elif self.path == "/autopilot":
+            self.send_html(APP.page())
         elif self.path == "/v1/fleet/shadow":
             with DB_LOCK:
                 ids = sorted(set(I.load_tokens(TOKENS_PATH, MACHINES_PATH).values()))
@@ -699,10 +774,20 @@ class Handler(BaseHTTPRequestHandler):
                         ssd = json.loads(body).get("ssd")
                         t = time.time()
                         added = SSD.record(self.server.db, mid, ssd, t)
+                        if IFX.config() is not None and self.server.db.execute(
+                                "SELECT 1 FROM ssd_samples WHERE machine_id = ? AND sampled_at = ?", (mid, t)).fetchone():
+                            IFX.mark(self.server.db, "ssd", mid, int(t), int(t))
                         if added is not None:
                             IFX.queue_line(self.server.db, SSD.influx_line(mid, added, ssd["bytes_written"], int(t), IFX.tag_name(self.server.db, mid)))
                     except Exception as e:  # noqa: BLE001
                         log(f"ssd sample skipped {type(e).__name__}")
+                    try:   # the fan speeds ride on the status post too; a bad or missing part never fails it
+                        t = time.time()
+                        got = FANS.record(self.server.db, mid, json.loads(body).get("fans"), t)
+                        if got:
+                            IFX.queue_lines(self.server.db, FANS.influx_lines(IFX.tag_name(self.server.db, mid), got, int(t)))
+                    except Exception as e:  # noqa: BLE001
+                        log(f"fan sample skipped {type(e).__name__}")
             self.reply(code, obj)
         elif self.path == "/v1/client/report":
             try:
@@ -878,8 +963,9 @@ def scheduler(db, stop):
                     req = urllib.request.Request(WEBHOOK, data=json.dumps({"alerts": alerts}).encode(),
                                                  headers={"Content-Type": "application/json"}, method="POST")
                     urllib.request.urlopen(req, timeout=15).close()
-                PO.push_new_alerts(ROOT, last_alerts, alerts, PUSHOVER_TOKEN, PUSHOVER_USER, log=log)
+                PO.push_new_alerts(ROOT, last_alerts, [a for a in alerts if a.get("alert") != SWA.KIND], PUSHOVER_TOKEN, PUSHOVER_USER, log=log)
                 last_alerts = keys
+            SWA.tick(db, ROOT, now, PUSHOVER_TOKEN, PUSHOVER_USER, log=log, lock=DB_LOCK)   # its own pushes: once per alert/code, repeat, cleared
             sent = daily_push_tick(db)
             if sent:
                 log(f"daily push sent for {sent}")
@@ -970,6 +1056,7 @@ def main():
         threading.Thread(target=influx_loop, args=(db, stop), daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.db = db
+    srv.db_path = str(ROOT / "index.sqlite")   # the polled routes read on a connection of their own (light_reader)
     log(f"listening on :{PORT}, data {ROOT}")
     try:
         srv.serve_forever()

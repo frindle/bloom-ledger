@@ -68,7 +68,7 @@ DEPLOY="$WORK/deploy"
 
 git init -q --bare -b main "$ORIGIN" || exit 2
 git init -q -b main "$DEV" || exit 2
-tar -C "$REPO" --exclude=.git --exclude=node_modules --exclude=.env --exclude=.last-built-sha -cf - . | tar -C "$DEV" -xf -
+tar -C "$REPO" --exclude=.git --exclude=node_modules --exclude=.env --exclude=.last-built-sha -cf - . | tar -C "$DEV" --no-same-owner -xf -
 git -C "$DEV" add -A
 git -C "$DEV" commit -q -m seed
 git -C "$DEV" remote add origin "$ORIGIN"

@@ -246,6 +246,15 @@ def failed_twice(db, mid, keys):
     return len(rows) == 2 and all(r[0] == "failed" for r in rows)
 
 
+def _sandbox_heal(snap):
+    """Read-only: whether this Mac's own control.json has sandbox_heal on (None when its client does not report it yet)."""
+    blk = snap.get("sandbox_watch") if isinstance(snap, dict) else None
+    if not isinstance(blk, dict):
+        return {"reported": False, "enabled": False, "state": None, "last_fix": None}
+    return {"reported": True, "enabled": blk.get("enabled") is True, "state": (blk.get("reenroll") or {}).get("state"),
+            "last_fix": blk.get("last_fix")}
+
+
 def view(db, now, ids, names):
     """What the Machines page shows: per Mac, one row per reported or pinned setting."""
     pinned = pins(db)
@@ -268,7 +277,8 @@ def view(db, now, ids, names):
         snap = _snapshot(db, mid)
         macs.append({"id": mid, "name": names.get(mid) or mid, "reports": s is not None,
                      "age_s": None if at is None else max(0, int(now - at)), "rows": rows,
-                     "restore": {"mac_allows": mac_allows_restore(snap), "mode": restore_mode(db, mid), "last": last_restore(db, mid)}})
+                     "restore": {"mac_allows": mac_allows_restore(snap), "mode": restore_mode(db, mid), "last": last_restore(db, mid)},
+                     "sandbox_heal": _sandbox_heal(snap)})
     return {"machines": macs, "note": RESTART_NOTE}
 
 

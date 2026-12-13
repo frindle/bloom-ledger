@@ -157,7 +157,7 @@ def test_a_real_run_rechecks_the_state_file_bloomgauge_and_the_disk(tmp_path, mo
             "capacity": {"total_memory_gb": 128}, "autopilot_state": {"enabled": False, "paused": False}}))
     state(busy=True)
     again = C.fresh(home, snap())
-    assert again["darkbloom"]["inference_active"] is True and again["darkbloom"]["autopilot"] == {"enabled": False, "paused": False}
+    assert again["darkbloom"]["inference_active"] is True and {k: again["darkbloom"]["autopilot"][k] for k in ("enabled", "paused")} == {"enabled": False, "paused": False}
     assert again["host"]["bloomgauge_auto"] is False and again["memory"]["total_gb"] == 128
     assert again["local_models"] == [{"model": "new-model", "need_gb": 40}]
     out = C.step(home, client, snap(), now=NOW, binary=str(exe))             # the snapshot says idle; the Mac no longer is

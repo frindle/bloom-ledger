@@ -8,6 +8,7 @@ system lookups for how this Mac can be reached: scutil --get LocalHostName, ifco
 missing or partial file. The snapshot is POSTed to <ingest>/v1/status/now with the machine token; the server keeps only the
 latest one per machine."""
 import csv
+import datetime as dt
 import ipaddress
 import json
 import os
@@ -20,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 import bloom_power_lib as P
+import bloom_fans as FANS
 import bloom_ssd as SSD
 
 VERSION = 1
@@ -85,6 +87,108 @@ def _dict(v):
     return v if isinstance(v, dict) else {}
 
 
+MAX_AP_MODELS = 16
+OP_FROM = ("from", "from_models", "unload_model_ids", "unload", "unloaded", "victims", "unload_models")
+OP_TO = ("to", "to_models", "load_model_id", "load", "loaded", "target", "target_model", "load_models")
+OP_ID = ("id", "operation_id", "command_id", "op_id")
+OP_KIND = ("kind", "type", "operation", "action")
+OP_RESULT = ("result", "status", "state", "outcome")
+OP_START = ("started_at", "started_at_ms", "start_ms", "start", "started")
+OP_END = ("finished_at", "finished_at_ms", "ended_at", "ended_at_ms", "end_ms", "end", "finished", "completed_at")
+
+
+def _first(d, keys):
+    for k in keys:
+        if d.get(k) is not None:
+            return d[k]
+    return None
+
+
+ISO_TIME = re.compile(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:?\d{2})?")
+
+
+def _iso_epoch(v):
+    """Epoch seconds from an ISO 8601 string that names its zone (Z or an offset), or None. Python 3.9's fromisoformat takes only
+    3 or 6 fraction digits, so the fraction is cut or padded to 6 here (Darkbloom writes nanoseconds). A time with no zone is
+    not read: it would be taken as this Mac's local time, which is not what Darkbloom meant."""
+    m = ISO_TIME.fullmatch(v.strip()[:64]) if isinstance(v, str) else None
+    if not m or not m.group(4):
+        return None
+    zone = "+00:00" if m.group(4) == "Z" else (m.group(4) if ":" in m.group(4) else m.group(4)[:3] + ":" + m.group(4)[3:])
+    frac = "." + m.group(3).ljust(6, "0")[:6] if m.group(3) else ""
+    try:
+        return dt.datetime.fromisoformat(m.group(1) + "T" + m.group(2) + frac + zone).timestamp()
+    except ValueError:
+        return None
+
+
+def _when(v):
+    """ISO time from epoch seconds or milliseconds or an ISO string with a zone, or None."""
+    e = _epoch(v)
+    if e is None:
+        e = _iso_epoch(v)
+    return None if e is None else P.utc_iso(e)
+
+
+TOKEN = re.compile(r"[a-z0-9_-]{1,40}")
+
+
+def _token(v):
+    """A short lower-case word (reason, result), None when absent, "other" for anything else: no free text, no path, goes out."""
+    if not isinstance(v, str) or not v.strip():
+        return None
+    v = v.strip().lower()
+    return v if TOKEN.fullmatch(v) else "other"
+
+
+def _op_id(v):
+    """The operation's own id as a short string; a number is kept (as text) too."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, float):
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        v = int(v) if v.is_integer() else v
+    return _s(str(v) if isinstance(v, (int, float)) else v, 80)
+
+
+def _op_names(v):
+    return _names([v] if isinstance(v, str) else v)
+
+
+def _model_ids(v):
+    out = []
+    for x in v if isinstance(v, list) else []:
+        x = _s(x.get("model_id") if isinstance(x, dict) else x)
+        if x and x not in out:
+            out.append(x)
+    return out[:MAX_AP_MODELS]
+
+
+def autopilot_part(d):
+    """Darkbloom's own Autopilot, from daemon-state.json: only the fields named here, never a hash, path or key. Every field
+    is None or empty when the file lacks it. phase: autopilot_phase (off, waiting, shadow, active, transitioning, recovering,
+    paused); enrolled: consent_enabled; resident: model ids, or None when the file does not say (None is unknown, [] is
+    nothing loaded); selected_n: how many models Autopilot may use (the list itself is not sent); operation: the current
+    autopilot_operation (id, kind, reason, from, to, result, started_at, finished_at) or None. reason and result are short
+    lower-case words ([a-z0-9_-], up to 40) or "other"."""
+    ap = _dict(d.get("autopilot_state"))
+    flags = {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused", "active", "observe_only")}
+    enrolled = ap.get("consent_enabled")
+    sel = ap.get("selected_models")
+    op = d.get("autopilot_operation")
+    out = dict(flags, enrolled=enrolled if isinstance(enrolled, bool) else None,
+               phase=_s(d.get("autopilot_phase"), 40),
+               selected_n=len(sel) if isinstance(sel, list) else None,
+               resident=_model_ids(ap.get("resident_models")) if isinstance(ap.get("resident_models"), list) else None, operation=None)
+    if isinstance(op, dict):
+        out["operation"] = {"id": _op_id(_first(op, OP_ID)), "kind": _s(_first(op, OP_KIND), 40), "reason": _token(op.get("reason")),
+                            "from": _op_names(_first(op, OP_FROM)), "to": _op_names(_first(op, OP_TO)),
+                            "result": _token(_first(op, OP_RESULT)), "started_at": _when(_first(op, OP_START)),
+                            "finished_at": _when(_first(op, OP_END))}
+    return out
+
+
 def darkbloom_part(home, now):
     """(darkbloom fields, memory fields) from <home>/daemon-state.json; state "unknown" when it is missing or unreadable."""
     try:
@@ -114,7 +218,6 @@ def darkbloom_part(home, now):
     started = _epoch(d.get("started_at"))
     slots = [{"model": _s(s.get("model")), "state": _s(s.get("state"), 40)}
              for s in (d.get("slots") if isinstance(d.get("slots"), list) else []) if isinstance(s, dict)]
-    ap = _dict(d.get("autopilot_state"))   # Darkbloom's own autopilot: bloom_control never switches a Mac while it is on
     dbk = {
         "state": state, "state_file": "ok" if fresh else "stale",
         "state_age_s": None if age is None else round(age),
@@ -133,7 +236,7 @@ def darkbloom_part(home, now):
         "lifecycle": _s(_dict(d.get("lifecycle")).get("outcome"), 60),
         "model_switch": _s(_dict(d.get("model_switch")).get("outcome"), 60),
         "slots": slots[:MAX_SLOTS],
-        "autopilot": {k: ap.get(k) if isinstance(ap.get(k), bool) else None for k in ("enabled", "paused")},
+        "autopilot": autopilot_part(d),
     }
     mem = {"total_gb": _num(cap.get("total_memory_gb")), "gpu_active_gb": _num(cap.get("gpu_memory_active_gb")),
            "free_for_load_gb": _num(cap.get("free_for_load_gb"))}
@@ -253,10 +356,113 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
             "disks_online": None if not disks else all(x == "online" for x in disks)}
 
 
+WATCH_SAFE = re.compile(r"^/[A-Za-z0-9 ._/+@~,=-]{1,300}$")   # a path that goes into a plist unescaped
+MIN_GAP_S = 5.0                # two runs closer than this post once (WatchPaths plus StartInterval often fire together)
+THROTTLE_FILE = "ledger-now-last-run.json"
+OLD_THROTTLE_FILE = "now-last-run.json"   # the name before the ledger- prefix; moved once
+QUIET_S = 55.0                 # an unchanged status file does not post again until the last unchanged run is this old
+
+
+def watch_path(env=None, plist=P.SANDBOX_PLIST):
+    """The Sandbox agent's status.json to watch with launchd WatchPaths (the file sandbox_part reads), or None on a Mac
+    without the add-on or when the path has a character that would need escaping in a plist. The file need not exist yet:
+    a path from the agent's own LaunchAgent is returned even before it writes its first status. Read-only."""
+    try:
+        path, _ = P.resolve_sandbox_status(env, plist)
+        if path is None:
+            path = P.sandbox_plist_status(plist) if os.path.exists(os.path.expanduser(plist)) else None
+        text = str(path) if path is not None else ""
+    except Exception:  # noqa: BLE001
+        return None
+    return text if WATCH_SAFE.match(text) else None
+
+
+def _signature(path):
+    """The fields of the Sandbox agent's status.json that the ledger shows (mode, session, jobs running, slots, updating,
+    disks), as one string; None when the file cannot be read. Not the file's mtime or size and not its own timestamps: the
+    agent rewrites it about every 30 s, and a rewrite with the same figures is not a change."""
+    try:
+        d = json.loads(Path(path).read_text())
+        if not isinstance(d, dict):
+            return None
+        slots = _dict(d.get("slots"))
+        sl = {k: [_int(_dict(slots.get(k)).get("free"), 1000), _int(_dict(slots.get(k)).get("total"), 1000)] for k in ("linux", "macos")}
+        disks = [x.get("state") for x in d.get("disks") if isinstance(x, dict)] if isinstance(d.get("disks"), list) else []
+        return json.dumps([_s(d.get("mode"), 40), _s(d.get("session"), 40), _int(d.get("jobs_running"), 10 ** 6), sl,
+                           d.get("updating") is True, [x if isinstance(x, str) else None for x in disks]], sort_keys=True)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _migrate_throttle_file(home):
+    old, new = Path(home) / OLD_THROTTLE_FILE, Path(home) / THROTTLE_FILE
+    try:
+        if old.exists():
+            if not new.exists():
+                os.replace(old, new)
+            else:
+                old.unlink()
+    except OSError:
+        pass
+
+
+def changed_since_last_run(home, path):
+    """True when the Sandbox status file's signature now differs from the one the last run that went on recorded (a write
+    that landed while the run was going on, which launchd may not have reported). False when either is unknown."""
+    try:
+        _migrate_throttle_file(home)
+        was = json.loads((Path(home) / THROTTLE_FILE).read_text()).get("sig")
+    except (OSError, ValueError, AttributeError):
+        return False
+    now = _signature(path) if path else None
+    return was is not None and now is not None and now != was
+
+
+def throttle(home, now=None, path=None, sleep=time.sleep, min_gap=MIN_GAP_S, quiet=QUIET_S):
+    """True when this run should go on, False when it should stop. Two rules. A run within min_gap seconds of the last
+    run that went on stops, unless the Sandbox status file's signature (the fields the ledger shows, see
+    _signature) changed since, in which case it waits out the gap and goes on, so a real change is never lost, only held
+    for a few seconds. A run whose signature is unchanged stops when the last UNCHANGED run (the `tick` in the state file;
+    a run that went on because the signature changed does not move it) is under `quiet` seconds old, so the agent's
+    rewrite every 30 s with the same figures does not post, and a change-triggered run never makes the next 60 s interval
+    run skip (posts stay about a minute apart). With no status file
+    (no add-on) only the min_gap rule applies. The state is one small file in the client's home dir; a missing or bad one
+    means go on. Never raises."""
+    now = time.time() if now is None else now
+    _migrate_throttle_file(home)
+    f = Path(home) / THROTTLE_FILE
+    sig = _signature(path) if path else None
+    try:
+        last = json.loads(f.read_text())
+        at, was = float(last["at"]), last.get("sig")
+        tick = float(last["tick"]) if last.get("tick") is not None else at   # an old file has no tick: its run was the last
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        at, was, tick = None, None, None
+    changed = sig is not None and sig != was
+    if at is not None and 0 <= now - at < min_gap:
+        if sig is None or sig == was:
+            return False
+        sleep(min_gap - (now - at))
+        now = at + min_gap
+    elif tick is not None and 0 <= now - tick < quiet and sig is not None and sig == was:
+        return False
+    if at is not None and changed:
+        pass                                  # a change-triggered run: the quiet time still counts from the last unchanged run
+    else:
+        tick = now
+    try:
+        tmp = f.with_name(f.name + ".tmp")
+        tmp.write_text(json.dumps({"at": now, "tick": tick, "sig": sig}) + "\n")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+    return True
+
+
 PROVIDER_KEYS = {
     "cache.daily_write_gb": "num", "provider.auto_update": "bool", "provider.auto_restart": "bool",
     "provider.memory_reserve_gb": "num", "backend.idle_timeout_mins": "num", "backend.max_model_slots": "num",
-    "backend.startup_preload": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
+    "backend.startup_preload": "bool", "backend.autopilot_downloads.enabled": "bool", "backend.model_autopilot.enabled": "bool", "backend.model_autopilot.paused": "bool",
     "coordinator.private_only": "bool", "local.mode": "str", "local.bind": "bind",
 }
 AGENT_KEYS = {
@@ -654,14 +860,21 @@ def _ssd_part(ssd):
         return None
 
 
-def build(home, now=None, run=_run, ssd=SSD.sample):
+def _fans_part(fans):
+    try:
+        return fans()
+    except Exception:  # noqa: BLE001 - the fan reading must never stop the status post
+        return None
+
+
+def build(home, now=None, run=_run, ssd=SSD.sample, fans=FANS.sample):
     """The whole snapshot (a few KB at most)."""
     now = time.time() if now is None else now
     dbk, mem = darkbloom_part(home, now)
     return {"v": VERSION, "sent_at": P.utc_iso(now), "darkbloom": dbk, "memory": mem,
             "sampler": sampler_part(home, now), "sandbox": sandbox_part(now), "settings": _settings_safe(home), "reach": reach_part(home, now, run), "trace": trace_part(home, now), "host": host_part(now, run),
             "local_models": local_models_part(home, now, run, serving=dbk.get("serving") or dbk.get("advertised") or []),
-            "ssd": _ssd_part(ssd)}
+            "ssd": _ssd_part(ssd), "fans": _fans_part(fans)}
 
 
 def _encode(snap):

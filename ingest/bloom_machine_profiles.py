@@ -9,11 +9,12 @@ import bloom_ingest
 
 ACQUISITIONS = ("leased", "purchased")
 FIELDS = ("display_name", "model", "lease_start", "lease_monthly_cents", "acquisition", "in_service", "purchase_cents",
-          "screen_share", "clamshell_url")
+          "screen_share", "clamshell_url", "fan_min_pct")
 # screen_share: optional address that replaces the detected home address in the Screen Sharing link (a host name such as
 # mac-1.local, or a dotted-quad IPv4 such as 10.0.0.5). clamshell_url: optional https address of the Mac's Clamshell web
 # client (its tunnel hostname or LAN certificate name, such as https://mac-1.example.com). Both empty by default and kept out
-# of list_profiles; read them with reach_settings().
+# of list_profiles; read them with reach_settings(). fan_min_pct: optional floor for the fan-low alert, a number 0 to 100 (percent
+# of each fan's maximum speed); unset = no fan-low alert for that Mac. Read it with fan_floors().
 HOST_RE = re.compile(r"^[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,3}\Z")
 CLAMSHELL_RE = re.compile(r"^https://[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63}){0,6}(:\d{1,5})?(/[A-Za-z0-9._~/?=&%-]{0,120})?\Z")
 IPV4_RE = re.compile(r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}\Z")
@@ -36,7 +37,7 @@ def create_table(db):
     if "acquisition" not in cols:
         db.execute("ALTER TABLE machine_profiles ADD COLUMN acquisition TEXT")
     for col, typ in (("in_service", "TEXT"), ("purchase_cents", "INTEGER"), ("screen_share", "TEXT"),
-                     ("clamshell_url", "TEXT")):
+                     ("clamshell_url", "TEXT"), ("fan_min_pct", "REAL")):
         if col not in cols:
             db.execute("ALTER TABLE machine_profiles ADD COLUMN " + col + " " + typ)
     db.commit()
@@ -78,6 +79,10 @@ def validate_profile(fields):
         v = fields["clamshell_url"]
         if v is not None and not valid_clamshell_url(v):
             errors["clamshell_url"] = "clamshell_url must be an https address like https://mac-1.example.com"
+    if "fan_min_pct" in fields:
+        v = fields["fan_min_pct"]
+        if v is not None and not valid_fan_pct(v):
+            errors["fan_min_pct"] = "fan_min_pct must be a number from 0 to 100 (percent of the fan's maximum speed)"
     if "acquisition" in fields:
         v = fields["acquisition"]
         if v is not None and v not in ACQUISITIONS:
@@ -122,16 +127,29 @@ def list_profiles(db):
     return out
 
 
+def valid_fan_pct(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and 0 <= v <= 100
+
+
+def fan_floors(db):
+    """{machine_id: fan_min_pct} for every Mac that has one set (a Mac with none is left out: no fan-low alert)."""
+    create_table(db)
+    return {mid: float(v) for mid, v in db.execute("SELECT machine_id, fan_min_pct FROM machine_profiles WHERE active = 1"
+                                                    " AND fan_min_pct IS NOT NULL") if valid_fan_pct(v)}
+
+
 def valid_clamshell_url(v):
     return isinstance(v, str) and len(v) <= 200 and bool(CLAMSHELL_RE.match(v))
 
 
 def reach_settings(db):
-    """{machine_id: {"screen_share": address or None, "clamshell_url": https address or None}} for every profile."""
+    """{machine_id: {"screen_share": address or None, "clamshell_url": https address or None, "fan_min_pct": 0-100 or None}}
+    for every profile."""
     create_table(db)
     return {mid: {"screen_share": a if isinstance(a, str) and valid_address(a) else None,
-                  "clamshell_url": u if valid_clamshell_url(u) else None}
-            for mid, a, u in db.execute("SELECT machine_id, screen_share, clamshell_url FROM machine_profiles")}
+                  "clamshell_url": u if valid_clamshell_url(u) else None,
+                  "fan_min_pct": float(f) if valid_fan_pct(f) else None}
+            for mid, a, u, f in db.execute("SELECT machine_id, screen_share, clamshell_url, fan_min_pct FROM machine_profiles")}
 
 
 def names(db):
