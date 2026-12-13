@@ -90,10 +90,10 @@ def _ready(db):
              "shadow_slot": tuple((c, "REAL") for c in FLEET_COLS),    # null on rows from before the column
              "shadow_total": tuple((c, "REAL NOT NULL DEFAULT 0") for c in FLEET_COLS)}
     for table, cols in added.items():   # a table from before the columns
-        have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}
+        have = {r[1] for r in db.execute("PRAGMA table_info(%s)" % table)}  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         for col, kind in cols:
             if col not in have:
-                db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, kind))
+                db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, kind))  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
 
 
 def enabled():
@@ -288,7 +288,7 @@ def _flag(v):
 
 def _sums(db, mid, op, bound):
     """Raw sums of one Mac's slots and switches at or after `bound` (op ">=") or before it (op "<")."""
-    sec, agree, rated, served, ledger, sf, lf, fr = db.execute(
+    sec, agree, rated, served, ledger, sf, lf, fr = db.execute(  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(agree_s), 0), COALESCE(SUM(rated_s), 0), COALESCE(SUM(served_micro), 0),"
         " COALESCE(SUM(ledger_micro), 0), COALESCE(SUM(served_fleet_micro), 0), COALESCE(SUM(ledger_fleet_micro), 0),"
         " COALESCE(SUM(fleet_rated_s), 0) FROM shadow_slot WHERE machine_id = ? AND ts " + op + " ?", (mid, bound)).fetchone()

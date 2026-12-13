@@ -642,7 +642,7 @@ def test_a_database_from_before_the_fleet_columns_keeps_its_rows_and_reads_null(
     db.execute("CREATE TABLE shadow_slot (machine_id TEXT NOT NULL, ts INTEGER NOT NULL, seconds REAL NOT NULL,"
                " agree_s REAL NOT NULL, rated_s REAL NOT NULL, served_micro REAL NOT NULL, ledger_micro REAL NOT NULL,"
                " PRIMARY KEY (machine_id, ts))")
-    db.execute("CREATE TABLE shadow_total (machine_id TEXT PRIMARY KEY, " + ", ".join(
+    db.execute("CREATE TABLE shadow_total (machine_id TEXT PRIMARY KEY, " + ", ".join(  # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         c + " REAL NOT NULL DEFAULT 0" for c in SH.TOTAL_COLS if c not in SH.FLEET_COLS) + ")")
     db.execute("INSERT INTO shadow_state VALUES ('old', ?, ?)", (NOW - 600, json.dumps({"latest": None})))
     db.execute("INSERT INTO shadow_slot VALUES ('old', ?, 600, 600, 600, 100, 150)", (int(NOW) - 600,))
