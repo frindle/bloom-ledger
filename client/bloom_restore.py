@@ -22,10 +22,12 @@ import shlex
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import bloom_control as C
 import bloom_power_lib as P
 import bloom_restorable as RB
+import bloom_sandbox_watch as W
 
 KEY_GAP_S = 6 * 3600           # one attempt per key
 BACKOFF_S = 3600               # after a failed attempt, for every key
@@ -35,7 +37,9 @@ USAGE_KEEP_S = 3600            # a Sandbox that has it is asked again after this
 STATUS_KEEP_S = 600            # `direct-egress status --json` is read at most this often
 CMD_TIMEOUT_S = 60
 SANDBOX_TIMEOUT_S = 30
-RESTART_TIMEOUT_S = 600
+RESTART_TIMEOUT_S = W.RESTART_TIMEOUT_S      # shared with auto-recover
+OWNER = "bl-restore"
+SETTLE_MARKER_S = 180          # after a successful restart the hold shrinks to this (recover uses the same)
 PROBE_TIMEOUT_S = 5
 MAX_ITEMS = 16
 SANDBOX_REL = "app/DarkbloomSandbox.app/Contents/MacOS/darkbloom-sandbox"
@@ -238,9 +242,13 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
     db_bin = binary or C.darkbloom_bin()
     sb_bin = sandbox_bin or sandbox_binary(plist)
     eligible, first = [], None
+    ap_on = C.enrolled(home, snap)
+    hold = W.read_marker(SimpleNamespace(marker=Path(home) / W.MARKER_NAME), now)
     for a in acts:
         why = None
-        if a["tool"] == "darkbloom" and not db_bin:
+        if ap_on and any(k in RB.AUTOPILOT_OWNED for k in a["keys"]):
+            why = "autopilot"
+        elif a["tool"] == "darkbloom" and not db_bin:
             why = "no-binary"
         elif a["gate"] and not sb_bin:
             why = "sandbox-not-found"
@@ -249,7 +257,9 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         elif any(now - rs["keys"].get(k, 0) < KEY_GAP_S for k in a["keys"] if isinstance(rs["keys"].get(k), (int, float))):
             why = "rate-limit"
         elif a["restart"]:
-            if not C.idle(snap)[0]:
+            if hold:
+                why = "hold"
+            elif not C.idle(snap)[0]:
                 why = "not-idle"
             elif not _sandbox_quiet(snap):
                 why = "sandbox-busy"
@@ -263,6 +273,10 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         return skip(*first) if first else last
     plain = [a for a in eligible if not a["restart"]]
     chosen = plain[:1] or eligible
+    need_restart = any(a["restart"] for a in chosen)
+    mark = SimpleNamespace(marker=Path(home) / W.MARKER_NAME)
+    if need_restart and not W.claim_marker(mark, W.RESTART_MARKER_S, "settings restore", OWNER, now):
+        return skip(chosen[0], "hold")               # another owner holds the marker: change and restart nothing
     t0 = time.time()
     ok, tried = True, None
     for a in chosen:
@@ -285,6 +299,11 @@ def step(home, client_dir, snap, now=None, run=_run_out, binary=None, sandbox_bi
         except (OSError, subprocess.SubprocessError):
             rc = 1
         ok = rc == 0
+    if need_restart:
+        if ok:       # a restarted provider is still settling: keep a short hold (our own marker, one locked step), as recover does
+            W.claim_marker(mark, SETTLE_MARKER_S, "settings restore settling", OWNER, time.time(), shrink=True)
+        else:
+            W.clear_marker(mark, OWNER)
     rs["failed_at"] = None if ok else now
     done = {"at": _stamp(now), "key": tried["keys"][0], "outcome": "ok" if ok else "failed", "seconds": int(time.time() - t0)}
     rs["last"] = done

@@ -44,7 +44,7 @@ KNOWN = {
 }
 KEY_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9-]{4,32}$")
-REENROLL_STATES = ("off", "idle", "holding", "held", "cooldown", "capped", "running", "approval", "enrolled")
+REENROLL_STATES = ("off", "idle", "holding", "claimed", "held", "cooldown", "capped", "running", "approval", "enrolled")
 FIX_WHAT = ("slot-recovery", "re-enroll")
 FIX_OUTCOMES = ("ok", "ok-slots-differ", "failed")
 TABLES = ("CREATE TABLE IF NOT EXISTS sandbox_watch_open (machine_id TEXT NOT NULL, key TEXT NOT NULL, title TEXT NOT NULL, "

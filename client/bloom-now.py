@@ -23,7 +23,9 @@ import bloom_act as A  # noqa: E402
 import bloom_control as C  # noqa: E402
 import bloom_gauge as G  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
+import bloom_models_share as MS  # noqa: E402
 import bloom_now as N  # noqa: E402
+import bloom_recover as RC  # noqa: E402
 import bloom_restore as R  # noqa: E402
 import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
@@ -78,9 +80,20 @@ def run_once(argv, home):
             snap["gauge"] = health
     except Exception:  # noqa: BLE001 - this must never stop the status post
         pass
+    try:   # opt-in (control.json "auto_recover"): restart a stalled or stopped provider on an Autopilot Mac, guarded, with a back-off ladder
+        snap["control"]["auto_recover"] = RC.enabled(here)
+        rec = RC.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
+        if rec:
+            snap["recover"] = rec
+    except Exception:  # noqa: BLE001 - recovery must never stop the status post
+        pass
     try:   # opt-in (control.json "sandbox_heal"): watch this Mac's Sandbox, recover slots, re-enroll; the ledger raises the alerts
         snap["sandbox_watch"] = W.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
     except Exception:  # noqa: BLE001 - the watch must never stop the status post
+        pass
+    try:   # opt-in (control.json "models_share"): the share state the share job wrote; reads one file, runs nothing
+        snap["models_share"] = MS.status_block(home, here, time.time())
+    except Exception:  # noqa: BLE001 - must never stop the status post
         pass
     if "--print" in argv:
         print(json.dumps(snap, indent=2, sort_keys=True))

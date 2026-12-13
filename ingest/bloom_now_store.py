@@ -10,6 +10,7 @@ import bloom_actions as AC
 import bloom_accounting_localwork as LW
 import bloom_accounting_report as RP
 import bloom_client_update as CU
+import bloom_fans_store as FANS
 import bloom_ssd_health as SSDH
 
 STALE_S = 180
@@ -20,6 +21,7 @@ STR = "str"
 NUM = "num"
 BOOL = "bool"
 STRS = "strs"
+NSTRS = "strs?"   # a list of strings, or None when the field is absent or not a list (unknown, not empty)
 _STATES = ("serving", "idle", "loading", "off", "unknown")
 
 SPEC = {
@@ -32,12 +34,17 @@ SPEC = {
         "coordinator": {"connected": BOOL, "since": STR, "last_request_at": STR},
         "lifecycle": STR, "model_switch": STR,
         "slots": [{"model": STR, "state": STR}],
-        "autopilot": {"enabled": BOOL, "paused": BOOL},   # Darkbloom's own autopilot, from its state file (bloom_advice)
+        "autopilot": {"enabled": BOOL, "paused": BOOL, "active": BOOL, "observe_only": BOOL, "enrolled": BOOL, "phase": STR,
+                      "selected_n": NUM, "resident": NSTRS,   # Darkbloom's own autopilot, from its state file
+                      "operation": {"id": STR, "kind": STR, "reason": STR, "from": STRS, "to": STRS, "result": STR,
+                                    "started_at": STR, "finished_at": STR}},   # (bloom_advice, bloom_autopilot_journal)
     },
     "restore": {"at": STR, "key": STR, "outcome": STR, "seconds": NUM},
+    "recover": {"enabled": BOOL, "state": STR, "phase": STR, "condition": STR, "waiting_for": STR, "tries": NUM, "failed_tries": NUM,
+                "held_s": NUM, "next_at": STR, "last": {"at": STR, "outcome": STR, "condition": STR, "seconds": NUM}},   # client/bloom_recover.py
     "reach": {"local_name": "local_name", "lan_ip": "ipv4", "vpn_ip": "ipv4", "screen_sharing": BOOL},
     "action": {"id": "action_id", "name": "action_name", "outcome": "action_outcome", "at": STR, "seconds": NUM},
-    "control": {"enabled": BOOL, "auto_restore": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
+    "control": {"enabled": BOOL, "auto_restore": BOOL, "auto_recover": BOOL, "remote_actions": BOOL, "state": STR, "waiting_for": STR, "target": STRS,
                 "last": {"at": STR, "outcome": STR, "models": STRS, "seconds": NUM}, "on_disk": STRS, "slots": NUM},
     "gauge": {"mode": STR, "left_off": STR, "agent_changes": BOOL, "selected": NUM, "available": NUM, "automatic": STR, "pinned": BOOL, "blocked": NUM,
               "models": [{"model": STR, "plan": BOOL, "usd_h": NUM, "low": NUM, "high": NUM, "tier": STR, "switchable": BOOL,
@@ -51,6 +58,7 @@ SPEC = {
     "trace": "trace",
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL, "bloomgauge_auto": BOOL, "chip": STR},
     "local_models": "local_models",
+    "models_share": "models_share",     # client/bloom_models_share.py status_block: an enum, a path kind, counts, ages
     "sandbox_watch": "sandbox_watch",   # client/bloom_sandbox_watch.py; None when the Mac sends none
 }
 
@@ -105,6 +113,9 @@ def _clean(v, spec):
         ok = (AC.ID_RE.match(v or "") if spec == "action_id" else v in AC.ACTIONS if spec == "action_name"
               else AC.OUTCOME_RE.match(v or "")) if isinstance(v, str) else False
         return v if ok else None
+    if spec == "models_share":
+        import bloom_share_alerts as SHA
+        return SHA.clean(v)
     if spec == "sandbox_watch":
         import bloom_sandbox_alerts as SWA   # late: it imports the Pushover module
         return SWA.clean(v)
@@ -124,6 +135,8 @@ def _clean(v, spec):
         return rows
     if spec == BOOL:
         return v if isinstance(v, bool) else None
+    if spec == NSTRS:
+        return [x[:120] for x in v[:16] if isinstance(x, str)] if isinstance(v, list) else None
     return [x[:120] for x in v[:16] if isinstance(x, str)] if isinstance(v, list) else []
 
 
@@ -134,6 +147,7 @@ def sanitize(obj):
     snap = _clean(obj, SPEC)
     if snap["darkbloom"].get("state") not in _STATES:
         snap["darkbloom"]["state"] = "unknown"
+    snap["fans_sent"] = "fans" in obj   # the fans go to bloom_fans_store; only whether the client sends them is kept (fans-missing)
     return snap
 
 
@@ -174,6 +188,11 @@ def post(db, machine_id, body, now):
         tgt = ADV.target(db, machine_id, snap, now)
         if tgt:
             reply["target"] = tgt
+    except Exception:   # noqa: BLE001
+        pass
+    try:   # the Autopilot change journal: what Darkbloom's Autopilot changed on this Mac (bloom_autopilot_journal)
+        import bloom_autopilot_journal as APJ
+        APJ.record(db, machine_id, snap, now)
     except Exception:   # noqa: BLE001
         pass
     try:   # shadow mode: what automatic switching would have done, kept for every Mac. Nothing of it goes in the reply.
@@ -334,6 +353,12 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
             ssd[mid] = SSDH.overview(db, mid, now)
         except sqlite3.OperationalError:
             ssd[mid] = None
+    fans = {}
+    for mid in ids:
+        try:
+            fans[mid] = FANS.latest(db, mid)
+        except sqlite3.OperationalError:
+            fans[mid] = None
     out = []
     for mid in ids:
         at, snap = got.get(mid, (None, None))
@@ -360,7 +385,7 @@ def view(db, now, known=(), profiles=None, today=None, settings=None):
         out.append({"machine_id": mid, "name": prof.get("display_name") or mid, "chip": prof.get("model"),
                     "received_at": at, "age_s": age, "stale": age is None or age > STALE_S, "status": snap,
                     "today": money.get(mid), "local_work": local.get(mid), "notices": notes, "client": client.get(mid),
-                    "ssd": ssd.get(mid), "use": use, "sandbox_now": sbx})
+                    "ssd": ssd.get(mid), "fans": fans.get(mid), "use": use, "sandbox_now": sbx})
     res = {"at": now, "stale_after_s": STALE_S, "machines": out}
     try:   # each Mac's current against recommended model, and the fleet block (bloom_advice)
         import bloom_advice as ADV

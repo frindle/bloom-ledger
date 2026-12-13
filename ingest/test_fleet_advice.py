@@ -196,11 +196,11 @@ def test_darkblooms_own_autopilot_is_never_overridden(tmp_path):
     assert ADV.switch_block(two)[0] == ADV.SEVERAL
     # the Mac reads the live state from Darkbloom's own state file (bools only)
     (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW, "autopilot_state": {"enabled": True, "paused": False, "active": True}}))
-    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": True, "paused": False}
+    assert {k: CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"][k] for k in ("enabled", "paused")} == {"enabled": True, "paused": False}
     (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW, "autopilot_state": {"enabled": "yes"}}))
-    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": None, "paused": None}
+    assert {k: CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"][k] for k in ("enabled", "paused")} == {"enabled": None, "paused": None}
     (tmp_path / "daemon-state.json").write_text(json.dumps({"written_at": NOW}))
-    assert CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"] == {"enabled": None, "paused": None}
+    assert {k: CL.darkbloom_part(tmp_path, NOW)[0]["autopilot"][k] for k in ("enabled", "paused")} == {"enabled": None, "paused": None}
 
 
 def test_eta_follows_what_the_mac_reports():

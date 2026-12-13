@@ -43,6 +43,7 @@ def body_html():
         '    <p id="data-note" class="meta"></p>\n'
         '  </section>\n'
         '  <section aria-labelledby="sum-h"><h2 id="sum-h">Net after costs: all Macs</h2><div id="summary" class="ledger"></div><p id="power-note" class="meta"></p><p id="whole-days-note" class="meta">Lease and depreciation count whole days, including the rest of today, so a period that is still running shows the full day\'s cost.</p><div id="mac-table"></div></section>\n'
+        '  <section aria-labelledby="models-h"><h2 id="models-h">By model</h2><p id="models-lead" class="meta"></p><div id="models-table"></div></section>\n'
         '  <section aria-labelledby="days-h"><h2 id="days-h">Days</h2>\n'
         '    <div class="scroll"><table class="days"><caption>Newest first. Open a day to see its minutes and every payment.</caption>\n'
         '      <thead><tr><th scope="col">Date</th><th scope="col" class="num">GPU</th><th scope="col" class="num">Sandbox</th><th scope="col" class="num">Power</th><th scope="col" class="num">Energy (kWh)</th><th scope="col" class="num">Paid h</th><th scope="col" class="num">Hours</th><th scope="col" class="num">Tokens</th></tr></thead>\n'
@@ -787,6 +788,62 @@ def script_js():
     wrap.appendChild(tb);
     return wrap;
   }
+  function modelsTable(m) {
+    const cell = (v) => {
+      const td = el("td", null, "num");
+      if (v === null || v === undefined) td.appendChild(notSet()); else td.textContent = v;
+      return td;
+    };
+    const names = {};
+    for (const r of m.rows) if (r.machine_id) names[r.machine_id] = r.display_name || r.machine_id;
+    const several = Object.keys(names).length > 1 && !m.machine;
+    const wrap = el("div", null, "scroll");
+    const tb = el("table", null, "inner");
+    tb.appendChild(el("caption", "Earned minus metered power per model, best net first. Each minute's power is shared among the jobs paid in it by tokens; minutes that served tokens with no payment in that minute (serving, unattributed), idle, Sandbox and own-work minutes and base rewards are listed last."));
+    const hr = el("tr");
+    [["Model", false], ["Jobs", true], ["Earned", true], ["Power", true], ["Net", true], ["$ per kWh", true]].forEach((h) => {
+      const th = el("th", h[0], h[1] ? "num" : null);
+      th.setAttribute("scope", "col");
+      hr.appendChild(th);
+    });
+    const thead = el("thead");
+    thead.appendChild(hr);
+    tb.appendChild(thead);
+    const body = el("tbody");
+    for (const r of m.rows) {
+      const tr = el("tr");
+      const th = el("th", (r.bucket ? "(" + (r.bucket === "unattributed" ? r.model : r.bucket) + ")" : r.model) + (several && r.machine_id ? " on " + names[r.machine_id] : ""));
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(cell(r.jobs));
+      tr.appendChild(cell(usdFine(r.earned_micro)));
+      tr.appendChild(cell(r.power_micro === null ? null : usdFine(r.power_micro)));
+      tr.appendChild(cell(r.net_micro === null ? null : usdFine(r.net_micro)));
+      tr.appendChild(cell(r.micro_per_kwh === null ? null : usd(r.micro_per_kwh)));
+      body.appendChild(tr);
+    }
+    tb.appendChild(body);
+    wrap.appendChild(tb);
+    return wrap;
+  }
+  let modelsKey = null;
+  async function loadModels(period, machine) {
+    const box = $("models-table");
+    if (!box) return;
+    let url = "/v1/accounting/models?period=" + encodeURIComponent(period);
+    if (machine) url += "&machine=" + encodeURIComponent(machine);
+    try {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) { modelsKey = null; box.replaceChildren(); return; }
+      const m = await r.json();
+      const lead = $("models-lead");
+      if (lead) lead.textContent = m.power_known ? "Power per model is " + (m.basis === "measured" ? "measured per request" : m.basis === "mixed" ? "measured for some days and Macs, estimated for the rest" : "estimated from tokens") + "." : (m.power_reason || "Power is not known.");
+      if (m.rows.length) box.replaceChildren(modelsTable(m)); else box.replaceChildren();
+    } catch (e) {
+      modelsKey = null;
+      box.replaceChildren();
+    }
+  }
   function render(s) {
     last = s;
     const t = s.totals;
@@ -1124,6 +1181,8 @@ def script_js():
       if (r.ok) {
         render(await r.json());
         $("banner").hidden = true;
+        const mkey = period + "|" + (machine ? machine.value : "");
+        if (mkey !== modelsKey) { modelsKey = mkey; loadModels(period, machine ? machine.value : ""); }   // only on first load and when a filter changes
       } else {
         $("banner").hidden = false;
       }
@@ -1148,7 +1207,8 @@ def script_js():
           if (a.alert === "machine-silent") txt = (a.name || a.machine_id) + " has sent nothing for " + Math.round(a.age_s / 60) + " minutes.";
           else if (a.alert === "ring-snapshot-stale") txt = (a.name || a.machine_id) + " has an old ring snapshot.";
           else if (a.alert === "runaway-process") txt = (a.level === "alert" ? "ALERT: " : "Note: ") + (a.name || a.machine_id) + ": " + a.text;
-          else if (a.alert === "sandbox-watch" || a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0) txt = a.text;
+          else if (a.alert === "provider-recover-failed" || a.alert === "sandbox-watch" || a.alert === "settings-restore-failed" || String(a.alert).indexOf("ssd-") === 0) txt = a.text;
+          else if (String(a.alert).indexOf("fan") === 0) txt = a.text
           else if (a.alert === "settings-drift") txt = a.text + (a.fix ? " To put it back, run: " + a.fix : "");
           else txt = (a.name || a.machine_id) + ": " + a.alert;
           ul.appendChild(el("li", txt));
@@ -1248,11 +1308,12 @@ def style_block():
         '  dl.bytes dt { color: var(--muted); } dl.bytes dd { margin: 0; font-size: 1.75rem; line-height: 1.25; font-weight: 600; font-variant-numeric: tabular-nums; }\n'
         '  .stream h3 { color: var(--gpu); } .stream.s-sandbox h3 { color: var(--sandbox); }\n'
         '  dl.sum { margin: 0; font-variant-numeric: tabular-nums; }\n'
-        '  dl.sum .line { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .2rem 0; }\n'
-        '  dl.sum dt { color: var(--muted); } dl.sum dd { margin: 0; font-size: 1.15rem; text-align: right; white-space: normal; }\n'
+        '  dl.sum .line { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 0 1rem; padding: .2rem 0; }\n'
+        '  dl.sum dt { color: var(--muted); } dl.sum dd { margin: 0; font-size: 1.15rem; text-align: right; white-space: nowrap; flex: none; margin-left: auto; }\n'
+        '  dl.sum dt { min-width: 0; overflow-wrap: anywhere; }\n'
         '  dl.sum .total { margin-top: .35rem; padding-top: .45rem; border-top: 1px solid var(--ink); }\n'
         '  dl.sum .total dt { color: var(--ink); }\n'
-        '  dl.sum .total dd { font-size: 2rem; line-height: 1.1; font-weight: 600; border-bottom: 4px double var(--ink); padding-bottom: .1rem; }\n'
+        '  dl.sum .total dd { font-size: clamp(1.4rem, 7vw, 2rem); line-height: 1.1; font-weight: 600; border-bottom: 4px double var(--ink); padding-bottom: .1rem; }\n'
         '  dl.figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(10.5rem, 100%), 1fr)); gap: .75rem; margin: 0; }\n'
         '  dl.figures div { background: var(--card); padding: .6rem .9rem; border-top: 3px solid var(--ink); }\n'
         '  dl.figures dt { color: var(--muted); font-size: .85rem; } dl.figures dd { margin: 0; font-size: 1.3rem; font-variant-numeric: tabular-nums; }\n'

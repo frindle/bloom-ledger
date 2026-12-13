@@ -48,6 +48,9 @@ GAUGE_TEXT = {"auto": "BloomGauge Manager on (through BloomGauge's own agent too
               "manual": "BloomGauge Manager off, keeps the current model (through BloomGauge's own agent tool)"}
 
 
+AUTOPILOT_OWNED = ("idle-keep-loaded", "idle-unload-after")   # Autopilot sets the idle policy itself while a Mac is enrolled
+
+
 def valid(name, arg=None):
     """True when `name` is in the table and `arg` is what it needs: a whole number in range, or None for an action with none."""
     a = ACTIONS.get(name) if isinstance(name, str) else None
