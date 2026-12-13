@@ -2,8 +2,6 @@ name: static-checks
 
 on:
   pull_request:
-  push:
-    branches: [main]
 
 permissions:
   contents: read
