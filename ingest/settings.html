@@ -847,6 +847,21 @@
         } catch (e) { showError(csErr, "Can't reach the ledger."); }
       });
       box.append(document.createElement("br"), csLabel, cs, csSave, csErr);
+      const fp = field(m.fan_min_pct == null ? "" : String(m.fan_min_pct), "Fan alert floor for " + m.id, "text", "fanmin-" + m.id);
+      fp.placeholder = "0-100";
+      const fpErr = document.createElement("div"); fpErr.className = "error"; fpErr.hidden = true;
+      const fpLabel = document.createElement("span"); fpLabel.className = "note"; fpLabel.textContent = " Alert when a fan runs below this percent of its maximum (optional, empty = off): ";
+      const fpSave = button("Save fan floor", "", async () => {
+        showError(fpErr, "");
+        const t = fp.value.trim();
+        const v = t === "" ? null : Number(t);
+        if (v !== null && !(isFinite(v) && v >= 0 && v <= 100)) { showError(fpErr, "Enter a number from 0 to 100, or leave it empty."); return; }
+        try {
+          const res = await post("/v1/settings/machines/profile", { id: m.id, fan_min_pct: v });
+          if (res.ok) fetchPins(); else showError(fpErr, explain(res) || "Couldn't save that percent.");
+        } catch (e) { showError(fpErr, "Can't reach the ledger."); }
+      });
+      box.append(document.createElement("br"), fpLabel, fp, fpSave, fpErr);
       renderActions(box, m, data.actions || [], data.how || "");
       panelBox.appendChild(box);
     }

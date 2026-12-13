@@ -4,6 +4,7 @@ Read-only: it never writes to Darkbloom's folder, never prints the token. Exit 1
   python3 bloom-doctor.py [--home ~/.darkbloom]"""
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -133,10 +134,10 @@ def checks(home, env=None, fetch=get, keychain=S.keychain_token, loaded=None, wh
                 fix = fixes.get(state, "")
                 if state == "keychain_denied" and blk.get("why") == "timeout":
                     fix = ("The Keychain read hung, so no further read is tried. Fix the item's access list (setup command: README, Models share, "
-                           "Keychain item), then run: python3 %s --reset-keychain-hold" % (here / "bloom_models_share.py"))
+                           "Keychain item), then run: %s %s --reset-keychain-hold" % (shlex.quote(MS.client_python()), shlex.quote(str(here / "bloom_models_share.py"))))
                 add("WARN", "Models share", state, fix)
             if blk.get("downloads") == "unknown":
-                add("WARN", "Models share downloads", "unknown", "`darkbloom autopilot status --json` was not in the expected shape, so Autopilot downloads were not turned off while the share is down.")
+                add("WARN", "Models share downloads", "unknown", "`darkbloom autopilot status --json` was not in the expected shape or kept failing, so Autopilot downloads were not turned off while the share is down.")
             if blk.get("privacy_prompt"):
                 add("WARN", "Darkbloom privacy prompt", "waiting", MS.PROMPT_TEXT + ". Nothing here answers it.")
             try:   # Darkbloom's effective weights location, read-only (`darkbloom models location` with no argument only prints status)

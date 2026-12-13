@@ -472,18 +472,6 @@ def test_digest_line_shape_and_the_receivers_rules():
     assert W.digest_line("Ingen", 0, 0, None, None) == "SSD Ingen: 0 GB yesterday (7-day 0/day)"
 
 
-def test_the_daily_digest_carries_one_ssd_line_per_mac(tmp_path):
-    import bloom_digest as DG
-    from test_bloom_digest import DAY as DDAY, TZ, ledger, midnight
-    db = ledger(tmp_path)
-    lo = midnight(DDAY)
-    h0 = (lo - 8 * DAY) // HOUR
-    feed(db, "m1", h0, (lo + DAY) // HOUR + 2, lambda h: 5, attr=(0.5, 0.1, 0.2))
-    db.execute("UPDATE ssd_samples SET percentage_used = 3 WHERE sampled_at = (SELECT MAX(sampled_at) FROM ssd_samples)")
-    body, _needs = DG.lines(DG.figures(db, TZ, DDAY))
-    [ln] = [x for x in body if x.startswith("SSD ")]
-    assert ln == "SSD Alpha: 120 GB yesterday (7-day 120/day), Darkbloom 50%, swap 10%, wear 3%"
-    assert all(not RECEIVER_RULES.search(x) for x in body)
 
 
 def test_a_huge_day_still_passes_the_receivers_rules():

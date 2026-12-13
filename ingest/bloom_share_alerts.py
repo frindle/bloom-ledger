@@ -15,7 +15,7 @@ TEXT = {
     "wrong_marker": "the models share is mounted but is not the library volume (its marker does not match).",
     "down": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
     "remounting": "the models share has been down for %d min; Autopilot and its downloads are held until it is back.",
-    "downloads_unknown": "Autopilot downloads could not be read from `darkbloom autopilot status --json` (an unexpected shape), so they were NOT turned off while the share is down; check the Darkbloom version and the client.",
+    "downloads_unknown": "Autopilot downloads could not be read from `darkbloom autopilot status --json` (an unexpected shape, or the command kept failing), so they were NOT turned off while the share is down; check the Darkbloom version and the client.",
     "privacy_prompt": "Darkbloom is waiting on a macOS privacy prompt (network volume access): open Screen Sharing and click Allow once.",
 }
 KEYED = ("needs_password", "keychain_denied", "denied", "wrong_marker")
@@ -75,6 +75,7 @@ def open_alerts(db, now, names=None):
             if state == "keychain_denied" and blk.get("why") == "timeout":
                 text = ("the Keychain read hung (an access prompt nobody can answer): the item's access list lacks /usr/bin/security; "
                         "fix it with the setup command in the README, Models share, Keychain item, then run `bloom_models_share.py --reset-keychain-hold` "
+                        "with the client's own Python (the doctor prints the exact command), which tells you whether it cleared "
                         "(no Keychain read is tried again until then).")
             out.append({"alert": "models-share", "machine_id": mid, "name": who, "key": state if state in KEYED else "down",
                         "text": "%s: %s" % (who, text)})
