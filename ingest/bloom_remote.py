@@ -177,7 +177,7 @@ def view(db, now, ids, names, reach_settings):
         rs = reach_settings.get(mid) or {}
         macs.append({"id": mid, "name": names.get(mid) or mid, "reports": snap is not None,
                      "screen": screen_links(snap, rs.get("screen_share"), rs.get("clamshell_url")),
-                     "screen_share": rs.get("screen_share") or "", "clamshell_url": rs.get("clamshell_url") or "",
+                     "screen_share": rs.get("screen_share") or "", "clamshell_url": rs.get("clamshell_url") or "", "fan_min_pct": rs.get("fan_min_pct"),
                      "remote": {"mac_allows": mac_allows(snap), "mode": mode(db, mid), "waiting": waiting(db, mid, now),
                                 "last": last(db, mid)}})
     return {"machines": macs, "screen_note": SCREEN_NOTE, "actions": AC.catalog(), "how": HOW}

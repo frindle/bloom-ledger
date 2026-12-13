@@ -4,7 +4,7 @@ Off unless BLOOM_DIGEST_URL and a token are set. The receiver is a small LAN ser
 POST <url> {"app": "bloom", "day": "YYYY-MM-DD", "lines": [...], "needs_you": bool} with "Authorization: Bearer <token>",
 keeps the last post per app and day, and turns down any line that looks private: an "@", a currency sign or word, an
 amount with cents (12.99), or a run of 6+ digits. So lines carry hours, kWh, request, token and Sandbox run counts, and
-earnings only as a share of the 7-day average, never an amount. Every line is checked here first, with the same rule.
+earnings only as a share of the 7-day average (and, per model, as a multiple of its power cost), never an amount. Every line is checked here first, with the same rule.
 
 Days are local: BLOOM_DIGEST_TZ, else the ledger's time zone (BLOOM_TIMEZONE, else TZ), else UTC. It should match the
 receiver's clock, which takes a day only up to two days back. The lines for a day are sent at PASSES (local times) on
@@ -24,7 +24,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 
 import bloom_accounting_config as ACF
-import bloom_accounting_index as IX
+import bloom_accounting_models as MD
 import bloom_accounting_report as RP
 import bloom_machine_profiles as MPR
 import bloom_ssd_health as SSDH
@@ -37,6 +37,7 @@ BASELINE_MIN_DAYS = 3           # fewer days with readings than this: no "of 7-d
 LOW_SHARE = 0.5                 # logged under half the day while it usually logs over half: needs you
 MAX_LINES = 10
 MAX_LINE = 190                  # the receiver allows 200
+COVER_LOW = 2.0                 # a model whose earnings are under this many times its running power is flagged
 PRIVATE_RE = re.compile(r"[@$¢-¥€]|\d{6,}|\b\d+[.,]\d{2}\b|\b(?:usd|eur|gbp|dollars?)\b", re.I)
 
 
@@ -98,18 +99,6 @@ def kwh(wh):
     return ("%.1f" % (wh / 1000)).rstrip("0").rstrip(".") or "0"
 
 
-def _counts(db, lo, hi):
-    """{machine: (paid requests, Sandbox runs)} for earnings in [lo, hi), plus the fleet under None."""
-    out = {}
-    for mid, sandbox, n in db.execute(
-            "SELECT " + IX.EARN_MACHINE_SQL + ", COALESCE(kind, '') = 'sandbox', COUNT(*) FROM earnings"
-            " WHERE ts >= ? AND ts < ? AND (kind = 'sandbox' OR completion_tokens > 0) GROUP BY 1, 2", (lo, hi)):
-        for key in (mid, None):
-            req, runs = out.get(key, (0, 0))
-            out[key] = (req, runs + n) if sandbox else (req + n, runs)
-    return out
-
-
 def _figures(rows, day, day_minutes):
     """The reported day's totals plus its 7-day baselines, from day_rows over [day - 7, day]."""
     by_day = {r["date"]: r for r in rows}
@@ -151,32 +140,55 @@ def figures(db, tz, day):
             o = None
         if o and o["warnings"]:
             ssd[mid] = o["warnings"]
-    return {"fleet": fleet, "machines": machines, "counts": _counts(db, dlo, dhi), "ssd": ssd}
+    models = None
+    try:
+        models = MD.model_net(db, day, day, settings=ACF.effective_settings(db, day)["values"], tz=tz)
+    except sqlite3.Error:
+        pass
+    return {"fleet": fleet, "machines": machines, "ssd": ssd, "models": models}
+
+
+def ratio_text(r):
+    """Earnings as a multiple of power: 0.4x, 3.5x, 35x, 12.3kx (one decimal below 10, counts compacted, so a line never shows cents-like or long digit runs)."""
+    return ("%.1f" % r if r < 10 else compact(r)) + "x"
+
+
+def _model_rows(models):
+    """[(row, earned / power)] for the model rows with power and energy, largest earners first."""
+    rows = []
+    for r in models["rows"]:
+        if r["bucket"] is not None or not r["power_micro"] or r["wh"] <= 0:
+            continue
+        rows.append((r, r["earned_micro"] / r["power_micro"]))
+    rows.sort(key=lambda x: (-x[0]["earned_micro"], x[0]["machine_id"] or "", x[0]["model"]))
+    return rows
+
+
+def check_line(models, names=None):
+    """[the one "Check:" line] for models not covering their power or under COVER_LOW, else []."""
+    if not models or not models.get("power_known"):
+        return []
+    names = names or {}
+    low = [(r, x) for r, x in _model_rows(models) if x < COVER_LOW]
+    if not low:
+        return []
+    return ["Check: " + "; ".join("%s on %s %s" % (r["model"], names.get(r["machine_id"]) or r.get("display_name") or r["machine_id"] or "no Mac",
+                                                   "does not cover its power (%s)" % ratio_text(x) if x < 1 else "earns under 2x its power (%s)" % ratio_text(x))
+                                   for r, x in low)]
 
 
 def lines(fig):
-    """(lines, needs_you) for figures(); every line passes PRIVATE_RE."""
-    out, needs = [], []
+    """(lines, needs_you) for figures(): a totals line, one short line for the Macs, then only what is wrong."""
+    needs = []
     t = fig["fleet"]["day"]
-    head = "All Macs: %s paid h of %s h logged (GPU %s, Sandbox %s), %s kWh" % (
-        hours(t["paid_minutes"]), hours(t["minutes"]), hours(t["gpu_minutes"]), hours(t["sandbox_minutes"]), kwh(t["wh"]))
     pct = _vs_avg(fig["fleet"])
-    if pct is not None:
-        head += ", earnings %d%% of 7-day avg" % pct
-    if t["earned_micro"] > 0:
-        head += " (Sandbox %d%% of it)" % int(round(100 * t["sandbox_micro"] / t["earned_micro"]))
-    out.append(head)
-    counts = fig["counts"]
+    head = "All Macs: %s%s tokens, %s h paid of %s h logged, %s kWh" % (
+        "earnings %d%% of 7-day avg, " % pct if pct is not None else "", compact(t["tokens"]),
+        hours(t["paid_minutes"]), hours(t["minutes"]), kwh(t["wh"]))
+    macs = []
     for mid, name, f in fig["machines"]:
         d = f["day"]
-        req, runs = counts.get(mid, (0, 0))
-        ln = "%s: %s h logged, %s paid (GPU %s, Sandbox %s), %s requests, %s tokens, %s Sandbox runs, %s kWh" % (
-            name, hours(d["minutes"]), hours(d["paid_minutes"]), hours(d["gpu_minutes"]), hours(d["sandbox_minutes"]),
-            compact(req), compact(d["tokens"]), compact(runs), kwh(d["wh"]))
-        pct = _vs_avg(f)
-        if pct is not None:
-            ln += ", earnings %d%% of 7-day avg" % pct
-        out.append(ln)
+        macs.append("%s %sh paid/%sh" % (name, hours(d["paid_minutes"]), hours(d["minutes"])))
         usual = f["base_minutes"] or 0
         if d["minutes"] < LOW_SHARE * f["day_minutes"] and usual >= LOW_SHARE * f["day_minutes"]:
             needs.append("%s logged only %s h (usually %s h): check it is on and uploading" % (
@@ -186,8 +198,11 @@ def lines(fig):
     for mid, name, _f in fig["machines"]:
         if mid in (fig.get("ssd") or {}):
             needs.append("%s: %s (check AppleCare)" % (name, "; ".join(fig["ssd"][mid])))
-    out = needs + out
-    out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:MAX_LINES]
+    mnames = {mid: name for mid, name, _f in fig["machines"]}
+    check = check_line(fig.get("models"), mnames)
+    out = needs + [head] + [" \u00b7 ".join(macs)] * bool(macs)
+    # the Check line has the first claim on a slot under the receiver's limit
+    out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:MAX_LINES - len(check)] + check
     return [ln for ln in out if not PRIVATE_RE.search(ln)], bool(needs)
 
 
