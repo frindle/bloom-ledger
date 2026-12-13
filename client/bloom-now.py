@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bloom_act as A  # noqa: E402
 import bloom_control as C  # noqa: E402
+import bloom_gauge as G  # noqa: E402
 import bloom_ledger as LG  # noqa: E402
 import bloom_models_share as MS  # noqa: E402
 import bloom_now as N  # noqa: E402
@@ -70,6 +71,14 @@ def run_once(argv, home):
         if done:
             snap["action"] = done
     except Exception:  # noqa: BLE001 - actions must never stop the status post
+        pass
+    try:   # BloomGauge's mode and health (read-only); in auto mode with remote_actions on, the Manager is turned back on if it is off
+        if "--print" not in argv and A.enabled(here):
+            G.reapply(home, here)
+        health = G.health(here, home=home)
+        if health:
+            snap["gauge"] = health
+    except Exception:  # noqa: BLE001 - this must never stop the status post
         pass
     try:   # opt-in (control.json "auto_recover"): restart a stalled or stopped provider on an Autopilot Mac, guarded, with a back-off ladder
         snap["control"]["auto_recover"] = RC.enabled(here)
