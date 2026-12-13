@@ -113,7 +113,11 @@ def store_object(root, machine_id, kind, sha, body):
         raise ValueError("bad machine_id, kind or sha256")
     if hashlib.sha256(body).hexdigest() != sha:
         raise ValueError("sha256 mismatch")
-    final = Path(root) / "objects" / machine_id / kind / f"{sha}.obj"
+    base = os.path.realpath(root)
+    final = os.path.normpath(os.path.join(base, "objects", machine_id, kind, f"{sha}.obj"))
+    if not final.startswith(os.path.join(base, "objects") + os.sep):  # containment guard, in addition to the id regexes
+        raise ValueError("bad machine_id, kind or sha256")
+    final = Path(final)
     if final.exists():
         return (final, "exists")
     final.parent.mkdir(parents=True, exist_ok=True)
