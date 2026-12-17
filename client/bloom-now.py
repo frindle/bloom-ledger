@@ -28,6 +28,7 @@ import bloom_now as N  # noqa: E402
 import bloom_recover as RC  # noqa: E402
 import bloom_restore as R  # noqa: E402
 import bloom_sandbox_watch as W  # noqa: E402
+import bloom_sandbox_ram as SR  # noqa: E402
 import bloom_ship as S  # noqa: E402
 
 
@@ -90,6 +91,14 @@ def run_once(argv, home):
     try:   # opt-in (control.json "sandbox_heal"): watch this Mac's Sandbox, recover slots, re-enroll; the ledger raises the alerts
         snap["sandbox_watch"] = W.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
     except Exception:  # noqa: BLE001 - the watch must never stop the status post
+        pass
+    try:   # opt-in (control.json "sandbox_ramdisk"): keep the Sandbox job folder on a RAM disk and reset it after jobs; its alert rides the watch's list
+        ram = SR.step(home, here, snap, time.time(), dry="--print" in argv)   # --print runs nothing and writes nothing
+        if ram.get("enabled"):
+            snap["sandbox_ram"] = ram
+            if ram["alerts"] and isinstance(snap.get("sandbox_watch"), dict) and snap["sandbox_watch"].get("enabled"):
+                snap["sandbox_watch"]["alerts"] = (snap["sandbox_watch"].get("alerts") or []) + ram["alerts"]
+    except Exception:  # noqa: BLE001 - the RAM disk step must never stop the status post
         pass
     try:   # opt-in (control.json "models_share"): the share state the share job wrote; reads one file, runs nothing
         snap["models_share"] = MS.status_block(home, here, time.time())

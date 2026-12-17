@@ -41,6 +41,7 @@ KNOWN = {
     "reenroll_cap": ("critical", "Sandbox re-enroll gave up"),
     "reenroll_nosession": ("critical", "Sandbox re-enrolled but no session"),
     "reenroll_stuck": ("critical", "Sandbox re-enroll is stuck"),
+    "ramdisk_failed": ("warning", "Sandbox RAM disk failed"),    # client/bloom_sandbox_ram.py
 }
 KEY_RE = re.compile(r"^[a-z0-9_]{1,40}$")
 CODE_RE = re.compile(r"^[A-Za-z0-9-]{4,32}$")

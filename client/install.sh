@@ -33,6 +33,10 @@
 #                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
 #                   --force, start, update, report, uninstall or pause. Refused when ~/.darkbloom/sandbox-healer.json names another healer.
 #                   Rerunning without it turns it off again
+#   --sandbox-ramdisk  keep the Darkbloom Sandbox job folder on a RAM disk so jobs stop writing to the internal SSD, and recreate the RAM
+#                   disk after jobs so it holds nothing between runs (writes control.json next to the client; --sandbox-ramdisk-gib N
+#                   sets the size, default 32). Off unless given. Pauses the Sandbox only while it is idle and always resumes it. Never
+#                   sudo, --force, setup, uninstall or anything for io.darkbloom.provider. Rerunning without it turns it off again
 #   --models-share  keep Darkbloom's model weights on another Mac's shared folder mounted (writes control.json next to the client and
 #                   installs the dev.bloom-ledger.share LaunchAgent, every 30 s). Needs --share-server NAME (the library Mac's
 #                   Bonjour name), --share-name NAME (its SMB share), --share-mount PATH (where to mount it), --share-subdir DIR
@@ -61,7 +65,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update share"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 SANDBOX_RAM=0 RAM_GIB=32 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -79,6 +83,8 @@ while [ $# -gt 0 ]; do
     --auto-recover) AUTO_RECOVER=1; shift ;;
     --remote-actions) REMOTE_ACTIONS=1; shift ;;
     --sandbox-heal) SANDBOX_HEAL=1; shift ;;
+    --sandbox-ramdisk) SANDBOX_RAM=1; shift ;;
+    --sandbox-ramdisk-gib) RAM_GIB="${2:-}"; shift 2 ;;
     --models-share) MODELS_SHARE=1; shift ;;
     --share-server) [ $# -ge 2 ] || die "--share-server needs the library Mac's Bonjour name"; SHARE_SERVER="$2"; shift 2 ;;
     --share-name) [ $# -ge 2 ] || die "--share-name needs the SMB share name"; SHARE_NAME="$2"; shift 2 ;;
@@ -241,6 +247,8 @@ if [ -z "$PY" ]; then
   PY="$APP/python/bin/python3"
 fi
 
+case "$RAM_GIB" in ""|*[!0-9]*) die "--sandbox-ramdisk-gib needs a whole number of GiB (1 to 512)" ;; esac
+[ "$RAM_GIB" -ge 1 ] && [ "$RAM_GIB" -le 512 ] || die "--sandbox-ramdisk-gib needs a whole number of GiB (1 to 512)"
 # --sandbox-heal: refuse when this Mac's healer claim names another healer, or is anything but a small regular JSON file that says "ledger"
 # (same rules as the client's claim_allows). No claim file: fine.
 if [ "$SANDBOX_HEAL" = 1 ] && { [ -e "$DBK/sandbox-healer.json" ] || [ -L "$DBK/sandbox-healer.json" ]; }; then
@@ -309,11 +317,11 @@ printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
   "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
-if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$AUTO_RECOVER" = 1 ] || [ "$MODELS_SHARE" = 1 ]; then
-  printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$SANDBOX_RAM" = 1 ] || [ "$AUTO_RECOVER" = 1 ] || [ "$MODELS_SHARE" = 1 ]; then
+  printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s, "sandbox_ramdisk": %s, "sandbox_ramdisk_gib": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
     "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$AUTO_RECOVER" = 1 ] && echo true || echo false)" \
     "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
-    "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+    "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" "$([ "$SANDBOX_RAM" = 1 ] && echo true || echo false)" "$RAM_GIB" > "$BIN/control.json"
 fi
 if [ "$AUTO_RECOVER" = 1 ]; then
   say "auto-recover is on for this Mac (restarts a stalled or stopped provider once enrolled in Autopilot); rerun the installer without --auto-recover to turn it off"
@@ -330,6 +338,9 @@ if [ -n "$SHARE_LIBRARY" ]; then
 fi
 if [ "$SANDBOX_HEAL" = 1 ]; then
   say "Sandbox self-heal is on for this Mac (watches its own Sandbox, recovers slots, re-enrolls); rerun the installer without --sandbox-heal to turn it off"
+fi
+if [ "$SANDBOX_RAM" = 1 ]; then
+  say "Sandbox RAM disk is on for this Mac (job folder in memory, reset after jobs); rerun the installer without --sandbox-ramdisk to turn it off"
 fi
 if [ "$REMOTE_ACTIONS" = 1 ]; then
   say "control-panel actions are allowed on this Mac (turn them on per Mac in the ledger; they stay off until you do)"
