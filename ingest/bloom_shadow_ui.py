@@ -146,7 +146,7 @@ def script_js():
   }
   async function load() {
     try {
-      const r = await fetch("/v1/fleet/shadow", { cache: "no-store" });
+      const r = await fetch("/v1/fleet/shadow", { cache: "no-store", signal: AbortSignal.timeout(30000) });
       if (!r.ok) throw new Error("HTTP " + r.status);
       last = await r.json();
       draw();
