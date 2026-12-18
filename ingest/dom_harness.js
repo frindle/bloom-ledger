@@ -5,7 +5,7 @@
 // The page may only use: document.getElementById/createElement/createTextNode/querySelector(All)(#id|.class|tag only),
 // element.append/appendChild/replaceChildren/remove/setAttribute/getAttribute/removeAttribute/addEventListener/focus/
 // select/closest/classList/dataset/hidden/disabled/value/textContent/type/title/href/id/className, fetch, sessionStorage,
-// navigator.clipboard.writeText, setTimeout/setInterval (never fired), JSON, Date, URL, Promise, confirm (not used).
+// navigator.clipboard.writeText, setTimeout/setInterval (never fired), JSON, Date, URL, Promise, AbortSignal (fetch ignores it), confirm (not used).
 "use strict";
 const fs = require("fs"), vm = require("vm");
 const [page, scenarioPath] = process.argv.slice(2);
@@ -73,7 +73,7 @@ const session = store();
 const doc = { getElementById: id => byId.get(id) || null, createElement: t => new El(t), createTextNode: s => Object.assign(new El("#text"), { _text: String(s) }),
   querySelector: s => body.querySelector(s), querySelectorAll: s => body.querySelectorAll(s), addEventListener() {}, body, documentElement: body,
   get activeElement() { return null; } };
-const sandbox = { document: doc, sessionStorage: session, JSON, Date, URL, Promise, Math, Number, String, Object, Array, Set, Map, RegExp, Error, isNaN, parseInt,
+const sandbox = { document: doc, sessionStorage: session, JSON, Date, URL, Promise, AbortSignal, Math, Number, String, Object, Array, Set, Map, RegExp, Error, isNaN, parseInt,
   localStorage: new Proxy({}, { get() { out.local_storage_calls += 1; return () => null; }, set() { out.local_storage_calls += 1; return true; } }),
   location: { origin: scenario.origin || "http://10.0.0.5:8787", href: (scenario.origin || "http://10.0.0.5:8787") + "/settings", pathname: "/settings", host: "10.0.0.5:8787", protocol: "http:" },
   navigator: { clipboard: { writeText: s => { out.clipboard.push(String(s)); return Promise.resolve(); } } },
