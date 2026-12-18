@@ -833,14 +833,16 @@ def script_js():
     let url = "/v1/accounting/models?period=" + encodeURIComponent(period);
     if (machine) url += "&machine=" + encodeURIComponent(machine);
     try {
-      const r = await fetch(url, { cache: "no-store" });
-      if (!r.ok) { modelsKey = null; box.replaceChildren(); return; }
+      const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(30000) });
+      if (!r.ok) throw new Error("HTTP " + r.status);
       const m = await r.json();
       const lead = $("models-lead");
       if (lead) lead.textContent = m.power_known ? "Power per model is " + (m.basis === "measured" ? "measured per request" : m.basis === "mixed" ? "measured for some days and Macs, estimated for the rest" : "estimated from tokens") + "." : (m.power_reason || "Power is not known.");
       if (m.rows.length) box.replaceChildren(modelsTable(m)); else box.replaceChildren();
     } catch (e) {
       modelsKey = null;
+      const lead = $("models-lead");
+      if (lead) lead.textContent = "Can't load the per-model figures.";
       box.replaceChildren();
     }
   }
@@ -1177,7 +1179,7 @@ def script_js():
     const machine = $("machine");
     if (machine && machine.value) url += "&machine=" + encodeURIComponent(machine.value);
     try {
-      const r = await fetch(url, { cache: "no-store" });
+      const r = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(30000) });
       if (r.ok) {
         render(await r.json());
         $("banner").hidden = true;
