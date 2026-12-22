@@ -205,8 +205,9 @@ def test_outbox_drops_a_rejected_batch_but_keeps_a_failing_one(monkeypatch):
             e.code = self.code
             raise e
     import pytest
-    with pytest.raises(IFX.InfluxError):
-        IFX._send_outbox(db, threading.Lock(), C(503))
+    for code in (503, 401, 403, 404, 429):   # never drop points over a bad token, missing bucket or outage
+        with pytest.raises(IFX.InfluxError):
+            IFX._send_outbox(db, threading.Lock(), C(code))
     assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 1
     assert IFX._send_outbox(db, threading.Lock(), C(422)) == 1
     assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 0

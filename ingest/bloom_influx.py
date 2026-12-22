@@ -396,9 +396,9 @@ def _send_outbox(db, lock, client):
     try:
         client.write([r[1] for r in rows])
     except InfluxError as e:
-        if e.code is None or e.code >= 500 or e.code in (408, 429):
+        if e.code not in (400, 422):   # auth, bucket, rate or server trouble: keep the points and retry
             raise
-        # Influx refused these lines for good (4xx): retrying forever would block every later point, so drop the batch
+        # Influx refused these lines as bad data: retrying forever would block every later point, so drop the batch
         print("influx: dropped %d queued lines rejected by Influx (%s)" % (len(rows), e))
     with lock:
         db.execute("DELETE FROM influx_outbox WHERE id <= ?", (rows[-1][0],))
