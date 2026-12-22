@@ -2,6 +2,8 @@
 
 ## Unreleased (share-ready)
 
+- Darkbloom provider metrics in Influx. The `bloom-now` job now also reads the provider's Prometheus `/metrics` locally (after the Now post, 3 s timeout, no redirects, silent when the provider is down) and posts it to the new `POST /v1/status/metrics`, which writes every sample to Influx as `darkbloom_metrics` (tags `machine` and the sample's labels, float field per sample name, receive time). Limits: 64 KiB body, 2000 samples, 16 labels, one stored post per Mac per 50 s; drops are counted and logged once per post. Nothing is stored in the ledger's database. See the README.
+
 - SSD write watch for Autopilot Macs. Each SSD sample now carries who wrote since the previous one (Darkbloom processes, all readable user processes, swap-outs, the 3 top writers by executable name), read with libproc and `vm_stat`, stored in new nullable `ssd_samples` columns and sent to Influx on `bloom_ssd`; older clients still ingest. The client keeps its baseline in `~/.darkbloom/ssd-attrib.json`. New alert `ssd-write-surge` (2 heavy hours in a row, or a heavy day, against floors and the previous week's median; one alert per episode, cleared after 6 quiet hours) names the GB and the Darkbloom, swap, other-process and system shares. `GET /v1/ssd` gets an `attribution` split for today and 7 days. New settings `BLOOM_SSD_SURGE_HOUR_GB`, `_HOUR_X`, `_DAY_GB`, `_DAY_X`, `_QUIET_H`.
 
 - Shorter daily digest: two lines on a normal day (all-Macs totals, then one short per-Mac line), plus problem and Check lines only when something is wrong. The per-model lines and request counts are gone.

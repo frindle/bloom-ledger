@@ -12,9 +12,11 @@ import datetime as dt
 import ipaddress
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -34,6 +36,9 @@ MAX_NAME = 120
 MAX_PROCS = 6
 MAX_SLOTS = 8
 TIMEOUT_S = 15
+PROVIDER_PLIST = "~/Library/LaunchAgents/io.darkbloom.provider.plist"
+METRICS_LIMIT = 65536          # the ledger's body limit for /v1/status/metrics
+METRICS_TIMEOUT_S = 3
 UNSAFE = re.compile(r"[^\x20-\x7e]")
 
 
@@ -930,3 +935,57 @@ def post_reply(url, token, snap, opener):
     if code in (401, 403):
         return "auth", None
     return ("reject" if code in (400, 404, 413, 422) else "retry"), None
+
+
+def metrics_url(plist=PROVIDER_PLIST):
+    """http://<bind>:<port>/metrics from the provider LaunchAgent's --bind and --port (Darkbloom's defaults: 127.0.0.1, 8000;
+    an any-address bind means loopback), or None when the plist is missing or says something that is not an address."""
+    try:
+        with open(os.path.expanduser(plist), "rb") as fh:
+            args = [a for a in (plistlib.load(fh).get("ProgramArguments") or []) if isinstance(a, str)]
+    except Exception:  # noqa: BLE001 - no plist, no provider
+        return None
+    opt = {}
+    for i, a in enumerate(args):
+        k, eq, v = a.partition("=")
+        if k in ("--bind", "--port"):
+            opt[k] = v if eq else (args[i + 1] if i + 1 < len(args) else "")
+    host, port = opt.get("--bind", "127.0.0.1"), opt.get("--port", "8000")
+    if host in ("", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    try:
+        if host != "localhost":
+            host = ipaddress.ip_address(host).compressed
+        if not 1 <= int(port) <= 65535:
+            return None
+    except ValueError:
+        return None
+    return "http://%s:%d/metrics" % ("[%s]" % host if ":" in host else host, int(port))
+
+
+def send_metrics(home, url, token, opener, plist=PROVIDER_PLIST):
+    """After the Now post: read the provider's /metrics with its local token (sent to that one request only) and post the text to
+    <ingest>/v1/status/metrics with the machine token. Never raises. The provider being down is normal and silent."""
+    try:
+        target = metrics_url(plist)
+        try:
+            local = (Path(home) / "local_token").read_text().strip() if target else ""
+        except OSError:   # no token file: nothing to do, and nothing to say every minute
+            return False
+        if not local:
+            return False
+        req = urllib.request.Request(target, headers={"Authorization": "Bearer " + local})
+        try:
+            with opener(req, timeout=METRICS_TIMEOUT_S) as resp:
+                body = resp.read(METRICS_LIMIT + 1) if resp.status == 200 else b""
+        except (OSError, urllib.error.URLError):   # refused, timed out, 4xx/5xx or a redirect: skip quietly
+            return False
+        if not body or len(body) > METRICS_LIMIT:
+            return False
+        req = urllib.request.Request(url.rstrip("/") + "/v1/status/metrics", data=body, method="POST",
+                                     headers={"Authorization": "Bearer " + token, "Content-Type": "text/plain; version=0.0.4"})
+        with opener(req, timeout=TIMEOUT_S) as resp:
+            return resp.status in (200, 201, 204)
+    except Exception as e:  # noqa: BLE001 - metrics must never touch the Now job
+        print("bloom-now: metrics skipped (%s)" % type(e).__name__, file=sys.stderr)
+        return False

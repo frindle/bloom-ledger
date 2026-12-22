@@ -11,6 +11,7 @@
   GET  /v1/withdrawals   read-only list of Darkbloom withdrawal requests found in the balance snapshots
   GET  /v1/earnings/series   daily earnings with a running total and a month roll-up (the home page graph)
   GET  /v1/earnings/machines   daily earnings per Mac, last 90 days, with 7/30/90-day totals (exact vs estimated)
+  POST /v1/status/metrics  a Mac's Darkbloom provider /metrics text (machine token); copied to Influx as darkbloom_metrics, not stored
   POST /v1/status/now   a Mac's latest status snapshot (machine token, latest only); GET lists every Mac's, with its age
   GET  /v1/now/sandbox  each Mac's live Sandbox jobs, slots, mode and age only (small, no DB_LOCK; the pages poll it every ~5 s)
   POST /v1/fleet/control   {machine_id, mode: auto|off} per-Mac automatic model switching (off by default; write-guarded)
@@ -57,6 +58,7 @@ import bloom_shadow as SH
 import bloom_autopilot_journal as APJ
 import bloom_autopilot_page as APP
 import bloom_fans_store as FANS
+import bloom_metrics_store as MET
 import bloom_ssd_store as SSD
 import bloom_influx as IFX
 import bloom_machine_profiles as MPR
@@ -187,7 +189,7 @@ class ResponseCache:
     def bumped(self, path):
         if path == "/v1/status/now":
             self.status_gen += 1
-        elif path != "/v1/objects":
+        elif path not in ("/v1/objects", "/v1/status/metrics"):   # metrics only go to Influx: nothing a page shows changes
             self.gen += 1
 
 
@@ -867,6 +869,26 @@ class Handler(BaseHTTPRequestHandler):
                             IFX.queue_lines(self.server.db, FANS.influx_lines(IFX.tag_name(self.server.db, mid), got, int(t)))
                     except Exception as e:  # noqa: BLE001
                         log(f"fan sample skipped {type(e).__name__}")
+            self.reply(code, obj)
+        elif self.path == "/v1/status/metrics":
+            try:
+                n = int(self.headers.get("Content-Length") or "-1")
+            except ValueError:
+                n = -1
+            if n < 0:
+                self.reply(411, {"error": "length required"})
+                return
+            if n > MET.MAX_BODY:
+                self.reply(413, {"error": "too large"})
+                self.close_connection = True
+                return
+            body = self.rfile.read(n)
+            mid = I.token_machine(self.headers, I.load_tokens(TOKENS_PATH, MACHINES_PATH))
+            if mid is None:
+                self.reply(401, {"error": "unknown token"})
+                return
+            with DB_LOCK:
+                code, obj = MET.record(self.server.db, mid, body, time.time(), log)
             self.reply(code, obj)
         elif self.path == "/v1/client/report":
             try:
