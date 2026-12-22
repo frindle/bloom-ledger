@@ -117,6 +117,8 @@ def run_once(argv, home):
             A.remember(home, (reply or {}).get("action"))
         except Exception:  # noqa: BLE001
             pass
+    if res == "ok":   # after the Now post, never before it; send_metrics never raises
+        N.send_metrics(home, url, token, S.open_no_redirect)
     return 1 if res == "auth" else 0
 
 
