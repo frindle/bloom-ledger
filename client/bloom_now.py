@@ -976,16 +976,27 @@ def send_metrics(home, url, token, opener, plist=PROVIDER_PLIST):
             return False
         req = urllib.request.Request(target, headers={"Authorization": "Bearer " + local})
         try:
+            deadline = time.monotonic() + METRICS_TIMEOUT_S   # the socket timeout is per read; this bounds the whole scrape
             with opener(req, timeout=METRICS_TIMEOUT_S) as resp:
-                body = resp.read(METRICS_LIMIT + 1) if resp.status == 200 else b""
+                body = b""
+                while resp.status == 200 and len(body) <= METRICS_LIMIT and time.monotonic() < deadline:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    body += chunk
+                else:
+                    body = b""   # not 200, too big, or too slow
         except (OSError, urllib.error.URLError):   # refused, timed out, 4xx/5xx or a redirect: skip quietly
             return False
         if not body or len(body) > METRICS_LIMIT:
             return False
         req = urllib.request.Request(url.rstrip("/") + "/v1/status/metrics", data=body, method="POST",
                                      headers={"Authorization": "Bearer " + token, "Content-Type": "text/plain; version=0.0.4"})
-        with opener(req, timeout=TIMEOUT_S) as resp:
-            return resp.status in (200, 201, 204)
+        try:
+            with opener(req, timeout=TIMEOUT_S) as resp:
+                return resp.status in (200, 201, 204)
+        except OSError:   # the ledger refusing or unreachable: quiet, like the provider side
+            return False
     except Exception as e:  # noqa: BLE001 - metrics must never touch the Now job
         print("bloom-now: metrics skipped (%s)" % type(e).__name__, file=sys.stderr)
         return False

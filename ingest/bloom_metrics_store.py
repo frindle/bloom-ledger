@@ -18,10 +18,13 @@ MAX_LABELS = 16
 MAX_KEY = 64
 MAX_VALUE = 200
 MIN_GAP_S = 50
+MAX_SERIES = 5000   # distinct label sets per Mac (this process); beyond it new series are dropped and counted
 
 _NAME = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*")
 _KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _ESC = {"\\": "\\", '"': '"', "n": "\n"}
+_VALUE = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?(?:Inf|NaN)", re.I)   # not Python float()'s wider grammar
+_series = {}   # machine id -> set of (name, tags) seen
 _last = {}   # machine id -> time of its last queued post (this process only: a restart allows one extra post)
 
 
@@ -67,14 +70,15 @@ def _clean(v):
     return re.sub(r"[\x00-\x1f\x7f]", " ", v)
 
 
-def parse(text):
+def parse(text, seen=None):
     """([(name, {tag: value}, float)], {reason: count}) from Prometheus text."""
     out, drop = [], {}
+    seen = set() if seen is None else seen
 
     def no(why):
         drop[why] = drop.get(why, 0) + 1
 
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         s = raw.strip()
         if not s or s.startswith("#"):
             continue
@@ -96,11 +100,10 @@ def parse(text):
         if not rest or len(rest) > 2 or s[i:i + 1] not in (" ", "\t"):
             no("malformed")
             continue
-        try:
-            v = float(rest[0])
-        except ValueError:
+        if not _VALUE.fullmatch(rest[0]):
             no("malformed")
             continue
+        v = float(rest[0])
         if not math.isfinite(v):
             no("non_finite")
             continue
@@ -110,7 +113,20 @@ def parse(text):
         if any(len(k) > MAX_KEY or len(x) > MAX_VALUE for k, x in labels):
             no("label_too_long")
             continue
-        out.append((m.group(), {_tag_key(k): _clean(x) for k, x in labels if x != ""}, v))
+        tags, clash = {}, False
+        for k, x in labels:
+            if x != "":
+                clash = clash or _tag_key(k) in tags   # e.g. `machine` renamed onto an existing `label_machine`
+                tags[_tag_key(k)] = _clean(x)
+        if clash:
+            no("label_collision")
+            continue
+        key = (m.group(), tuple(sorted(tags.items())))
+        if key not in seen and len(seen) >= MAX_SERIES:
+            no("over_series_cap")
+            continue
+        seen.add(key)
+        out.append((m.group(), tags, v))
     return out, drop
 
 
@@ -130,7 +146,7 @@ def record(db, machine_id, body, now, log=print):
     last = _last.get(machine_id)
     if last is not None and 0 <= now - last < MIN_GAP_S:
         return 200, {"ok": True, "queued": 0, "skipped": "rate"}
-    samples, drop = parse(body.decode("utf-8", "replace"))
+    samples, drop = parse(body.decode("utf-8", "replace"), _series.setdefault(machine_id, set()))
     if drop:
         log("metrics %s dropped %s" % (machine_id, ", ".join("%s=%d" % kv for kv in sorted(drop.items()))))
     if not samples:

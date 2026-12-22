@@ -153,3 +153,81 @@ def test_send_metrics_token_stays_local_and_failures_are_quiet(tmp_path, capsys)
     assert CL.send_metrics(tmp_path, "http://ledger.test", "t", opener, str(tmp_path / "none")) is False
     err = capsys.readouterr().err
     assert "LOCALSECRET" not in err and err.count("\n") == 1
+
+
+# ---- review fixes ----
+
+def test_label_collision_value_grammar_and_split():
+    got, drop = M.parse('a{machine="m",label_machine="z"} 1\na{_x="1",label_x="2"} 1\na 1_0\na ١٢\na{k="p q"} 3\n')
+    assert drop == {"label_collision": 2, "malformed": 2}
+    assert got == [("a", {"k": "p\u2028q"}, 3.0)]
+
+
+def test_series_cap_is_counted(monkeypatch):
+    monkeypatch.setattr(M, "MAX_SERIES", 100)
+    seen = set()
+    text = "".join('a{id="%d"} 1\n' % i for i in range(M.MAX_SERIES + 5))
+    got, drop = M.parse(text, seen)
+    assert len(got) == M.MAX_SERIES and drop == {"over_series_cap": 5}
+    assert len(M.parse('a{id="0"} 2\n', seen)[0]) == 1   # a known series still passes
+
+
+def test_queue_lines_is_one_commit(monkeypatch):
+    import sqlite3
+    import bloom_influx as IFX
+    monkeypatch.setenv("BLOOM_INFLUX_URL", "http://influx.test:8086")
+    db = sqlite3.connect(":memory:")
+    commits = []
+    class Spy:
+        def __getattr__(self, n):
+            return getattr(db, n)
+        def commit(self):
+            commits.append(1)
+            db.commit()
+    assert IFX.queue_lines(Spy(), ["m a=1 1"] * 50) and len(commits) == 1
+    assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 50
+
+
+def test_outbox_drops_a_rejected_batch_but_keeps_a_failing_one(monkeypatch):
+    import sqlite3
+    import threading
+    import bloom_influx as IFX
+    db = sqlite3.connect(":memory:")
+    IFX.ensure(db)
+    db.execute("INSERT INTO influx_outbox (line) VALUES ('x')")
+    db.commit()
+
+    class C:
+        def __init__(self, code):
+            self.code = code
+        def write(self, lines):
+            e = IFX.InfluxError("HTTP")
+            e.code = self.code
+            raise e
+    import pytest
+    with pytest.raises(IFX.InfluxError):
+        IFX._send_outbox(db, threading.Lock(), C(503))
+    assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 1
+    assert IFX._send_outbox(db, threading.Lock(), C(422)) == 1
+    assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 0
+
+
+def test_send_metrics_total_deadline_and_quiet_ledger_errors(tmp_path, capsys, monkeypatch):
+    (tmp_path / "local_token").write_text("LOCALSECRET\n")
+    pl = plist(tmp_path, ["x"])
+    clock = [0.0]
+    monkeypatch.setattr(CL.time, "monotonic", lambda: clock[0])
+
+    class Drip(Resp):
+        def read(self, n=-1):
+            clock[0] += 2.0   # a byte every 2 s: each read is inside the socket timeout
+            return b"x"
+    assert CL.send_metrics(tmp_path, "http://l.test", "t", lambda r, timeout=None: Drip(), pl) is False
+    assert clock[0] <= 2 * CL.METRICS_TIMEOUT_S
+
+    def opener(req, timeout=None):
+        if req.full_url.endswith("/metrics") and "ledger" not in req.full_url:
+            return Resp(SAMPLE.encode())
+        raise urllib.error.HTTPError(req.full_url, 503, "x", {}, None)
+    assert CL.send_metrics(tmp_path, "http://ledger.test", "t", opener, pl) is False
+    assert capsys.readouterr().err == ""

@@ -295,16 +295,19 @@ def queue_line(db, ln):
 
 def queue_lines(db, lines):
     """Queue several prepared lines (caller holds the lock). No-op when the copy is off."""
-    ok = False
-    for ln in lines:
-        ok = queue_line(db, ln) or ok
-    return ok
+    lines = [ln for ln in lines if ln]
+    if not lines or config() is None:
+        return False
+    ensure(db)
+    db.executemany("INSERT INTO influx_outbox (line) VALUES (?)", [(ln,) for ln in lines])
+    db.commit()   # one commit for the whole post
+    return True
 
 
 # ---- sending ----
 
 class InfluxError(Exception):
-    pass
+    code = None   # HTTP status when Influx answered
 
 
 def _iso(t):
@@ -331,7 +334,9 @@ class Client:
                 msg = json.loads(msg).get("message") or msg
             except (ValueError, AttributeError):
                 pass
-            raise InfluxError("HTTP %d: %s" % (e.code, str(msg)[:200])) from None
+            err = InfluxError("HTTP %d: %s" % (e.code, str(msg)[:200]))
+            err.code = e.code
+            raise err from None
         except (urllib.error.URLError, OSError) as e:
             raise InfluxError("%s: %s" % (type(e).__name__, str(getattr(e, "reason", e))[:200])) from None
 
@@ -388,7 +393,13 @@ def _send_outbox(db, lock, client):
         rows = db.execute("SELECT id, line FROM influx_outbox ORDER BY id LIMIT ?", (BATCH,)).fetchall()
     if not rows:
         return None
-    client.write([r[1] for r in rows])
+    try:
+        client.write([r[1] for r in rows])
+    except InfluxError as e:
+        if e.code is None or e.code >= 500 or e.code in (408, 429):
+            raise
+        # Influx refused these lines for good (4xx): retrying forever would block every later point, so drop the batch
+        print("influx: dropped %d queued lines rejected by Influx (%s)" % (len(rows), e))
     with lock:
         db.execute("DELETE FROM influx_outbox WHERE id <= ?", (rows[-1][0],))
         db.commit()
