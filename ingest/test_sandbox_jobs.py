@@ -218,6 +218,22 @@ def test_batches_stay_under_the_body_limit_and_the_posts_per_run_are_capped(tmp_
     assert len(SJ.batch([{"a": "x" * 100}] * 500)[0]) == SJ.MAX_PER_POST
 
 
+def test_a_full_outbox_stops_the_read_so_a_dense_log_loses_nothing(tmp_path, monkeypatch):
+    home, env, _ = make_home(tmp_path, 0)
+    allocs = ["%08d-aaaa-bbbb-cccc-000000000000" % i for i in range(60)]
+    write(tmp_path / "sbx" / "agent.log", [ln for a in allocs for ln in [started(a)] + released(a, 1)])   # all failed at once: tiny records
+    monkeypatch.setattr(SJ, "MAX_OUTBOX", 10)
+    monkeypatch.setattr(SJ, "MAX_PER_POST", 3)
+    sent = []
+
+    def opener(req, timeout=None):
+        sent.extend(r["alloc"] for r in json.loads(req.data)["records"])
+        return Resp(204)
+    for _ in range(10):
+        SJ.step(home, "http://l.test", "t", opener, T0 + 100, env, str(tmp_path / "no.plist"))
+    assert sent == allocs
+
+
 def test_the_outbox_drops_the_oldest_and_a_full_log_never_exceeds_the_post_limit(monkeypatch):
     monkeypatch.setattr(SJ, "MAX_OUTBOX", 5)
     st = feed([ln for i in range(8) for ln in job("%08d-aaaa-bbbb-cccc-000000000000" % i, T0 + i)])

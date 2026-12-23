@@ -22,7 +22,7 @@ STATE_NAME = "ledger-sandbox-jobs.json"
 READ_CAP = 4 << 20             # bytes of log read per run: the first run backfills a big log over a few runs
 EXPIRE_S = 24 * 3600           # an allocation never released this long after its last event goes out as incomplete
 MAX_OPEN = 200
-MAX_OUTBOX = 3000              # finished records kept while the ledger is away; the oldest are dropped
+MAX_OUTBOX = 3000              # finished records waiting for the ledger; a full outbox pauses the reading of the log
 MAX_EVENTS = 40
 POST_LIMIT = 60000             # bytes in one post (the ledger refuses over 65,536)
 MAX_PER_POST = 100
@@ -112,8 +112,8 @@ def finish(st, a):
 
 
 def read_log(st, path, now):
-    """Feed the complete new lines of the log (at most READ_CAP bytes) to `st`; restart at 0 on a new inode or a shorter file.
-    True when the read reached the end of the log (or there is no log)."""
+    """Feed the complete new lines of the log (at most READ_CAP bytes, and none once the outbox is full) to `st`; restart at 0 on
+    a new inode or a shorter file. True when the read reached the end of the log (or there is no log)."""
     try:
         with open(path, "rb") as f:
             stat = os.fstat(f.fileno())
@@ -126,10 +126,13 @@ def read_log(st, path, now):
     end = data.rfind(b"\n") + 1
     if end == 0 and len(data) >= READ_CAP:
         end = len(data)    # one line longer than the cap: skip it rather than stall
-    for ln in data[:end].decode("utf-8", "replace").split("\n"):
-        feed(st, ln, now)
-    st["offset"] += end
-    return len(data) < READ_CAP
+    pos = 0
+    while pos < end and len(st["out"]) < MAX_OUTBOX:   # a full outbox stops the read: the rest waits in the log, not lost
+        nl = data.find(b"\n", pos, end) + 1 or end
+        feed(st, data[pos:nl].decode("utf-8", "replace"), now)
+        pos = nl
+    st["offset"] += pos
+    return pos == end and len(data) < READ_CAP
 
 
 def expire(st, now):
