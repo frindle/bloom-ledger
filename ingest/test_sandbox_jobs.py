@@ -89,6 +89,12 @@ def test_unreleased_allocations_expire_after_24h_as_incomplete():
     assert [r["alloc"] for r in st["out"]] == [A, B]
 
 
+def test_too_many_open_allocations_send_the_stalest_as_incomplete(monkeypatch):
+    monkeypatch.setattr(SJ, "MAX_OPEN", 2)
+    st = feed([started(B), diag(B, "worker_ready", T0 + 50), started(A), diag(A, "worker_ready", T0), started("c")])
+    assert [r["alloc"] for r in st["out"]] == [A] and "exit" not in st["out"][0] and set(st["open"]) == {B, "c"}
+
+
 def write(p, lines, tail=""):
     p.write_text("\n".join(lines) + "\n" + tail)
 

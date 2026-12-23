@@ -78,8 +78,8 @@ def feed(st, line, now):
         if kv.get("allocation_id") and kv.get("profile") in PROFILES and slot.isdigit():
             opn[kv["allocation_id"]] = {"alloc": kv["allocation_id"], "profile": kv["profile"], "slot": int(slot), "seen": now,
                                         "disk": "internal" if disk and disk.group(1) in INTERNAL else "external", "ev": {}}
-            while len(opn) > MAX_OPEN:
-                opn.pop(next(iter(opn)))
+            while len(opn) > MAX_OPEN:   # send the stalest out as incomplete rather than lose it
+                finish(st, opn.pop(min(opn, key=lambda k: _last(opn[k]))))
     elif kind == "worker_exited" and kv.get("worker") in opn and re.fullmatch(r"-?\d{1,9}", kv.get("exit_code", "")):
         opn[kv["worker"]]["worker_exit"] = int(kv["exit_code"])
     elif kind == "allocation_released" and kv.get("allocation_id") in opn:
@@ -135,9 +135,13 @@ def read_log(st, path, now):
     return pos == end and len(data) < READ_CAP
 
 
+def _last(a):
+    """When an open allocation was last heard of: its newest event, else when its worker_started line was read."""
+    return max((e[0] for e in a["ev"].values()), default=a["seen"])
+
+
 def expire(st, now):
-    for k in [k for k, a in st["open"].items()
-              if now - max((e[0] for e in a["ev"].values()), default=a["seen"]) > EXPIRE_S]:
+    for k in [k for k, a in st["open"].items() if now - _last(a) > EXPIRE_S]:
         finish(st, st["open"].pop(k))
 
 
