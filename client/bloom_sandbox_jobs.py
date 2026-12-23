@@ -112,7 +112,8 @@ def finish(st, a):
 
 
 def read_log(st, path, now):
-    """Feed the complete new lines of the log (at most READ_CAP bytes) to `st`; restart at 0 on a new inode or a shorter file."""
+    """Feed the complete new lines of the log (at most READ_CAP bytes) to `st`; restart at 0 on a new inode or a shorter file.
+    True when the read reached the end of the log (or there is no log)."""
     try:
         with open(path, "rb") as f:
             stat = os.fstat(f.fileno())
@@ -121,13 +122,14 @@ def read_log(st, path, now):
             f.seek(st["offset"])
             data = f.read(READ_CAP)
     except OSError:
-        return
+        return True
     end = data.rfind(b"\n") + 1
     if end == 0 and len(data) >= READ_CAP:
         end = len(data)    # one line longer than the cap: skip it rather than stall
     for ln in data[:end].decode("utf-8", "replace").split("\n"):
         feed(st, ln, now)
     st["offset"] += end
+    return len(data) < READ_CAP
 
 
 def expire(st, now):
@@ -184,8 +186,8 @@ def step(home, url, token, opener, now=None, env=None, plist=P.SANDBOX_PLIST):
         sp = Path(home) / STATE_NAME
         st = load(sp)
         before = json.dumps(st, sort_keys=True, separators=(",", ":"))
-        read_log(st, path.parent / "agent.log", now)
-        expire(st, now)
+        if read_log(st, path.parent / "agent.log", now):
+            expire(st, now)   # only once caught up: in a backfill, old events are unread, not stale
         for _ in range(MAX_POSTS):
             if not st["out"]:
                 break

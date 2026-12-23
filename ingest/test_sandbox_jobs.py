@@ -192,6 +192,15 @@ def test_step_acks_only_on_2xx_and_keeps_the_outbox_otherwise(tmp_path):
     assert len(sent) == n
 
 
+def test_a_backfill_does_not_expire_jobs_cut_by_the_byte_cap(tmp_path, monkeypatch):
+    home, env, allocs = make_home(tmp_path, 30)
+    monkeypatch.setattr(SJ, "READ_CAP", (tmp_path / "sbx" / "agent.log").stat().st_size * 7 // 20)   # 10.5 jobs: cuts through one
+    for _ in range(5):   # a month-old log read for the first time, the ledger refusing: everything stays in the outbox
+        SJ.step(home, "http://l.test", "t", lambda r, timeout=None: Resp(500), T0 + 30 * 86400, env, str(tmp_path / "no.plist"))
+    out = SJ.load(home / SJ.STATE_NAME)["out"]
+    assert [r["alloc"] for r in out] == allocs and all(r["exit"] == 0 and "run_s" in r for r in out)
+
+
 def test_batches_stay_under_the_body_limit_and_the_posts_per_run_are_capped(tmp_path, monkeypatch):
     home, env, allocs = make_home(tmp_path, 30)
     monkeypatch.setattr(SJ, "POST_LIMIT", 1500)
