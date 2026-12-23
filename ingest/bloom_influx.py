@@ -9,7 +9,7 @@ change, so both settle to the same totals. These measurements, second precision,
                 window is deleted and written again when it changes, so a payment the ledger moves to another Mac is
                 never counted twice.
   bloom_status  one point per status snapshot (about one a minute per Mac): Darkbloom state, the model it serves, warm
-                models, memory, watts, and the Darkbloom Sandbox as `sbx_*` fields (state, mode, pause reason, session, jobs, slots
+                models, memory, watts, `driver` (what chose the model: autopilot, bloomgauge, manual or unknown), and the Darkbloom Sandbox as `sbx_*` fields (state, mode, pause reason, session, jobs, slots
                 free/total per kind, the work disk's free/floor/volume bytes and image count/bytes, the image cache, the
                 workspaces). The ledger itself keeps only the latest snapshot, so this is the only history.
   bloom_sandbox_guard  one point per status post from a Mac whose write guard is on (client/bloom_sandbox_guard.py), tag `machine`:
@@ -245,6 +245,21 @@ def earned_lines(db, a, b):
     return out
 
 
+def driver(snap):
+    """What chose this Mac's model: autopilot (wins), bloomgauge, manual, or unknown when the signals are missing.
+    Same reading as bloom_advice.autopilot_on / bloomgauge_block (client/bloom_control.py)."""
+    prov = (snap.get("settings") or {}).get("provider") or {}
+    live = (snap.get("darkbloom") or {}).get("autopilot") or {}
+    said = ((prov.get("backend.model_autopilot.enabled"), prov.get("backend.model_autopilot.paused")),
+            (live.get("enabled"), live.get("paused")))
+    if any(on is True and paused is not True for on, paused in said):
+        return "autopilot"
+    auto = (snap.get("host") or {}).get("bloomgauge_auto")
+    if auto is True:
+        return "bloomgauge"
+    return "manual" if auto is False else "unknown"
+
+
 def status_line(machine_id, snap, ts, name=None):
     d = snap.get("darkbloom") or {}
     m = snap.get("memory") or {}
@@ -283,7 +298,7 @@ def status_line(machine_id, snap, ts, name=None):
         "mem_total_gb": num(m.get("total_gb"), "f"), "gpu_active_gb": num(m.get("gpu_active_gb"), "f"),
         "free_for_load_gb": num(m.get("free_for_load_gb"), "f"),
         "watts": num(s.get("watts"), "f"), "gpu_pct": num(s.get("gpu_pct"), "f"),
-        "sandbox_jobs": num(s.get("sandbox_jobs"), "i"),
+        "sandbox_jobs": num(s.get("sandbox_jobs"), "i"), "driver": driver(snap),
     })
     return line("bloom_status", {"machine": name or machine_id}, fields, ts)
 

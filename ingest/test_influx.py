@@ -191,9 +191,20 @@ def test_status_points_wait_while_influx_is_down(tmp_path):
     assert F.flush(db, lock, now=NOW_TS + 60, client=fake, env=ENV)["state"] == "ok"
     st = list(fake.of("bloom_status").values())
     assert st == [{"state": "serving", "serving": "model-a", "warm": "model-a", "inference_active": True, "running": 2,
-                   "waiting": 1, "mem_total_gb": 512.0, "free_for_load_gb": 100.5, "watts": 180.0, "sandbox_jobs": 1}]
+                   "waiting": 1, "mem_total_gb": 512.0, "free_for_load_gb": 100.5, "watts": 180.0, "sandbox_jobs": 1,
+                   "driver": "unknown"}]
     assert db.execute("SELECT COUNT(*) FROM influx_outbox").fetchone()[0] == 0
     assert F.health(db, NOW_TS + 120, env=ENV)["state"] == "ok"
+
+
+def test_status_driver():
+    on, off = {"enabled": True, "paused": False}, {"enabled": True, "paused": True}
+    for snap, want in (({"host": {"bloomgauge_auto": True}, "darkbloom": {"autopilot": on}}, "autopilot"),
+                       ({"settings": {"provider": {"backend.model_autopilot.enabled": True}}}, "autopilot"),
+                       ({"host": {"bloomgauge_auto": True}, "darkbloom": {"autopilot": off}}, "bloomgauge"),
+                       ({"host": {"bloomgauge_auto": False}, "darkbloom": {"autopilot": {"enabled": False}}}, "manual"),
+                       ({"host": {"bloomgauge_auto": False}}, "manual"), ({}, "unknown")):
+        assert "driver=%s" % want in F.status_line("m1", snap, 1).replace('"', "")
 
 
 def test_out_of_time_leaves_the_rest_for_the_next_pass(tmp_path):
