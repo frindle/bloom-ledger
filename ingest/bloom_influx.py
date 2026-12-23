@@ -1,7 +1,7 @@
 """Optional copy of the ledger's numbers into InfluxDB 2.x, for Grafana. Off unless BLOOM_INFLUX_URL is set.
 
 The ledger's own database stays the record. Influx gets a copy that is written again whenever the ledger's figures
-change, so both settle to the same totals. Five measurements, second precision, tag `machine` = the ledger's Mac id:
+change, so both settle to the same totals. These measurements, second precision, tag `machine` = the ledger's Mac id:
 
   bloom_power   one point per Mac-minute: `watts` plus every per-minute column the ledger keeps (energy split by
                 Darkbloom, Sandbox and your own work, tokens, Sandbox jobs, network bytes) and `state`.
@@ -9,7 +9,9 @@ change, so both settle to the same totals. Five measurements, second precision, 
                 window is deleted and written again when it changes, so a payment the ledger moves to another Mac is
                 never counted twice.
   bloom_status  one point per status snapshot (about one a minute per Mac): Darkbloom state, the model it serves, warm
-                models, memory, watts. The ledger itself keeps only the latest snapshot, so this is the only history.
+                models, memory, watts, and the Darkbloom Sandbox as `sbx_*` fields (state, mode, pause reason, session, jobs, slots
+                free/total per kind, the work disk's free/floor/volume bytes and image count/bytes, the image cache, the
+                workspaces). The ledger itself keeps only the latest snapshot, so this is the only history.
   bloom_fans    one point per fan per sample (one per Mac per minute or more), tags `machine` and `fan`: `rpm`, `target`,
                 `min`, `max`, `pct` (rpm as a percent of max, only when max is known) as floats and `mode` as an integer. A
                 point is written when the sample arrives, like the status points (no rebuild from the ledger).
@@ -17,6 +19,10 @@ change, so both settle to the same totals. Five measurements, second precision, 
                 `bytes_written`, `boot`, and every SSD health field the Mac reported (a field it did not report is left
                 out), plus the attribution fields dbk_written, user_written, swapout_bytes and top_writers when the Mac sent them. Rebuilt from the ledger's samples like power; a resent sample overwrites its point. The older
                 `written_bytes` / `counter_bytes` fields on the same series are added to the same point.
+  bloom_sandbox_job  one point per finished Darkbloom Sandbox allocation (parsed from the Mac's agent.log; see
+                bloom_sandbox_jobs_store), tags `machine`, `profile`, `slot`, at the job's own time: `alloc`, `disk` (internal or
+                external), `exit`, `worker_exit`, `setup_s`, `run_s`, `teardown_s`, `total_s`, `t_<event>` (seconds from the first
+                event) and `n_<event>` (how often an event repeated). Written when the record arrives; a resent one overwrites.
 
 Nothing is lost while Influx is down: power and earnings are rebuilt from the ledger, and status points wait in the
 ledger (the newest MAX_OUTBOX). The first start copies all history.
@@ -247,7 +253,24 @@ def status_line(machine_id, snap, ts, name=None):
 
     def flag(v):
         return v if isinstance(v, bool) else None
-    fields = {
+    sb = snap.get("sandbox") or {}
+    sl = sb.get("slots") or {}
+    disk, cache, ws = sb.get("disk") or {}, sb.get("cache") or {}, sb.get("workspaces") or {}
+    sbx = {"state": sb.get("state"), "mode": sb.get("mode"), "pause_reason": sb.get("pause_reason"), "session": sb.get("session"),
+           "image_fetch": sb.get("image_fetch"), "version": sb.get("version"), "updating": flag(sb.get("updating")),
+           "disks_online": flag(sb.get("disks_online")), "jobs_running": num(sb.get("jobs_running"), "i"),
+           "status_age_s": num(sb.get("status_age_s"), "i"), "cache_state": cache.get("state"),
+           "disk_root_volume": flag(disk.get("root_volume"))}
+    for kind in ("linux", "macos"):
+        for k in ("free", "total"):
+            sbx["%s_%s" % (kind, k)] = num((sl.get(kind) or {}).get(k), "i")
+    for pre, src, keys in (("disk", disk, ("free_bytes", "floor_bytes", "volume_bytes", "images", "image_bytes")),
+                           ("cache", cache, ("used_bytes", "max_bytes", "room_bytes")),
+                           ("ws", ws, ("count", "reserved_bytes", "room_bytes", "max_bytes"))):
+        for k in keys:
+            sbx["%s_%s" % (pre, k)] = num(src.get(k), "i")
+    fields = {"sbx_" + k: v for k, v in sbx.items()}
+    fields.update({
         "state": d.get("state"), "lifecycle": d.get("lifecycle"), "model_switch": d.get("model_switch"),
         "serving": ",".join(d.get("serving") or []), "warm": ",".join(d.get("warm_models") or []),
         "inference_active": flag(d.get("inference_active")), "loading": flag(d.get("load_transition_active")),
@@ -258,7 +281,7 @@ def status_line(machine_id, snap, ts, name=None):
         "free_for_load_gb": num(m.get("free_for_load_gb"), "f"),
         "watts": num(s.get("watts"), "f"), "gpu_pct": num(s.get("gpu_pct"), "f"),
         "sandbox_jobs": num(s.get("sandbox_jobs"), "i"),
-    }
+    })
     return line("bloom_status", {"machine": name or machine_id}, fields, ts)
 
 

@@ -35,6 +35,7 @@ MAX_MODELS = 16
 MAX_NAME = 120
 MAX_PROCS = 6
 MAX_SLOTS = 8
+BYTES_MAX = 10 ** 14           # a byte count in the Sandbox status (the server keeps numbers under 1e15)
 TIMEOUT_S = 15
 PROVIDER_PLIST = "~/Library/LaunchAgents/io.darkbloom.provider.plist"
 METRICS_LIMIT = 65536          # the ledger's body limit for /v1/status/metrics
@@ -356,9 +357,33 @@ def sandbox_part(now, env=None, plist=P.SANDBOX_PLIST):
     disks = [x.get("state") for x in d.get("disks") if isinstance(x, dict)] if isinstance(d.get("disks"), list) else []
     stale = age > P.SANDBOX_STALE_S
     return {"state": "off" if stale else "on", "status_age_s": round(age), "mode": _s(d.get("mode"), 40),
+            "pause_reason": _s(d.get("pause_reason"), 40), "image_fetch": _s(d.get("image_fetch"), 40),
             "session": _s(d.get("session"), 40), "jobs_running": None if stale else _int(d.get("jobs_running"), 10 ** 6),
             "slots": slots, "version": _s(d.get("version"), 40), "updating": d.get("updating") is True,
-            "disks_online": None if not disks else all(x == "online" for x in disks)}
+            "disks_online": None if not disks else all(x == "online" for x in disks),
+            "disk": _disk_part(d.get("disks")), "cache": _pick(d.get("cache"), ("used_bytes", "max_bytes", "room_bytes"), "state"),
+            "workspaces": _pick(d.get("workspaces"), ("count", "reserved_bytes", "room_bytes", "max_bytes"))}
+
+
+def _pick(v, ints, state=None):
+    v = _dict(v)
+    out = {k: _int(v.get(k), BYTES_MAX) for k in ints}
+    if state:
+        out[state] = _s(v.get(state), 40)
+    return out
+
+
+def _disk_part(disks):
+    """The work disks as one block: free, floor and volume bytes and the images' count and bytes summed over every disk,
+    root_volume true when any of them is the boot volume. Never a path or an image digest. None without a disk."""
+    rows = [x for x in disks if isinstance(x, dict)] if isinstance(disks, list) else []
+    if not rows:
+        return None
+    out = {k: sum(_int(x.get(k), BYTES_MAX) or 0 for x in rows) for k in ("free_bytes", "floor_bytes", "volume_bytes")}
+    imgs = [i for x in rows for i in (x.get("images") if isinstance(x.get("images"), list) else []) if isinstance(i, dict)]
+    out.update(images=len(imgs), image_bytes=sum(_int(i.get("bytes"), BYTES_MAX) or 0 for i in imgs),
+               root_volume=any(x.get("root_volume") is True for x in rows))
+    return out
 
 
 WATCH_SAFE = re.compile(r"^/[A-Za-z0-9 ._/+@~,=-]{1,300}$")   # a path that goes into a plist unescaped
