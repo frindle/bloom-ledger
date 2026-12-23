@@ -46,6 +46,7 @@ import urllib.parse
 import urllib.request
 
 import bloom_accounting_index as AX
+import bloom_advice as ADV
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS influx_dirty (id INTEGER PRIMARY KEY, what TEXT NOT NULL, machine_id TEXT NOT NULL,"
@@ -247,12 +248,8 @@ def earned_lines(db, a, b):
 
 def driver(snap):
     """What chose this Mac's model: autopilot (wins), bloomgauge, manual, or unknown when the signals are missing.
-    Same reading as bloom_advice.autopilot_on / bloomgauge_block (client/bloom_control.py)."""
-    prov = (snap.get("settings") or {}).get("provider") or {}
-    live = (snap.get("darkbloom") or {}).get("autopilot") or {}
-    said = ((prov.get("backend.model_autopilot.enabled"), prov.get("backend.model_autopilot.paused")),
-            (live.get("enabled"), live.get("paused")))
-    if any(on is True and paused is not True for on, paused in said):
+    Autopilot is read by bloom_advice.autopilot_on, the same rule the ledger blocks on."""
+    if ADV.autopilot_on(snap):
         return "autopilot"
     auto = (snap.get("host") or {}).get("bloomgauge_auto")
     if auto is True:

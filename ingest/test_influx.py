@@ -203,6 +203,9 @@ def test_status_driver():
                        ({"settings": {"provider": {"backend.model_autopilot.enabled": True}}}, "autopilot"),
                        ({"host": {"bloomgauge_auto": True}, "darkbloom": {"autopilot": off}}, "bloomgauge"),
                        ({"host": {"bloomgauge_auto": False}, "darkbloom": {"autopilot": {"enabled": False}}}, "manual"),
+                       ({"host": {"bloomgauge_auto": True}, "settings": {"provider": {
+                           "backend.model_autopilot.enabled": True, "backend.model_autopilot.paused": True}}}, "bloomgauge"),
+                       ({"host": {"bloomgauge_auto": None}, "darkbloom": {"autopilot": {"enabled": False}}}, "unknown"),
                        ({"host": {"bloomgauge_auto": False}}, "manual"), ({}, "unknown")):
         assert "driver=%s" % want in F.status_line("m1", snap, 1).replace('"', "")
 
