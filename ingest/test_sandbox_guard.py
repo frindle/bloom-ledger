@@ -53,6 +53,14 @@ def test_a_sampling_gap_counts_the_whole_growth_inside_the_window():
     assert total == 60 * GB
 
 
+def test_boot_time_jitter_is_not_a_reboot():
+    young, old = T0 - 10 * H, T0 - 500 * H         # kern.boottime moves a few seconds when the clock is corrected
+    total, _ = G.written(rows((T0 - 2 * H, young, 200 * GB), (T0 - H, young + 3, 210 * GB)), T0)
+    assert total == 210 * GB                       # not 200 + 210 (the counter counted twice)
+    total, _ = G.written(rows((T0 - 2 * H, old, 900 * GB), (T0 - H, old - 2, 930 * GB)), T0)
+    assert total == 30 * GB                        # not 0 (the growth lost)
+
+
 # ---- the step ----
 
 class Box:

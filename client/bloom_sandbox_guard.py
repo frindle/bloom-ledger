@@ -29,6 +29,7 @@ ACTION_GAP_S = 600        # at most one pause/resume command per 10 min
 SETTLE_S = 120            # status.json can lag our own command by a few writes: do not read that as "someone resumed it"
 CMD_TIMEOUT_S = 60
 MAX_SAMPLES = 400
+BOOT_TOLERANCE_S = 120    # kern.boottime moves by a few seconds when the clock is corrected: not a reboot (as bloom_ssd_store)
 
 
 def enabled(client_dir):
@@ -56,7 +57,7 @@ def written(samples, now):
     lo = now - WINDOW_S
     total, prev, start = 0, None, None
     for t, boot, b in samples:
-        if prev is not None and prev[1] == boot:
+        if prev is not None and abs(boot - prev[1]) <= BOOT_TOLERANCE_S:
             if t >= lo:
                 total += max(0, b - prev[2])
         elif boot >= lo:   # first sample of a boot inside the window: all its writes since boot are ours to count
