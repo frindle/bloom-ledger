@@ -140,8 +140,9 @@ def step(home, client_dir, now=None, read=read_counter, run=R._run_out, plist=P.
         paused = mode == "paused"
         at = st["last_action_at"]
         if binary:
-            if st["flag"] and not paused and (at is None or now - at >= SETTLE_S):
-                st["flag"] = False   # someone resumed it; the pause rule below runs again when it is still over the limit
+            # Only "accepting" says someone resumed it: an agent restart, update or drain shows other modes and the pause comes back.
+            if st["flag"] and mode == "accepting" and (at is None or now - at >= SETTLE_S):
+                st["flag"] = False   # the pause rule below runs again when it is still over the limit
             if at is None or not 0 <= now - at < ACTION_GAP_S:
                 verb = "pause" if gb >= PAUSE_GB and not paused else "resume" if st["flag"] and paused and gb <= RESUME_GB else None
                 if verb:

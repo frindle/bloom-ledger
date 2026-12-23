@@ -66,7 +66,7 @@ def test_boot_time_jitter_is_not_a_reboot():
 class Box:
     """A fake Mac: control.json, status.json, CLI, counter."""
 
-    def __init__(self, tmp_path, on=True, mode="serving", age=10):
+    def __init__(self, tmp_path, on=True, mode="accepting", age=10):
         self.home, self.client = tmp_path / "home", tmp_path / "client"
         self.home.mkdir()
         self.client.mkdir()
@@ -156,7 +156,7 @@ def test_flag_cleared_on_a_manual_resume_and_pause_again_when_still_over(tmp_pat
     b.set_status("paused")
     b.step(T0 + 9 * 60)
     assert b.step(T0 + 9 * 60)["paused_by_guard"] is True
-    b.set_status("serving")                          # the owner resumed it
+    b.set_status("accepting")                        # the owner resumed it
     p = b.step(T0 + 20 * 60)
     assert p["gb_24h"] >= 400 and b.cmds == [["pause"], ["pause"]] and p["paused_by_guard"] is True
 
@@ -167,6 +167,22 @@ def test_a_lagging_status_after_our_pause_does_not_clear_the_flag(tmp_path):
     b.step(T0 + 6 * 60, 450)
     p = b.step(T0 + 6 * 60 + 30)                     # status.json still says serving 30 s after the pause
     assert p["paused_by_guard"] is True and len(b.cmds) == 1
+
+
+def test_an_agent_restart_update_or_drain_is_not_a_resume(tmp_path):
+    b = Box(tmp_path)
+    b.step(T0)
+    b.step(T0 + 6 * 60, 100)
+    b.step(T0 + H, 350)                              # 450 GB: our pause
+    b.set_status("paused")
+    later = T0 + 24 * H + 10 * 60                    # the first 100 GB left the window: 350, between the limits
+    for i, mode in enumerate(("stopped", "offline", "updating", "draining", None)):
+        b.set_status(mode)                           # on the way back to "paused" (the pause outlives agent restarts)
+        p = b.step(later + i * 60)
+        assert p["paused_by_guard"] is True and 300 < p["gb_24h"] < 400
+    b.set_status("paused")
+    p = b.step(T0 + 26 * H)
+    assert b.cmds == [["pause"], ["resume"]] and p["paused_by_guard"] is False
 
 
 def test_flag_cleared_when_no_longer_paused_and_under_the_limit(tmp_path):
