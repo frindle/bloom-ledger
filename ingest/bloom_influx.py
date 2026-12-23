@@ -1,7 +1,7 @@
 """Optional copy of the ledger's numbers into InfluxDB 2.x, for Grafana. Off unless BLOOM_INFLUX_URL is set.
 
 The ledger's own database stays the record. Influx gets a copy that is written again whenever the ledger's figures
-change, so both settle to the same totals. Five measurements, second precision, tag `machine` = the ledger's Mac id:
+change, so both settle to the same totals. Six measurements, second precision, tag `machine` = the ledger's Mac id:
 
   bloom_power   one point per Mac-minute: `watts` plus every per-minute column the ledger keeps (energy split by
                 Darkbloom, Sandbox and your own work, tokens, Sandbox jobs, network bytes) and `state`.
@@ -10,6 +10,9 @@ change, so both settle to the same totals. Five measurements, second precision, 
                 never counted twice.
   bloom_status  one point per status snapshot (about one a minute per Mac): Darkbloom state, the model it serves, warm
                 models, memory, watts. The ledger itself keeps only the latest snapshot, so this is the only history.
+  bloom_sandbox_guard  one point per status post from a Mac whose write guard is on (client/bloom_sandbox_guard.py), tag `machine`:
+                `gb_24h`, `window_h`, `pause_gb`, `resume_gb` as floats, `on` and `paused_by_guard` as booleans, `last_action`
+                (pause, resume or error) and `last_action_at` as strings (the last two only after the guard acted).
   bloom_fans    one point per fan per sample (one per Mac per minute or more), tags `machine` and `fan`: `rpm`, `target`,
                 `min`, `max`, `pct` (rpm as a percent of max, only when max is known) as floats and `mode` as an integer. A
                 point is written when the sample arrives, like the status points (no rebuild from the ledger).
@@ -262,6 +265,15 @@ def status_line(machine_id, snap, ts, name=None):
     return line("bloom_status", {"machine": name or machine_id}, fields, ts)
 
 
+def guard_line(g, ts, name):
+    """The write guard's point from a snapshot's (already validated) sandbox_guard part, or None."""
+    if not isinstance(g, dict) or g.get("on") is not True:
+        return None
+    f = {k: (g.get(k), "f") for k in ("gb_24h", "window_h", "pause_gb", "resume_gb")}
+    f.update({k: g.get(k) for k in ("on", "paused_by_guard", "last_action", "last_action_at")})
+    return line("bloom_sandbox_guard", {"machine": name}, f, ts)
+
+
 def queue_status(db, machine_id, now, env=None):
     """After a status post (caller holds the lock): queue that snapshot as a point. No-op when the copy is off."""
     if config(env) is None:
@@ -270,13 +282,18 @@ def queue_status(db, machine_id, now, env=None):
     if not row:
         return False
     try:
-        ln = status_line(machine_id, json.loads(row[0]), now, tag_name(db, machine_id))
+        snap = json.loads(row[0])
+        name = tag_name(db, machine_id)
+        ln = status_line(machine_id, snap, now, name)
+        guard = guard_line(snap.get("sandbox_guard"), now, name)
     except (ValueError, TypeError, AttributeError):
         return False
     if not ln:
         return False
     ensure(db)
     cur = db.execute("INSERT INTO influx_outbox (line) VALUES (?)", (ln,))
+    if guard:
+        cur = db.execute("INSERT INTO influx_outbox (line) VALUES (?)", (guard,))
     if cur.lastrowid % 500 == 0:
         db.execute("DELETE FROM influx_outbox WHERE id <= ?", (cur.lastrowid - MAX_OUTBOX,))
     db.commit()
