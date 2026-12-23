@@ -66,13 +66,22 @@ def test_internal_disk_and_interleaved_slots_and_ignored_lines():
 def test_missing_events_unknown_allocations_and_bad_values():
     lines = [started(A), diag(A, "worker_ready", T0), diag(A, "job_started", T0 + 4), diag(A, "Bad Event", T0), diag(A, "x", "soon"),
              diag("nobody", "worker_ready", T0), "darkbloom-sandbox info worker_exited worker=nobody pid=1 exit_code=0",
-             started("c", profile="windows"), started("d", slot=0).replace("slot=0", "slot=x")] + released(A, 3)[1:]
+             started("c", profile="windows"), started("d", slot=0).replace("slot=0", "slot=x"),
+             started("e", slot=0).replace("slot=0", "slot=\u00b2")] + released(A, 3)[1:]   # isdigit() takes it, int() refuses it
     st = feed(lines)
     assert len(st["out"]) == 1 and st["open"] == {}
     r = st["out"][0]
     assert r["exit"] == 3 and "worker_exit" not in r and r["setup_s"] == 4.0 and "run_s" not in r and "teardown_s" not in r
     assert r["ts"] == int(T0 + 4) and set(r) >= {"t_worker_ready", "t_job_started"} and "t_x" not in r
 
+
+
+def test_a_diagnostic_line_too_deep_to_decode_is_skipped(monkeypatch):
+    def deep(_):
+        raise RecursionError   # what a deep nest from inside the VM does to json; the depth that triggers it depends on the Python
+    monkeypatch.setattr(SJ.json, "loads", deep)
+    st = feed([started(A), diag(A, "worker_ready", T0)])
+    assert st["open"][A]["ev"] == {}
 
 def test_a_record_without_any_time_uses_when_it_was_read():
     r = feed([started(A)] + released(A), now=1800000000.0)["out"][0]

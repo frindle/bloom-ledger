@@ -62,7 +62,7 @@ def feed(st, line, now):
         a = opn.get(d.group(1)) if d else None
         try:
             ev = json.loads(d.group(2)) if a else None
-        except ValueError:
+        except (ValueError, RecursionError):   # the line comes from inside the job's VM: a deep nest must not stall the log
             return
         name, at = (ev.get("event"), _at(ev.get("at"))) if isinstance(ev, dict) else (None, None)
         if not (isinstance(name, str) and _EVENT.fullmatch(name) and at is not None):
@@ -75,7 +75,7 @@ def feed(st, line, now):
     if kind == "worker_started":
         disk = _DISK.search(rest)
         slot = kv.get("slot", "")
-        if kv.get("allocation_id") and kv.get("profile") in PROFILES and slot.isdigit():
+        if kv.get("allocation_id") and kv.get("profile") in PROFILES and re.fullmatch(r"\d{1,2}", slot):   # isdigit() takes "²", which int() refuses
             opn[kv["allocation_id"]] = {"alloc": kv["allocation_id"], "profile": kv["profile"], "slot": int(slot), "seen": now,
                                         "disk": "internal" if disk and disk.group(1) in INTERNAL else "external", "ev": {}}
             while len(opn) > MAX_OPEN:   # send the stalest out as incomplete rather than lose it
