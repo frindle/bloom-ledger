@@ -62,6 +62,7 @@ SPEC = {
     "host": {"uptime_s": NUM, "macos": STR, "bloomgauge": BOOL, "bloomgauge_auto": BOOL, "chip": STR},
     "local_models": "local_models",
     "models_share": "models_share",     # client/bloom_models_share.py status_block: an enum, a path kind, counts, ages
+    "sandbox_guard": "sandbox_guard",   # client/bloom_sandbox_guard.py; None when the Mac sends none
     "sandbox_watch": "sandbox_watch",   # client/bloom_sandbox_watch.py; None when the Mac sends none
 }
 
@@ -81,6 +82,20 @@ def _local_models(v):
                 row["load_s"] = load
             out.append(row)
     return out
+
+
+GUARD_SPEC = {"on": BOOL, "gb_24h": NUM, "window_h": NUM, "paused_by_guard": BOOL, "last_action": STR, "last_action_at": STR,
+              "pause_gb": NUM, "resume_gb": NUM}
+
+
+def _guard(v):
+    """The write guard's part, or None unless it is a valid one from a Mac with the guard on."""
+    g = _clean(v, GUARD_SPEC)
+    if not g or g["on"] is not True or not all(isinstance(g[k], (int, float)) and 0 <= g[k] < 1e7 for k in ("gb_24h", "window_h")):
+        return None
+    if g["last_action"] not in ("pause", "resume", "error"):
+        g["last_action"] = g["last_action_at"] = None
+    return g
 
 
 SETTING_KEY = re.compile(r"^[a-z0-9_.]{1,64}$")
@@ -122,6 +137,8 @@ def _clean(v, spec):
     if spec == "sandbox_watch":
         import bloom_sandbox_alerts as SWA   # late: it imports the Pushover module
         return SWA.clean(v)
+    if spec == "sandbox_guard":
+        return _guard(v)
     if spec == "local_models":
         return _local_models(v)
     if spec == "settings":   # {"provider": flat, "sandbox": flat}; None when the Mac's client reports no settings
