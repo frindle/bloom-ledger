@@ -27,6 +27,7 @@ import bloom_models_share as MS  # noqa: E402
 import bloom_now as N  # noqa: E402
 import bloom_recover as RC  # noqa: E402
 import bloom_restore as R  # noqa: E402
+import bloom_sandbox_jobs as SJ  # noqa: E402
 import bloom_sandbox_guard as WG  # noqa: E402
 import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
@@ -124,6 +125,8 @@ def run_once(argv, home):
             pass
     if res == "ok":   # after the Now post, never before it; send_metrics never raises
         N.send_metrics(home, url, token, S.open_no_redirect)
+        if SJ.enabled(here):   # opt-in (control.json "sandbox_jobs"); step never raises
+            SJ.step(home, url, token, S.open_no_redirect)
     return 1 if res == "auth" else 0
 
 

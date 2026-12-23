@@ -33,6 +33,9 @@
 #                   24 h; you approve the device link on your phone). The ledger raises the alerts and sends the pushes. Never
 #                   --force, start, update, report, uninstall or pause. Refused when ~/.darkbloom/sandbox-healer.json names another healer.
 #                   Rerunning without it turns it off again
+#   --sandbox-jobs  send each finished Darkbloom Sandbox job (read from the Sandbox agent's log: times only, no path or
+#                   digest) to the ledger for its Influx copy (writes control.json next to the client). Off unless given.
+#                   Rerunning without it turns it off again
 #   --models-share  keep Darkbloom's model weights on another Mac's shared folder mounted (writes control.json next to the client and
 #                   installs the dev.bloom-ledger.share LaunchAgent, every 30 s). Needs --share-server NAME (the library Mac's
 #                   Bonjour name), --share-name NAME (its SMB share), --share-mount PATH (where to mount it), --share-subdir DIR
@@ -61,7 +64,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 DBK="$HOME/.darkbloom"
 PREFIX="dev.bloom-ledger"
 JOBS="power archive ship manifest earnings find now update share"
-UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
+UPGRADE=0 CODE="" SERVER="" BG="" EARNINGS=0 AUTO_SWITCH=0 AUTO_RESTORE=0 AUTO_RECOVER=0 REMOTE_ACTIONS=0 SANDBOX_HEAL=0 SANDBOX_JOBS=0 MODELS_SHARE=0 SHARE_SERVER="" SHARE_NAME="" SHARE_MOUNT="" SHARE_SUBDIR="" SHARE_MARKER="" SHARE_USER="" SHARE_RO=0 SHARE_ADDRS="" SHARE_LIBRARY="" REPLACE_OLD=0 UNINSTALL=0 DELETE_DATA=0
 
 say() { printf '%s\n' "bloom-ledger: $*"; }
 die() { printf '%s\n' "bloom-ledger: $*" >&2; exit 1; }
@@ -79,6 +82,7 @@ while [ $# -gt 0 ]; do
     --auto-recover) AUTO_RECOVER=1; shift ;;
     --remote-actions) REMOTE_ACTIONS=1; shift ;;
     --sandbox-heal) SANDBOX_HEAL=1; shift ;;
+    --sandbox-jobs) SANDBOX_JOBS=1; shift ;;
     --models-share) MODELS_SHARE=1; shift ;;
     --share-server) [ $# -ge 2 ] || die "--share-server needs the library Mac's Bonjour name"; SHARE_SERVER="$2"; shift 2 ;;
     --share-name) [ $# -ge 2 ] || die "--share-name needs the SMB share name"; SHARE_NAME="$2"; shift 2 ;;
@@ -162,7 +166,7 @@ if [ "$UNINSTALL" = 1 ]; then
   # Only what this installer made. $APP/old-launchagents (plists moved aside by --replace-old) stays so they can be restored.
   rm -rf "${APP:?}/client" "${APP:?}/client.new" "${APP:?}/client.stage" "${APP:?}/client.bak" "${APP:?}/client.failed" "${APP:?}/update-state.json" "${APP:?}/sandbox-watch.json" "${APP:?}/sandbox-watch.tmp" "${APP:?}/install.json" "${APP:?}/logs" "${APP:?}/bin" "${APP:?}/python"
   rmdir "$APP" 2>/dev/null || true
-  rm -f "$DBK/ledger-share.json" "$DBK/ledger-share.json.tmp" "$DBK/ledger-share.lock" "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json" "$DBK/ssd-attrib.json" "$DBK/ssd-attrib.json.tmp"
+  rm -f "$DBK/ledger-share.json" "$DBK/ledger-share.json.tmp" "$DBK/ledger-share.lock" "$DBK/ledger.json" "$DBK/ledger-now-last-run.json" "$DBK/ledger-now-last-run.json.tmp" "$DBK/now-last-run.json" "$DBK/ssd-attrib.json" "$DBK/ssd-attrib.json.tmp" "$DBK/ledger-sandbox-jobs.json" "$DBK/ledger-sandbox-jobs.json.tmp"
   # the marker's lock file and the ledger's own control state (it holds the auto-recover state); the marker itself only when
   # one of our owners (bl-*) wrote it, never another tool's
   rm -f "$DBK/sandbox-maintenance.json.lock" "$DBK/sandbox-maintenance.tmp" "$DBK/ledger-control.json" "$DBK/ledger-control.json.tmp"
@@ -309,11 +313,11 @@ printf '{"earnings": %s, "auto_switch": %s, "auto_restore": %s, "replace_old": %
   "$([ "$EARNINGS" = 1 ] && echo true || echo false)" "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
   "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" \
   "$([ "$REPLACE_OLD" = 1 ] && echo true || echo false)" > "$APP/install.json"
-if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$AUTO_RECOVER" = 1 ] || [ "$MODELS_SHARE" = 1 ]; then
-  printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
+if [ "$AUTO_SWITCH" = 1 ] || [ "$AUTO_RESTORE" = 1 ] || [ "$REMOTE_ACTIONS" = 1 ] || [ "$SANDBOX_HEAL" = 1 ] || [ "$SANDBOX_JOBS" = 1 ] || [ "$AUTO_RECOVER" = 1 ] || [ "$MODELS_SHARE" = 1 ]; then
+  printf '{"auto_switch": %s, "auto_restore": %s, "auto_recover": %s, "remote_actions": %s, "sandbox_heal": %s, "sandbox_jobs": %s}\n' "$([ "$AUTO_SWITCH" = 1 ] && echo true || echo false)" \
     "$([ "$AUTO_RESTORE" = 1 ] && echo true || echo false)" "$([ "$AUTO_RECOVER" = 1 ] && echo true || echo false)" \
     "$([ "$REMOTE_ACTIONS" = 1 ] && echo true || echo false)" \
-    "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" > "$BIN/control.json"
+    "$([ "$SANDBOX_HEAL" = 1 ] && echo true || echo false)" "$([ "$SANDBOX_JOBS" = 1 ] && echo true || echo false)" > "$BIN/control.json"
 fi
 if [ "$AUTO_RECOVER" = 1 ]; then
   say "auto-recover is on for this Mac (restarts a stalled or stopped provider once enrolled in Autopilot); rerun the installer without --auto-recover to turn it off"
@@ -330,6 +334,9 @@ if [ -n "$SHARE_LIBRARY" ]; then
 fi
 if [ "$SANDBOX_HEAL" = 1 ]; then
   say "Sandbox self-heal is on for this Mac (watches its own Sandbox, recovers slots, re-enrolls); rerun the installer without --sandbox-heal to turn it off"
+fi
+if [ "$SANDBOX_JOBS" = 1 ]; then
+  say "Sandbox job records are on for this Mac (read from the Sandbox's own log); rerun the installer without --sandbox-jobs to turn it off"
 fi
 if [ "$REMOTE_ACTIONS" = 1 ]; then
   say "control-panel actions are allowed on this Mac (turn them on per Mac in the ledger; they stay off until you do)"
