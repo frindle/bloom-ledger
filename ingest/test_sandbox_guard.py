@@ -216,10 +216,11 @@ def test_cli_failure_is_recorded_and_the_action_limit_holds(tmp_path):
     b.rc = 3
     b.step(T0)
     p = b.step(T0 + 6 * 60, 450)
-    assert b.cmds == [["pause"]] and p["last_action"] == "error" and p["paused_by_guard"] is False
+    assert b.cmds == [["pause"]] and p["last_action"] == "error" and p["paused_by_guard"] is True   # it may still have worked
     assert json.loads((b.home / G.STATE_NAME).read_text())["error"] == "exit 3"
-    b.step(T0 + 12 * 60)
+    p = b.step(T0 + 12 * 60)
     assert len(b.cmds) == 1                          # 6 min after the failure: too soon
+    assert p["paused_by_guard"] is False             # still accepting: it did not work
     b.rc = 0
     p = b.step(T0 + 17 * 60)
     assert len(b.cmds) == 2 and p["last_action"] == "pause" and p["paused_by_guard"] is True
@@ -230,8 +231,22 @@ def test_cli_timeout_is_an_error(tmp_path):
     b.rc = "timeout"
     b.step(T0)
     p = b.step(T0 + 6 * 60, 450)
-    assert p["last_action"] == "error" and p["paused_by_guard"] is False
+    assert p["last_action"] == "error" and p["paused_by_guard"] is True
     assert json.loads((b.home / G.STATE_NAME).read_text())["error"] == "timeout"
+
+
+def test_a_pause_is_recorded_before_it_runs_and_a_timed_out_one_that_worked_is_resumed(tmp_path):
+    b = Box(tmp_path)
+    seen, run = [], b.run
+    b.run = lambda cmd, timeout: seen.append(json.loads((b.home / G.STATE_NAME).read_text())["paused_by_guard"]) or run(cmd, timeout)
+    b.rc = "timeout"
+    b.step(T0)
+    b.step(T0 + 6 * 60, 450)
+    assert seen == [True]                            # on disk before the command: a crash after it cannot orphan the pause
+    b.set_status("paused")                           # the pause took effect after all
+    b.rc = 0
+    p = b.step(T0 + 26 * H)
+    assert b.cmds == [["pause"], ["resume"]] and p["paused_by_guard"] is False
 
 
 def test_samples_are_5_minutes_apart_and_trimmed_to_25_hours(tmp_path):

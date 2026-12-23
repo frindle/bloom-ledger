@@ -146,6 +146,9 @@ def step(home, client_dir, now=None, read=read_counter, run=R._run_out, plist=P.
             if at is None or not 0 <= now - at < ACTION_GAP_S:
                 verb = "pause" if gb >= PAUSE_GB and not paused else "resume" if st["flag"] and paused and gb <= RESUME_GB else None
                 if verb:
+                    if verb == "pause":   # recorded first: a pause that fails, times out or outlives this run may still take effect
+                        st["flag"], st["last_action_at"] = True, now
+                        _save(path, _body(st))
                     err = _command(run, binary, verb)
                     st["last_action"], st["last_action_at"], st["error"] = (verb, now, None) if err is None else ("error", now, err)
                     if err is None:
