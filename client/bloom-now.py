@@ -27,6 +27,7 @@ import bloom_models_share as MS  # noqa: E402
 import bloom_now as N  # noqa: E402
 import bloom_recover as RC  # noqa: E402
 import bloom_restore as R  # noqa: E402
+import bloom_sandbox_guard as WG  # noqa: E402
 import bloom_sandbox_watch as W  # noqa: E402
 import bloom_ship as S  # noqa: E402
 
@@ -50,6 +51,8 @@ def main(argv=None):
 
 
 def run_once(argv, home):
+    # Before the throttle and the post: the guard must run on every launch, with the ledger down too. It samples at most every 5 min.
+    guard = WG.safe_step(home, Path(__file__).resolve().parent, dry="--print" in argv)   # --print runs nothing and writes nothing
     if "--print" not in argv and not N.throttle(home, path=N.watch_path()):
         return 0
     snap = N.build(home)
@@ -95,6 +98,8 @@ def run_once(argv, home):
         snap["models_share"] = MS.status_block(home, here, time.time())
     except Exception:  # noqa: BLE001 - must never stop the status post
         pass
+    if guard:   # opt-in (control.json "sandbox_write_guard"): pauses the Sandbox over the daily SSD write budget
+        snap["sandbox_guard"] = guard
     if "--print" in argv:
         print(json.dumps(snap, indent=2, sort_keys=True))
         return 0
