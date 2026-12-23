@@ -51,7 +51,7 @@ def clean(r, now):
                 if not _float(v):
                     return None
                 fields[k] = (float(v), "f")
-        elif k[:2] in ("t_", "n_") and _EVENT.fullmatch(k[2:]):
+        elif k[:2] in ("t_", "n_") and _EVENT.fullmatch(k[2:]) and "t_" + k[2:] in r:   # an n_ needs its t_: MAX_EVENTS bounds both
             events += k[:2] == "t_"
             if k[0] == "t":
                 if not _float(v):

@@ -266,21 +266,22 @@ def test_client_files_compile_for_python_39():
 
 def record(**kw):
     return dict({"alloc": A, "profile": "linux_arm64", "slot": 1, "disk": "external", "ts": 1797906879, "exit": 0, "worker_exit": 0,
-                 "setup_s": 10.0, "run_s": 30.5, "teardown_s": 2.0, "total_s": 43.0, "t_job_started": 11.0, "n_output_dial": 2}, **kw)
+                 "setup_s": 10.0, "run_s": 30.5, "teardown_s": 2.0, "total_s": 43.0, "t_job_started": 11.0, "t_output_dial": 5.0,
+                 "n_output_dial": 2}, **kw)
 
 
 def test_exact_line_output():
     lines, dropped = S.influx_lines("Ingen", [record()], 1797907000)
     assert dropped == 0 and lines == [
         'bloom_sandbox_job,machine=Ingen,profile=linux_arm64,slot=1 alloc="%s",disk="external",exit=0i,n_output_dial=2i,run_s=30.5,'
-        'setup_s=10.0,t_job_started=11.0,teardown_s=2.0,total_s=43.0,worker_exit=0i 1797906879' % A]
+        'setup_s=10.0,t_job_started=11.0,t_output_dial=5.0,teardown_s=2.0,total_s=43.0,worker_exit=0i 1797906879' % A]
 
 
 def test_validation_drops_only_the_bad_records():
     bad = [record(profile="x"), record(disk="/Volumes/x"), record(slot=100), record(slot=True), record(ts=5), record(ts=1797907000 + 7200),
            record(alloc="a b"), record(alloc="a" * 65), record(exit="0"), record(exit=True), record(run_s=float("nan")), record(run_s="1"),
-           record(run_s=1e9), record(**{"t_Bad": 1.0}), record(**{"t_": 1.0}), record(**{"t_" + "x" * 41: 1.0}), record(**{"n_x": 0}),
-           record(**{"n_x": 1.5}), record(extra=1), record(path="/Volumes/x"), "str", None, {}]
+           record(run_s=1e9), record(**{"t_Bad": 1.0}), record(**{"t_": 1.0}), record(**{"t_" + "x" * 41: 1.0}), record(n_x=0, t_x=1.0),
+           record(n_x=1.5, t_x=1.0), record(n_other=2), record(extra=1), record(path="/Volumes/x"), "str", None, {}]
     bad.append(record(**{"t_" + chr(97 + i // 26) + chr(97 + i % 26): 1.0 for i in range(S.MAX_EVENTS + 1)}))
     lines, dropped = S.influx_lines("m", bad + [record()], 1797907000)
     assert len(lines) == 1 and dropped == len(bad)
