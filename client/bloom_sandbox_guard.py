@@ -53,7 +53,7 @@ def read_counter(run=SSD._run):
 
 
 def written(samples, now):
-    """(bytes written in the last 24 h, hours of that window the samples cover). samples: [[t, boot, bytes]] by time."""
+    """(bytes written in the last 24 h, hours of that window the samples cover). samples: [[t, boot, bytes]] in the order taken."""
     lo = now - WINDOW_S
     total, prev, start = 0, None, None
     for t, boot, b in samples:
@@ -73,7 +73,8 @@ def _load(path):
     try:
         d = json.loads(Path(path).read_text())
         rows = [[float(t), int(boot), int(b)] for t, boot, b in d.get("samples", [])]
-        return {"samples": sorted(rows), "flag": d.get("paused_by_guard") is True, "last_action": d.get("last_action"),
+        # Kept in the order taken, not sorted by time: after the clock steps back, sorting interleaves the counters and counts writes again.
+        return {"samples": rows, "flag": d.get("paused_by_guard") is True, "last_action": d.get("last_action"),
                 "last_action_at": float(d["last_action_at"]) if d.get("last_action_at") is not None else None,
                 "error": d.get("error")}
     except (OSError, ValueError, TypeError, KeyError, AttributeError):

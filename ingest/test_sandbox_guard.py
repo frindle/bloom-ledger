@@ -259,6 +259,13 @@ def test_samples_are_5_minutes_apart_and_trimmed_to_25_hours(tmp_path):
     assert [r[0] for r in json.loads((b.home / G.STATE_NAME).read_text())["samples"]] == [T0 + 26 * H]
 
 
+def test_a_clock_stepped_back_does_not_count_writes_twice(tmp_path):
+    b = Box(tmp_path)
+    for i in range(61):                              # 5 h at 20 GB/h; the clock steps back 1 h after 3 h
+        p = b.step(T0 + i * 300 - (H if i > 36 else 0), 0 if i == 0 else 20 / 12)
+    assert p["gb_24h"] == 100.0                      # sorted by time it read about 300
+
+
 def test_dry_run_reads_and_writes_nothing(tmp_path):
     b = Box(tmp_path)
     p = b.step(T0, dry=True)
