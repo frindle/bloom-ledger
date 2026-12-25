@@ -61,8 +61,9 @@ def test_lines_for_the_local_day(tmp_path):
     assert needs is True
     assert body == [
         "m2 logged only 2 h (usually 24 h): check it is on and uploading",
-        "All Macs: earnings 150% of 7-day avg, 500 tokens, 16 h paid of 26 h logged, 3.9 kWh",
-        "Alpha 15h paid/24h \u00b7 m2 1h paid/2h",
+        "Earned 1.5x a normal day",
+        "Paid work 16 of 26 hours on: Alpha 15 of 24, m2 1 of 2",
+        "500 tokens, 3.9 kWh",
     ]
 
 
@@ -77,11 +78,11 @@ def test_a_mac_that_logged_but_did_no_paid_work_needs_you(tmp_path):
 def test_every_line_passes_the_privacy_rule(tmp_path):
     db = ledger(tmp_path, tokens=1_234_567)
     body, _ = DG.lines(DG.figures(db, TZ, DAY))
-    assert "12.3M tokens" in body[1]
+    assert "12.3M tokens" in body[-1]
     assert not any(DG.PRIVATE_RE.search(ln) for ln in body)
     MPR.upsert_profile(db, "m1", {"display_name": "ops@example"}, NOW)
     body, _ = DG.lines(DG.figures(db, TZ, DAY))
-    assert not any("ops@" in ln for ln in body) and len(body) == 2   # a line the receiver would refuse is left out
+    assert not any("ops@" in ln for ln in body) and len(body) == 3   # a line the receiver would refuse is left out
 
 
 def test_counts_and_hours_stay_short():
@@ -129,10 +130,10 @@ def test_run_posts_each_pass_once_and_retries_a_failure(tmp_path):
     assert DG.run(db, state, at, threading.Lock(), env=ENV, opener=down)["status"] == 503
     assert not state.exists()
     res = DG.run(db, state, at, threading.Lock(), env=ENV, opener=ok)
-    assert res == {"day": DAY, "pass": 0, "status": 200, "lines": 3, "needs_you": True}
+    assert res == {"day": DAY, "pass": 0, "status": 200, "lines": 4, "needs_you": True}
     url, auth, body = sent[0]
     assert url == "http://queue.test:8484/api/digest-lines" and auth == "Bearer t"
-    assert body["app"] == "bloom" and body["day"] == DAY and body["needs_you"] is True and len(body["lines"]) == 3
+    assert body["app"] == "bloom" and body["day"] == DAY and body["needs_you"] is True and len(body["lines"]) == 4
     assert DG.run(db, state, at, threading.Lock(), env=ENV, opener=ok) is None
     assert DG.run(db, state, at + dt.timedelta(hours=4, minutes=20), threading.Lock(), env=ENV, opener=ok)["pass"] == 1
     assert len(sent) == 2

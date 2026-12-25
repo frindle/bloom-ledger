@@ -54,7 +54,7 @@ def model_part(db):
 
 def test_a_normal_day_is_two_lines_and_a_weak_model_adds_a_check_line(tmp_path):
     part, body = model_part(ledger(tmp_path, {"big": (20, 70000, 20.0)}))
-    assert part == [] and len(body) == 2 and body[1].startswith("Alpha ")
+    assert part == [] and len(body) == 2 and body[0].startswith("Paid work ") and "Alpha " in body[0]
     (tmp_path / "b").mkdir()
     part, body = model_part(ledger(tmp_path / "b", {"loser": (10, 500, 20.0)}))
     assert part == ["Check: loser on Alpha does not cover its power (0.2x)"] and body[-1] == part[0]
@@ -95,7 +95,7 @@ def test_a_busy_day_never_goes_over_the_receivers_ten_lines_and_keeps_check_and_
         MPR.upsert_profile(db, mid, {"display_name": "Mac%d" % k}, NOW)
     db.commit()
     body = DG.lines(DG.figures(db, TZ, DAY))[0]
-    assert body[0].startswith("All Macs: ") and body[-1].startswith("Check:") and "Alpha " in body[1] and len(body) == 3
+    assert body[0].startswith("Paid work ") and body[-1].startswith("Check:") and "Alpha " in body[0] and len(body) == 3
     assert all(not DG.PRIVATE_RE.search(ln) and len(ln) <= DG.MAX_LINE for ln in body)
 
 

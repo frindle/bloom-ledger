@@ -33,7 +33,7 @@ APP = "bloom"
 ROUTE = "/api/digest-lines"
 PASSES = ((0, 20), (4, 40))     # local (hour, minute) on the day after; a digest built at 05:07 sees the second pass
 BASELINE_DAYS = 7
-BASELINE_MIN_DAYS = 3           # fewer days with readings than this: no "of 7-day avg"
+BASELINE_MIN_DAYS = 3           # fewer days with readings than this: no "Earned" line
 LOW_SHARE = 0.5                 # logged under half the day while it usually logs over half: needs you
 MAX_LINES = 10
 MAX_LINE = 190                  # the receiver allows 200
@@ -179,17 +179,14 @@ def check_line(models, names=None):
 
 
 def lines(fig):
-    """(lines, needs_you) for figures(): a totals line, one short line for the Macs, then only what is wrong."""
+    """(lines, needs_you) for figures(): what is wrong, then one fact per line: earnings, paid hours per Mac, volume."""
     needs = []
     t = fig["fleet"]["day"]
     pct = _vs_avg(fig["fleet"])
-    head = "All Macs: %s%s tokens, %s h paid of %s h logged, %s kWh" % (
-        "earnings %d%% of 7-day avg, " % pct if pct is not None else "", compact(t["tokens"]),
-        hours(t["paid_minutes"]), hours(t["minutes"]), kwh(t["wh"]))
     macs = []
     for mid, name, f in fig["machines"]:
         d = f["day"]
-        macs.append("%s %sh paid/%sh" % (name, hours(d["paid_minutes"]), hours(d["minutes"])))
+        macs.append("%s %d of %d" % (name, round(d["paid_minutes"] / 60), round(d["minutes"] / 60)))
         usual = f["base_minutes"] or 0
         if d["minutes"] < LOW_SHARE * f["day_minutes"] and usual >= LOW_SHARE * f["day_minutes"]:
             needs.append("%s logged only %s h (usually %s h): check it is on and uploading" % (
@@ -201,7 +198,10 @@ def lines(fig):
             needs.append("%s: %s (check AppleCare)" % (name, "; ".join(fig["ssd"][mid])))
     mnames = {mid: name for mid, name, _f in fig["machines"]}
     check = check_line(fig.get("models"), mnames)
-    out = needs + [head] + [" \u00b7 ".join(macs)] * bool(macs)
+    out = needs + (["Earned %.1fx a normal day" % (pct / 100)] if pct is not None else [])
+    out.append("Paid work %d of %d hours on%s" % (
+        round(t["paid_minutes"] / 60), round(t["minutes"] / 60), ": " + ", ".join(macs) if macs else ""))
+    out.append("%s tokens, %s kWh" % (compact(t["tokens"]), kwh(t["wh"])))
     # the Check line has the first claim on a slot under the receiver's limit
     out = [ln if len(ln) <= MAX_LINE else ln[:MAX_LINE - 3] + "..." for ln in out][:MAX_LINES - len(check)] + check
     return [ln for ln in out if not PRIVATE_RE.search(ln)], bool(needs)
