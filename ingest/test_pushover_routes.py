@@ -99,7 +99,7 @@ def test_test_button_failure_is_502_without_a_secret(web, fresh, monkeypatch):
 def test_daily_push_uses_the_saved_pair_then_env(web, fresh, monkeypatch, tmp_path):
     import bloom_daily_push as DP
     got = []
-    monkeypatch.setattr(DP, "run", lambda path, now, hour, build, token, user, opener=None: got.append((token, user)))
+    monkeypatch.setattr(DP, "run", lambda path, now, hour, build, token, user, opener=None, withdrawable=None: got.append((token, user)))
     monkeypatch.setattr(SV, "PUSHOVER_TOKEN", ENV_T)
     monkeypatch.setattr(SV, "PUSHOVER_USER", ENV_U)
     SV.daily_push_tick(web.db)

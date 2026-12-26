@@ -20,6 +20,14 @@ def test_message_without_power_cost():
     assert "Power" not in body
 
 
+def test_monday_push_says_when_100_dollars_can_be_withdrawn():
+    line = "Ready to withdraw: $100.00 at https://console.darkbloom.dev/providers/earnings"
+    sunday, saturday = "2026-11-08", "2026-11-07"
+    assert DP.message(sunday, summ(0), summ(0), 100_00)[1].splitlines()[-1] == line
+    for day, cents in ((sunday, 99_99), (sunday, None), (saturday, 100_00)):
+        assert "withdraw" not in DP.message(day, summ(0), summ(0), cents)[1]
+
+
 def test_due_waits_for_hour_and_sends_once():
     morning = dt.datetime(2026, 11, 5, 8, 59)
     nine = dt.datetime(2026, 11, 5, 9, 0)
