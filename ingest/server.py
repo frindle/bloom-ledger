@@ -1044,7 +1044,8 @@ def daily_push_tick(db):
     """Send yesterday's push if due. DAILY_PUSH_HOUR is an hour of the UTC day, and "yesterday" is the UTC day before."""
     with DB_LOCK:
         return DP.run(ROOT / "daily-push.json", ACF.utc_now(), DAILY_PUSH_HOUR,
-                      lambda day, period: AS.build(db, day, period), *PO.resolve(ROOT, PUSHOVER_TOKEN, PUSHOVER_USER))
+                      lambda day, period: AS.build(db, day, period), *PO.resolve(ROOT, PUSHOVER_TOKEN, PUSHOVER_USER),
+                      withdrawable=lambda: (TL.balances(db, time.time()) or {}).get("withdrawable_cents"))
 
 
 def digest_tick(db):

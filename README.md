@@ -232,7 +232,7 @@ Keep keys off the public internet like the rest of this service, and use one key
 
 Open **Settings**, **Notifications (Pushover)**, and paste your Pushover app token and user key (each is 30 letters and digits). They are kept on the server in `pushover.json` (mode 0600) and are never shown again: the page only says "Saved <date>", with **Replace**, **Clear** and **Send test notification**. Keys saved here win; the `PUSHOVER_TOKEN` and `PUSHOVER_USER` environment variables are only a fallback when nothing is saved.
 
-- **Daily earnings push**: once a day, as before, using whichever keys apply.
+- **Daily earnings push**: once a day, as before, using whichever keys apply. On Mondays it adds a line with the link when $100 or more can be withdrawn from Darkbloom.
 - **Alerts**: each time an alert opens that was not open on the previous check (every 5 minutes), one push is sent: the title is the alert kind and the Mac's name, the body is the alert text. Alerts that clear send nothing, and alerts already open when the server starts are not announced. At most 10 alert pushes an hour. Turn them off with the **Send alerts** checkbox. `ALERT_WEBHOOK_URL` works as before.
 - **From a Mac's scripts**: `POST /v1/notify` sends a push without the script holding the Pushover keys. It uses the Mac's own upload token (the one `bloom-ship` uses):
 

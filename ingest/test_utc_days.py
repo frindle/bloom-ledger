@@ -162,6 +162,17 @@ def test_scheduler_push_hour_is_a_utc_hour(monkeypatch, tmp_path):
     assert SV.daily_push_tick(db) is None and len(sent) == 1   # once per day
 
 
+def test_monday_push_reads_the_newest_withdrawable_balance(monkeypatch, tmp_path):
+    db = make()
+    db.execute("INSERT INTO account_totals (at, count, total_micro_usd, available_micro_usd, withdrawable_micro_usd)"
+               " VALUES ('2026-11-08T23:00:00Z', 1, 0, 0, 90000000), ('2026-11-09T08:00:00Z', 1, 0, 0, 123450000)")
+    push_setup(monkeypatch, tmp_path, dt.datetime(2026, 11, 9, 9, 0, tzinfo=dt.timezone.utc), 9)
+    bodies = []
+    monkeypatch.setattr(DP, "send", lambda token, user, title, body, opener=None: bodies.append(body))
+    SV.daily_push_tick(db)
+    assert "Ready to withdraw: $123.45 at " in bodies[0]
+
+
 def test_scheduler_reports_the_previous_utc_day_not_the_local_one(monkeypatch, tmp_path):
     db = make()
     # 03:00Z Nov 5 is still the evening of Nov 4 in Los Angeles; a local clock would report Nov 3.
