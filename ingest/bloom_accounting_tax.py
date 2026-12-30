@@ -214,6 +214,7 @@ def fixed_by_month(settings, entries, year, shares, through=None, machine_shares
     Macs with no machine record are depreciated as the summary does (FX.depreciation_by_machine: legacy hardware, then the Settings
     profiles) and added in at the month's share; a Mac with nothing set adds 0, and the total is None only when no Mac has a figure.
     With machine records and profiles=None (one record at a time) only the records count."""
+    settings = FX.with_conventions(settings, entries)
     out = {}
     for key in sorted(shares):
         y, m = int(key[:4]), int(key[5:])

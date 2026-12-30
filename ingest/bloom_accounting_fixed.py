@@ -3,6 +3,7 @@
 Accrual is cumulative by day so periods add up exactly. Bookkeeping estimates, not tax advice."""
 import datetime as dt
 import bloom_accounting_depr as DP
+import bloom_accounting_schedule as SC
 
 
 def _cum_lease(monthly, months, start, day):
@@ -86,6 +87,24 @@ def machine_asset(machine, basis_cents):
             "method": machine.get("depreciation_method", "macrs5"), **{k: machine[k] for k in ASSET_KEYS if k in machine}}
 
 
+def with_conventions(settings, entries):
+    """settings with the MACRS convention written on each owned machine record: mid-quarter when over 40% of that year's machine
+    cost was placed in service in October-December (it is required then, not a choice), else half-year. A convention saved on the
+    record wins, so a report that then takes one record alone still gets the answer the whole list gave.
+    shortcut: the 40% test counts machine records only, add other depreciated purchases once they can exist outside a record."""
+    links, assets = settings.get("entry_machine_links"), {}
+    for m in settings.get("machines") or []:
+        basis = machine_basis_cents(m, entries, links) if m.get("ownership") == "owned" else None
+        if basis is not None:
+            assets[m["id"]] = machine_asset(m, basis)
+    if not assets:
+        return settings
+    required = {y for y in {a["placed_in_service"][:4] for a in assets.values()} if SC.mid_quarter_test(assets.values(), y)["required"]}
+    return dict(settings, machines=[
+        {"convention": "mid_quarter" if assets[m["id"]]["placed_in_service"][:4] in required else "half_year", **m} if m["id"] in assets else m
+        for m in settings["machines"]])
+
+
 def machine_fixed_cents(machine, entries, links, start, end, default_bp=None, lease_bp=None):
     """Fixed costs (cents) of one machine record for the inclusive range start..end, gross and at business share.
 
@@ -130,6 +149,7 @@ def depreciation_by_machine(settings, entries, start, end, profiles=None):
       3. its Settings profile (acquisition purchased/owned, purchase_cents, in_service), only when no entry names the Mac.
     None means the Mac has no cost or no in-service date anywhere (shown as "not set"). A leased machine record is 0;
     the legacy M5 lease Mac has no key (the caller treats it as 0)."""
+    settings = with_conventions(settings, entries)
     links = settings.get("entry_machine_links") or {}
     m4 = settings.get("m4_machine_id")
     hardware = [e for e in entries if e.get("kind") == "cost" and e.get("category") == "hardware"]

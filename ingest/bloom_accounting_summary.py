@@ -129,7 +129,7 @@ def machine_breakdown(settings, entries, start, end):
     Each row: {"id", "display_name", "ownership", "depreciation_cents", "lease_cents"} (gross cents, None when an owned machine has no basis)."""
     links = settings.get("entry_machine_links")
     rows = []
-    for m in settings.get("machines") or []:
+    for m in FX.with_conventions(settings, entries).get("machines") or []:
         c = FX.machine_fixed_cents(m, entries, links, start, end)
         rows.append({"id": m["id"], "display_name": m.get("display_name", m["id"]), "ownership": m["ownership"],
                      "depreciation_cents": c["depreciation_cents"], "lease_cents": c["lease_cents"]})
