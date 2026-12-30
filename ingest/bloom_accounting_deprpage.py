@@ -203,7 +203,7 @@ function machineCard(m, a) {
   form.appendChild(field("Not wanted while serving", input("not_wanted_while_serving", (m.not_wanted_while_serving || []).join(", "), {placeholder: "none"}), NOTWANTED_HINT));
   form.appendChild(field("Method", select("depreciation_method", METHODS, m.depreciation_method || "macrs5")));
   form.appendChild(field("Recovery class", select("class", CLASSES, m["class"], "5-year (default)")));
-  form.appendChild(field("Convention", select("convention", [["half_year","Half-year"],["mid_quarter","Mid-quarter"]], m.convention, "Half-year (default)")));
+  form.appendChild(field("Convention", select("convention", [["half_year","Half-year"],["mid_quarter","Mid-quarter"]], m.convention, "Automatic (half-year, or mid-quarter when over 40% is bought in Oct-Dec)")));
   form.appendChild(field("Placed in service", input("in_service", m.in_service, {pattern: "\\d{4}-\\d{2}-\\d{2}", required: ""})));
   form.appendChild(field("Purchase price ($)", input("purchase_cents", dollarsIn(m.purchase_cents), {inputmode: "decimal"}), "Hardware cost entries override this."));
   form.appendChild(field("Section 179 ($)", input("section179_cents", dollarsIn(m.section179_cents), {inputmode: "decimal"}), "Partial amounts allowed."));

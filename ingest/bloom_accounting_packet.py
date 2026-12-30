@@ -135,7 +135,7 @@ def asset_rows(settings, entries, year, through):
 def machine_assets(settings, entries):
     """[(machine record, asset record)] for the owned machine records in settings that have a basis."""
     out = []
-    for m in settings.get("machines") or []:
+    for m in FX.with_conventions(settings, entries).get("machines") or []:
         if m.get("ownership") != "owned":
             continue
         basis = FX.machine_basis_cents(m, entries, settings.get("entry_machine_links"))

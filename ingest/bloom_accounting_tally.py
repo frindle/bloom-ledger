@@ -22,6 +22,7 @@ import urllib.parse
 import bloom_accounting_config as CF
 import bloom_api_spend as SP
 import bloom_accounting_entries as AE
+import bloom_accounting_fixed as FX
 import bloom_accounting_index as IX
 import bloom_accounting_report as RP
 import bloom_accounting_tax as TX
@@ -150,7 +151,7 @@ def build_month_rows(db, month, now, today=None, store=None):
     agg = TX.month_shares(y, day_rows, settings)[month]
     pre = TX.pre_tracking_micro(db, start, month + "-31", settings.get("m4_in_service_date"))
     agg["income_micro"] += pre
-    records = {m["id"]: m for m in settings.get("machines") or []}
+    records = {m["id"]: m for m in FX.with_conventions(settings, everything).get("machines") or []}
     own = {mid: TX.own_month_shares(y, by_machine.get(mid, []), settings)[month]
            for mid in sorted(set(ids) | set(records))}
     mshares = {mid: {month: s} for mid, s in own.items()}
